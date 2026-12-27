@@ -1,8 +1,12 @@
 package org.llm4s.llmconnect
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.scalatest.EitherValues
 import java.time.Instant
 
+import org.llm4s.http.{ HttpNetworkSettings, Llm4sHttpClient }
+import org.llm4s.metrics.MetricsCollector
 import org.llm4s.model.{ ModelRegistryConfig, ModelRegistryService }
 import org.llm4s.testutil.{ FixtureChatConfig, FixtureChatProvider }
 import org.scalatest.funsuite.AnyFunSuite
@@ -17,9 +21,9 @@ class LlmClientOptionsSpec extends AnyFunSuite with Matchers with EitherValues {
     LlmClientOptions.default.exchangeLogging shouldBe ProviderExchangeLogging.Disabled
   }
 
-  test("ProviderExchangeLogging.enabled stores the provided sink") {
+  test("ProviderExchangeLogging.Enabled stores the provided sink") {
     val sink    = ProviderExchangeSink.noop
-    val enabled = ProviderExchangeLogging.enabled(sink)
+    val enabled = ProviderExchangeLogging.Enabled(sink)
 
     enabled shouldBe ProviderExchangeLogging.Enabled(sink)
   }
@@ -34,7 +38,7 @@ class LlmClientOptionsSpec extends AnyFunSuite with Matchers with EitherValues {
       )
       .value
     val options = LlmClientOptions(
-      exchangeLogging = ProviderExchangeLogging.enabled(ProviderExchangeSink.noop)
+      exchangeLogging = ProviderExchangeLogging.Enabled(ProviderExchangeSink.noop)
     )
 
     val res = LLMConnect.getClient(cfg, options)
@@ -51,7 +55,7 @@ class LlmClientOptionsSpec extends AnyFunSuite with Matchers with EitherValues {
       )
       .value
     val options = LlmClientOptions(
-      exchangeLogging = ProviderExchangeLogging.enabled(ProviderExchangeSink.noop)
+      exchangeLogging = ProviderExchangeLogging.Enabled(ProviderExchangeSink.noop)
     )
 
     val res = LLMConnect.getClient(FixtureChatProvider.id, cfg, options)
@@ -65,13 +69,12 @@ class LlmClientOptionsSpec extends AnyFunSuite with Matchers with EitherValues {
 
     val exchange = ProviderExchange(
       exchangeId = "ex-1",
-      provider = "ollama",
-      model = Some("gemma3:27b"),
+      provider = ProviderId("ollama"),
+      model = Some(ModelName("gemma3:27b")),
       requestId = Some("req-1"),
       correlationId = Some("corr-1"),
       startedAt = startedAt,
       completedAt = completedAt,
-      duration = 2000.millis,
       outcome = ProviderExchangeOutcome.Success,
       requestBody = """{"prompt":"hello"}""",
       responseBody = Some("""{"response":"hi"}"""),
@@ -84,4 +87,69 @@ class LlmClientOptionsSpec extends AnyFunSuite with Matchers with EitherValues {
     exchange.correlationId shouldBe Some("corr-1")
   }
 
+  // ---- growth-prone construction (#2346) ----
+
+  test("LlmClientOptions.default has no metrics and no exchange logging") {
+    LlmClientOptions.default shouldBe LlmClientOptions()
+    LlmClientOptions.default.metrics shouldBe org.llm4s.metrics.MetricsCollector.noop
+  }
+
+  test("LlmClientOptions' setters each change one field") {
+    val logging = ProviderExchangeLogging.Enabled(ProviderExchangeSink.noop)
+    val metrics = new org.llm4s.metrics.MetricsCollector {
+      override def observeRequest(
+        provider: String,
+        model: String,
+        outcome: org.llm4s.metrics.Outcome,
+        duration: FiniteDuration
+      ): Unit = ()
+      override def addTokens(provider: String, model: String, inputTokens: Long, outputTokens: Long): Unit = ()
+      override def recordCost(provider: String, model: String, costUsd: Double): Unit                      = ()
+    }
+
+    val adjusted = LlmClientOptions.default.withMetrics(metrics).withExchangeLogging(logging)
+
+    adjusted shouldBe LlmClientOptions(metrics = metrics, exchangeLogging = logging)
+    adjusted.withExchangeLogging(ProviderExchangeLogging.Disabled) shouldBe LlmClientOptions(metrics = metrics)
+  }
+
+  test("LlmClientOptions.default supplies no HTTP client, so each provider builds its own (#2341)") {
+    LlmClientOptions.default.httpClient shouldBe None
+    LlmClientOptions(MetricsCollector.noop, ProviderExchangeLogging.Disabled).httpClient shouldBe None
+  }
+
+  test("withHttpClient sets, replaces and clears the supplied HTTP client") {
+    val first  = Llm4sHttpClient.create()
+    val second = Llm4sHttpClient.create()
+
+    val options = LlmClientOptions.default.withHttpClient(first)
+    options.httpClient.map(_ eq first) shouldBe Some(true)
+    options.withHttpClient(Some(second)).httpClient.map(_ eq second) shouldBe Some(true)
+    options.withHttpClient(None) shouldBe LlmClientOptions.default
+    LlmClientOptions(httpClient = Some(first)) shouldBe options
+  }
+
+  test("a provider closes only the HTTP client it built itself, never a supplied one") {
+    var closed = 0
+    val supplied = new Llm4sHttpClient {
+      def send(request: org.llm4s.http.HttpRequest) = ???
+      override def close(): Unit                    = closed += 1
+    }
+
+    val chosen = Llm4sHttpClient.suppliedOrFromConfig(Some(supplied))
+    (chosen should be).theSameInstanceAs(supplied)
+    (Llm4sHttpClient.resolve(chosen, HttpNetworkSettings.default) should be).theSameInstanceAs(supplied)
+    Llm4sHttpClient.closeIfOwned(chosen, supplied)
+    closed shouldBe 0
+
+    val fromConfig = Llm4sHttpClient.suppliedOrFromConfig(None)
+    (fromConfig should be).theSameInstanceAs(Llm4sHttpClient.FromConfig)
+    Llm4sHttpClient.closeIfOwned(fromConfig, supplied)
+    closed shouldBe 1
+  }
+
+  test("LlmClientOptions keeps its constructor and copy private") {
+    assertTypeError("new LlmClientOptions(org.llm4s.metrics.MetricsCollector.noop, ProviderExchangeLogging.Disabled)")
+    assertTypeError("LlmClientOptions.default.copy(exchangeLogging = ProviderExchangeLogging.Disabled)")
+  }
 }

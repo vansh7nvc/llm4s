@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Answer questions with keyword search
+description: "Answer questions from a small document set in Scala with no embedding model: an in-memory BM25 keyword index retrieves the best passage."
+search_title: "Keyword-search document Q&A (BM25) in Scala"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 11
+type: recipe
 ---
 
 # Answer questions with keyword search
@@ -23,6 +26,7 @@ passage that shares the most words with the question; only that passage goes int
 The whole program, [`DocumentQaRecipe.scala`](https://github.com/llm4s/llm4s/blob/main/modules/samples/src/main/scala/org/llm4s/samples/cookbook/DocumentQaRecipe.scala). `script` is the stand-in for a model that answers without a
 network or a key; `demo` runs the recipe and returns what to print.
 
+{% raw %}
 ```scala
 package org.llm4s.samples.cookbook
 
@@ -120,6 +124,7 @@ object DocumentQaRecipe extends RecipeApp {
     answer(client, handbook, question).map(a => s"${a.text}\n(source: ${a.sources.mkString(", ")})")
 }
 ```
+{% endraw %}
 
 ## Run it
 
@@ -128,7 +133,7 @@ sbt "samples/runMain org.llm4s.samples.cookbook.DocumentQaRecipe"          # scr
 sbt "samples/runMain org.llm4s.samples.cookbook.DocumentQaRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 

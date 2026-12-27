@@ -3,7 +3,7 @@ package org.llm4s.mcp
 import ch.qos.logback.classic.{ Level, Logger => LogbackLogger }
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
-import org.llm4s.http.{ HttpResponse, Llm4sHttpClient }
+import org.llm4s.http.{ HttpResponse, StubbedHttpCalls }
 import org.scalamock.scalatest.MockFactory
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -18,18 +18,39 @@ import scala.jdk.CollectionConverters.*
  * an hour. These pin that a logged payload is cut to `PayloadLog.MaxChars` and has its secrets redacted.
  */
 class PayloadLogSpec extends AnyFlatSpec with Matchers with MockFactory {
-
-  private val isWindows: Boolean = System.getProperty("os.name").toLowerCase.contains("win")
+  import PayloadLogSpec.exchangeTimeout
 
   "PayloadLog.preview" should "pass a short payload through unchanged" in {
     PayloadLog.preview("""{"jsonrpc":"2.0","id":"1"}""") shouldBe """{"jsonrpc":"2.0","id":"1"}"""
   }
 
   it should "cut a long payload to MaxChars and say how much it omitted" in {
-    val preview = PayloadLog.preview("x" * (1024 * 1024))
+    val preview = PayloadLog.preview("x" * 128 * 1024)
     preview should startWith("x" * PayloadLog.MaxChars)
     preview.length should be < PayloadLog.MaxChars + 100
-    preview should include(s"${1024 * 1024 - PayloadLog.MaxChars} chars omitted")
+    preview should include(s"(truncated, original length: ${128 * 1024})")
+  }
+
+  // Redacting a payload whole costs about a second per megabyte, on the thread whose exchange is running against
+  // its deadline. Past 128 KiB only a prefix is redacted, which the suffix says: no timing is asserted.
+  it should "preview a payload over 128 KiB from a redacted prefix of it, not from the whole" in {
+    val line = """the quick \"brown\" fox's jumps, over (lazy) dogs\n"""
+    val head =
+      """{"jsonrpc":"2.0","id":"9","result":{"api_key":"hunter2-SENTINEL","content":[{"type":"text","text":""""
+    val payload = head + line * (1024 * 1024 / line.length) + """"}],"token":"late-SENTINEL"}}"""
+    val preview = PayloadLog.preview(payload)
+
+    preview should startWith("""{"jsonrpc":"2.0","id":"9","result":{"api_key":"[REDACTED]","content":""")
+    preview should include(s"original length: ${payload.length}, redacted from its first ")
+    preview.length should be < PayloadLog.MaxChars + 200
+    (preview should not).include("SENTINEL")
+  }
+
+  it should "show nothing of a payload over 128 KiB that has no prefix it can redact safely" in {
+    val preview = PayloadLog.preview("x" * (1024 * 1024))
+    (preview should not).include("xxxx")
+    preview should include(s"original length: ${1024 * 1024}")
+    preview.length should be < 200
   }
 
   it should "redact a secret in the payload" in {
@@ -37,16 +58,8 @@ class PayloadLogSpec extends AnyFlatSpec with Matchers with MockFactory {
   }
 
   "StdioTransportImpl" should "log a one-megabyte request as a bounded, redacted preview" in {
-    assume(!isWindows, "Bash not available on Windows")
-    val echoServer = Seq(
-      "bash",
-      "-c",
-      """while IFS= read -r line; do
-           id=$(echo "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
-           [ -n "$id" ] && echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{}}"
-         done"""
-    )
-    val transport = new StdioTransportImpl(echoServer, startupTimeout = 500.millis, name = "payload-log")
+    val echoServer = StdioTestServers.echo("""{"jsonrpc":"2.0","id":"$id","result":{}}""", "--ready")
+    val transport  = new StdioTransportImpl(echoServer, timeout = 30.seconds, name = "payload-log")
     val request = JsonRpcRequest(
       "2.0",
       "big",
@@ -69,24 +82,24 @@ class PayloadLogSpec extends AnyFlatSpec with Matchers with MockFactory {
   }
 
   it should "bound and redact the server's stderr in the error it returns and logs" in {
-    assume(!isWindows, "Bash not available on Windows")
-    // Reads the request, then writes ~10 KB to stderr and exits: the pending request fails, and the transport
-    // reports the server's stderr in its ERROR log and in the returned error. The script assembles the secret at
+    // Reads the request, then writes ~3 KB to stderr (over MaxChars, under a pipe buffer) and exits: the pending request fails, and the transport
+    // reports the server's stderr in its ERROR log and in the returned error. The server assembles the secret at
     // run time, because the transport logs its command line.
-    val failingServer = Seq(
-      "bash",
-      "-c",
-      """read -r line; k=hunter2-SENT; printf '{"api_key":"%sINEL","x":"%s"}\n' "$k" "$(printf 'x%.0s' $(seq 1 10000))" >&2; exit 1"""
-    )
-    val transport = new StdioTransportImpl(failingServer, startupTimeout = 500.millis, name = "stderr-log")
+    val failingServer = StdioTestServers.command("--stderr-flood")
+    val transport     = new StdioTransportImpl(failingServer, timeout = 30.seconds, name = "stderr-log")
 
+    val started = System.nanoTime()
     val (result, logged) = capturingDebug(classOf[StdioTransportImpl]) {
       try transport.sendRequest(JsonRpcRequest("2.0", "1", "tools/list", None))
       finally transport.close()
     }
+    val elapsed = (System.nanoTime() - started).nanos
 
     val error = result.left.map(_.message)
     error.isLeft shouldBe true
+    // The process-exit path, not the 30 s response timeout: a blocked server would end on the timeout.
+    elapsed should be < 15.seconds
+    error.left.foreach(message => (message should not).include("Timeout waiting"))
     error.left.foreach { message =>
       message should include("Server stderr:")
       message.length should be < PayloadLog.MaxChars + 300
@@ -97,24 +110,20 @@ class PayloadLogSpec extends AnyFlatSpec with Matchers with MockFactory {
     logged.foreach(line => (line should not).include("hunter2-SENTINEL"))
   }
 
-  Seq[(String, Llm4sHttpClient => MCPTransportImpl, Class[?])](
+  Seq[(String, StubbedHttpCalls => MCPTransportImpl, Class[?])](
     (
       "StreamableHTTPTransportImpl",
-      http => new StreamableHTTPTransportImpl("http://localhost/mcp", "sse-log", 5.seconds, http),
+      http =>
+        new StreamableHTTPTransportImpl("http://localhost/mcp", "sse-log", exchangeTimeout, WholeBodyReplies(http)),
       classOf[StreamableHTTPTransportImpl]
-    ),
-    (
-      "SSETransportImpl",
-      http => new SSETransportImpl("http://localhost/mcp", "sse-log", 5.seconds, http),
-      classOf[SSETransportImpl]
     )
   ).foreach { case (transportName, newTransport, source) =>
     transportName should "log a large non-JSON-RPC SSE event as a bounded, redacted preview" in {
       val nonJsonRpc = s"""{"api_key":"hunter2-SENTINEL","x":"${"x" * (1024 * 1024)}"}"""
       val response   = """{"jsonrpc":"2.0","id":"1","result":{}}"""
       val sseBody    = s"data: $nonJsonRpc\n\ndata: $response\n\n"
-      val http       = stub[Llm4sHttpClient]
-      (http.post _)
+      val http       = stub[StubbedHttpCalls]
+      (http.onPost _)
         .when(*, *, *, *)
         .returns(Right(HttpResponse(200, sseBody, Map("content-type" -> Seq("text/event-stream")))))
 
@@ -128,6 +137,27 @@ class PayloadLogSpec extends AnyFlatSpec with Matchers with MockFactory {
       all(logged.map(_.length)) should be < PayloadLog.MaxChars + 300
       logged.foreach(line => (line should not).include("hunter2-SENTINEL"))
     }
+  }
+
+  "SSETransportImpl" should "log a large non-JSON-RPC SSE event as a bounded, redacted preview" in {
+    val nonJsonRpc = s"""{"api_key":"hunter2-SENTINEL","x":"${"x" * (1024 * 1024)}"}"""
+    val server = new LegacySseServer(onPost =
+      body =>
+        202 -> (s"data: $nonJsonRpc\n\n" + s"data: ${ujson.Obj("jsonrpc" -> "2.0", "id" -> body("id"), "result" -> ujson.Obj()).render()}\n\n")
+    )
+    val transport = new SSETransportImpl(server.url, "sse-log", exchangeTimeout)
+    val (result, logged) =
+      try
+        capturingDebug(classOf[SSETransportImpl])(transport.sendRequest(JsonRpcRequest("2.0", "1", "tools/list", None)))
+      finally {
+        transport.close()
+        server.close()
+      }
+
+    result.isRight shouldBe true
+    logged.exists(_.contains("received a notification")) shouldBe true
+    all(logged.map(_.length)) should be < PayloadLog.MaxChars + 300
+    logged.foreach(line => (line should not).include("hunter2-SENTINEL"))
   }
 
   /** Runs `body` with `source`'s logger at DEBUG, returning its result and the messages logged meanwhile. */
@@ -146,4 +176,15 @@ class PayloadLogSpec extends AnyFlatSpec with Matchers with MockFactory {
       }
     (result, appender.list.asScala.toSeq.map(_.getFormattedMessage))
   }
+}
+
+object PayloadLogSpec {
+
+  /**
+   * The HTTP transports' timeout. The reply is a stub's, so nothing waits on a server and the timeout is never what
+   * is tested. It is the deadline of the whole exchange all the same, and logging the skipped event counts against
+   * it: at 5 seconds, a Windows runner that took over 5 seconds to redact the event whole timed the request out.
+   * Generous, so that no runner's speed decides the result.
+   */
+  private val exchangeTimeout: FiniteDuration = 10.minutes
 }

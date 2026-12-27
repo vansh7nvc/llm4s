@@ -18,7 +18,7 @@ import scala.util.Try
  */
 class JSONToolSpec extends AnyFlatSpec with Matchers {
 
-  private val tool: ToolFunction[Map[String, Any], JSONResult] =
+  private val tool: ToolFunction[JSONResult] =
     JSONTool.toolSafe.fold(e => fail(s"Tool creation failed: ${e.formatted}"), identity)
 
   private def args(operation: String, json: String, path: Option[String] = None): ujson.Obj = {
@@ -28,7 +28,7 @@ class JSONToolSpec extends AnyFlatSpec with Matchers {
   }
 
   private def run(arguments: ujson.Value): Either[String, JSONResult] =
-    tool.handler(SafeParameterExtractor(arguments))
+    tool.handler(SafeParameterExtractor(arguments)).left.map(_.message)
 
   private def run(operation: String, json: String, path: Option[String] = None): Either[String, JSONResult] =
     run(args(operation, json, path))
@@ -70,7 +70,7 @@ class JSONToolSpec extends AnyFlatSpec with Matchers {
 
   "JSONTool" should "advertise exactly the four operations it supports" in {
     val operations = tool
-      .toOpenAITool(strict = false)("function")("parameters")("properties")("operation")("enum")
+      .toolDefinition(strict = false)("function")("parameters")("properties")("operation")("enum")
       .arr
       .map(_.str)
       .toList
@@ -79,7 +79,7 @@ class JSONToolSpec extends AnyFlatSpec with Matchers {
 
   it should "handle every operation its schema advertises (none is reported as unknown)" in {
     val advertised = tool
-      .toOpenAITool(strict = false)("function")("parameters")("properties")("operation")("enum")
+      .toolDefinition(strict = false)("function")("parameters")("properties")("operation")("enum")
       .arr
       .map(_.str)
       .toList
@@ -311,10 +311,28 @@ class JSONToolSpec extends AnyFlatSpec with Matchers {
     failure(run(ujson.Obj("operation" -> "parse", "json" -> 5))) should include("json")
   }
 
+  it should "report a 'path' of the wrong type by name, not as missing (#4074)" in {
+    Seq[ujson.Value](0, ujson.Arr("data", "users"), true).foreach { path =>
+      val message = failure(run(ujson.Obj("operation" -> "query", "json" -> """{"a":1}""", "path" -> path)))
+      withClue(s"path $path: ") {
+        message should include("'path'")
+        (message should not).include("requires a 'path'")
+      }
+    }
+    failure(run(ujson.Obj("operation" -> "parse", "json" -> "{}", "path" -> 0))) should include("'path'")
+  }
+
+  it should "treat a null 'path' as absent (#4074)" in {
+    failure(run(ujson.Obj("operation" -> "query", "json" -> """{"a":1}""", "path" -> ujson.Null))) should include(
+      "requires a 'path'"
+    )
+    ok(run(ujson.Obj("operation" -> "parse", "json" -> "[1]", "path" -> ujson.Null))).result shouldBe ujson.Arr(1)
+  }
+
   // ---- through the public execute API
 
   it should "return the JSON result through execute for a success" in {
-    val result = tool.execute(args("parse", "[1]")).fold(e => fail(s"Expected Right: ${e.getMessage}"), identity)
+    val result = tool.execute(args("parse", "[1]")).fold(e => fail(s"Expected Right: ${e.message}"), identity)
     result("success").bool shouldBe true
     result("result") shouldBe ujson.Arr(1)
     result("formatted").str shouldBe "[\n  1\n]"

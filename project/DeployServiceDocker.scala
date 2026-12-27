@@ -17,7 +17,7 @@ import com.typesafe.sbt.packager.Keys.{ packageName, maintainer }
  */
 object DeployServiceDocker {
 
-  val settings: Seq[Setting[_]] = Seq(
+  val settings: Seq[Setting[?]] = Seq(
     Docker / maintainer  := "llm4s",
     Docker / packageName := "llm4s/deploy-service",
     dockerExposedPorts   := Seq(8080),
@@ -27,7 +27,7 @@ object DeployServiceDocker {
     dockerLabels ++= Map(
       "org.opencontainers.image.title"  -> "llm4s deploy-service",
       "org.opencontainers.image.source" -> "https://github.com/llm4s/llm4s",
-      "org.opencontainers.image.description" -> "A small llm4s HTTP service: /health and /llm-check, for staged-deployment pipelines"
+      "org.opencontainers.image.description" -> "A small llm4s HTTP service: /health, /llm-check and an example agent service, for staged-deployment pipelines"
     )
   )
 }

@@ -1,8 +1,11 @@
 package org.llm4s.agent.graph
 
-import org.llm4s.types.{ Result, TryOps }
+import org.llm4s.annotation.Experimental
+import org.llm4s.syntax.toResult
+import org.llm4s.types.Result
 import upickle.default.ReadWriter
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.util.Try
 
@@ -27,6 +30,7 @@ import scala.util.Try
  * The builder is mutable and meant to be used from one thread while the graph is assembled; the
  * [[CompiledGraph]] it produces is immutable.
  */
+@Experimental
 final class GraphBuilder private (val id: String, val version: String):
   private val owner        = GraphOwner(id)
   private val declared     = mutable.LinkedHashMap.empty[NodeId, NodeRef[?]]
@@ -166,7 +170,8 @@ final class GraphBuilder private (val id: String, val version: String):
         new CompiledGraph[I, O](
           id = id,
           version = version,
-          fingerprint = fingerprint(entry, keys),
+          shape = shape(entry, keys),
+          legacy = new LegacyFingerprint(structure(entry), keys.map(_.id.value)),
           owner = owner,
           entry = entry,
           nodes = implemented.toMap,
@@ -187,21 +192,41 @@ final class GraphBuilder private (val id: String, val version: String):
     if (staticJoins.map(_.id) ++ dynamicJoins.map(_.id)).contains(JoinId(joinId)) then
       problems += s"join '$joinId' is declared twice"
 
-  /** A digest of the graph's structure, so a snapshot is not restored into a reshaped graph. */
-  private def fingerprint(entry: NodeRef[?], keys: Vector[StateKey[?, ?]]): String =
-    val structure = Vector(s"graph:$id:$version", s"entry:${entry.id.value}") ++
+  /**
+   * The lines a snapshot's fingerprint digests before its keys: the fingerprint is the hex SHA-256 of these and one
+   * `key:<id>` line per key, sorted ([[LegacyFingerprint]]). Unchanged since §4.2, so snapshots written before graph
+   * shapes were recorded can still be matched.
+   */
+  private def structure(entry: NodeRef[?]): Vector[String] =
+    Vector(s"graph:$id:$version", s"entry:${entry.id.value}") ++
       declared.keys.map(n => s"node:${n.value}").toVector.sorted ++
       edges.map((from, to) => s"edge:${from.value}->${to.value}") ++
       staticJoins.map(j =>
         s"static:${j.id.value}:${j.sources.map(_.value).toVector.sorted.mkString(",")}->${j.target.id.value}"
       ) ++
       dynamicJoins.map(j => s"dynamic:${j.id.value}->${j.target.id.value}") ++
-      resumes.keys.map(n => s"resume:${n.value}").toVector.sorted ++
-      keys.map(k => s"key:${k.id.value}").sorted
-    Sha256.hex(structure.mkString("\n"))
+      resumes.keys.map(n => s"resume:${n.value}").toVector.sorted
 
+  /** The graph's structure as data, recorded in every snapshot so a restore can tell what changed. */
+  private def shape(entry: NodeRef[?], keys: Vector[StateKey[?, ?]]): GraphShape =
+    GraphShape(
+      entry = entry.id.value,
+      nodes = declared.keys.map(_.value).toVector.sorted,
+      edges = edges.toVector.groupMap(_._1.value)(_._2.value),
+      staticJoins = staticJoins.toVector.map(j =>
+        GraphShape.StaticJoin(j.id.value, j.sources.map(_.value).toVector.sorted, j.target.id.value)
+      ),
+      dynamicJoins = dynamicJoins.map(j => j.id.value -> j.target.id.value).toMap,
+      resumes = resumes.keys.map(_.value).toVector.sorted,
+      keys = keys.map(_.id.value).sorted
+    )
+
+@Experimental
 object GraphBuilder:
-  /** `version` names the graph's behaviour; bump it when node logic changes incompatibly. */
+  /**
+   * `version` names the graph's behaviour; bump it when node logic changes incompatibly. A snapshot of a run in
+   * flight restores only into its own version; one at rest into any (see [[CompiledGraph.restore]]).
+   */
   def apply(id: String, version: String): GraphBuilder = new GraphBuilder(id, version)
 
 /**
@@ -237,12 +262,34 @@ private[graph] object TaskExecutor:
   /**
    * At most `limit` tasks at a time, in an Ox scope. Every task is forked, a lone one included: a
    * task run inline on the calling thread could catch the caller's interrupt and return normally,
-   * clearing the caller's flag, and the run would carry on as if never cancelled.
+   * clearing the caller's flag, and the run would carry on as if never cancelled. A lone task, the
+   * usual superstep, gets one virtual thread of its own instead of an Ox scope's two ([[alone]]).
    */
   def bounded(limit: Int): TaskExecutor = new TaskExecutor:
     def runAll[R](tasks: Vector[() => R]): Vector[R] =
       if tasks.isEmpty then Vector.empty
+      else if tasks.sizeIs == 1 then Vector(alone(tasks.head))
       else ox.parLimit(limit)(tasks).toVector
+
+  /**
+   * `task` on a virtual thread of its own, as Ox runs it: its exception is rethrown, and if the caller
+   * is interrupted while waiting the task is interrupted and joined before the `InterruptedException`
+   * reaches the caller, whatever the task returned.
+   */
+  private[graph] def alone[R](task: () => R): R =
+    val outcome = new java.util.concurrent.atomic.AtomicReference[Either[Throwable, R]](
+      Left(new IllegalStateException("task ended abnormally"))
+    )
+    val worker = Thread.ofVirtual().start(() => outcome.set(DefaultRunHandle.guarded(task())))
+    @tailrec def joined(interrupted: Boolean): Boolean =
+      DefaultRunHandle.guarded(worker.join()) match
+        case Right(_) => interrupted
+        case Left(_: InterruptedException) =>
+          worker.interrupt()
+          joined(interrupted = true)
+        case Left(other) => throw other
+    if joined(interrupted = false) then throw new InterruptedException()
+    outcome.get.fold(thrown => throw thrown, identity)
 
   val sequential: TaskExecutor = new TaskExecutor:
     def runAll[R](tasks: Vector[() => R]): Vector[R] = tasks.map(_())

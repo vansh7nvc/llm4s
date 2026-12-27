@@ -57,8 +57,7 @@ class LocalImageProcessorTest extends AnyFlatSpec with Matchers with ScalaFuture
       result.foreach { analysis =>
         analysis.description should include("100x100")
         analysis.description should include("color")
-        analysis.confidence should be > 0.0
-        analysis.confidence should be <= 1.0
+        analysis.confidence shouldBe None
         analysis.tags should not be empty
         analysis.metadata.originalPath shouldBe Some(path)
       }
@@ -71,7 +70,7 @@ class LocalImageProcessorTest extends AnyFlatSpec with Matchers with ScalaFuture
 
         result.foreach { analysis =>
           analysis.description should include("100x100")
-          analysis.confidence should be > 0.0
+          analysis.confidence shouldBe None
           analysis.tags should not be empty
         }
       }
@@ -139,6 +138,33 @@ class LocalImageProcessorTest extends AnyFlatSpec with Matchers with ScalaFuture
         processedImage.metadata.operations should contain(
           ImageOperation.Rotate(90.0)
         )
+      }
+    }
+
+  it should "keep every pixel of an image with an odd side when it rotates by a right angle" in
+    Seq((5, 4), (4, 5), (5, 5)).foreach { case (w, h) =>
+      // each pixel has a colour of its own, so one that is moved, lost or left black shows
+      val source = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+      for {
+        x <- 0 until w
+        y <- 0 until h
+      } source.setRGB(x, y, new Color(40 * (x + 1), 40 * (y + 1), 255).getRGB)
+      def pixels(image: BufferedImage) =
+        Vector.tabulate(image.getHeight, image.getWidth)((y, x) => new Color(image.getRGB(x, y)))
+
+      val upright = pixels(source)
+      val clockwise = Map(
+        90.0  -> Vector.tabulate(w, h)((y, x) => upright(h - 1 - x)(y)),
+        180.0 -> upright.reverse.map(_.reverse),
+        270.0 -> Vector.tabulate(w, h)((y, x) => upright(x)(w - 1 - y))
+      )
+      withTempImage() { path =>
+        saveTestImage(source, path)
+        clockwise.foreach { case (degrees, expected) =>
+          val rotated = processor.preprocessImage(path, List(ImageOperation.Rotate(degrees)))
+          val image   = ImageIO.read(new java.io.ByteArrayInputStream(rotated.fold(e => fail(e.message), _.data)))
+          withClue(s"$w x $h by $degrees: ")(pixels(image) shouldBe expected)
+        }
       }
     }
 
@@ -279,11 +305,10 @@ class LocalImageProcessorTest extends AnyFlatSpec with Matchers with ScalaFuture
       result.isLeft shouldBe true
     }
 
-  it should "handle WEBP format with fallback" in
+  it should "refuse WebP output rather than label PNG bytes WebP (#3149)" in
     withTempImage() { path =>
       val result = processor.convertFormat(path, MediaType.WebP)
 
-      result.isRight shouldBe true
-      result.foreach(_.format shouldBe MediaType.WebP)
+      result.left.toOption.get shouldBe a[org.llm4s.error.InvalidInputError]
     }
 }

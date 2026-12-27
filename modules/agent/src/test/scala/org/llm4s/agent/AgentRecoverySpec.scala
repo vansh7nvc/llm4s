@@ -1,9 +1,12 @@
 package org.llm4s.agent
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.AgentFixture._
 import org.llm4s.agent.SpecTools.{ call, calling }
 import org.llm4s.agent.graph.{ GraphError, RunBudgets, RunConfig, ThreadId }
 import org.llm4s.agent.graph.tool.ToolOutcome
+import org.llm4s.agent.graph.tool.ToolContent
 import org.llm4s.error.ValidationError
 import org.llm4s.llmconnect.model._
 import org.scalatest.flatspec.AnyFlatSpec
@@ -14,7 +17,7 @@ import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
 import scala.concurrent.duration._
 
 /** A failed or interrupted turn leaves its thread for `recover`, which re-runs only the unfinished work. */
-class AgentRecoverySpec extends AnyFlatSpec with Matchers {
+class AgentRecoverySpec extends AnyFlatSpec with TestTimeLimit with Matchers {
 
   private val thread = ThreadId("recovery")
 
@@ -22,23 +25,23 @@ class AgentRecoverySpec extends AnyFlatSpec with Matchers {
     val broken   = new AtomicBoolean(true)
     val goodRuns = new AtomicInteger()
     val good = SpecTools.tool("good") { (_, _) =>
-      goodRuns.incrementAndGet(); ToolOutcome.Success(ujson.Str("good"))
+      goodRuns.incrementAndGet(); ToolOutcome.success(ToolContent.Json(ujson.Str("good")))
     }
     val flaky = SpecTools.tool("flaky") { (_, _) =>
       if (broken.get) ToolOutcome.Fatal(ValidationError("flaky", "backend down"))
-      else ToolOutcome.Success(ujson.Str("fixed"))
+      else ToolOutcome.success(ToolContent.Json(ujson.Str("fixed")))
     }
     val client = ScriptedLLMClient.of(
       calling(call("c1", "good"), call("c2", "flaky")),
       CompletionFixture.simple("all done")
     )
-    val agent = built(Agent.builder("assistant", client).withTools(SpecTools.set(good, flaky)))
+    val agent = built(Agent.builder("assistant", client).withToolSet(SpecTools.set(good, flaky)))
 
     val failed = agent.run(thread, "go")
     cause(failed.error) match {
       case GraphError.ToolFailed(tool, callId, _) =>
         tool shouldBe org.llm4s.agent.graph.ToolName("flaky")
-        callId shouldBe org.llm4s.agent.graph.ToolCallId("c2")
+        callId shouldBe org.llm4s.llmconnect.model.ToolCallId("c2")
       case other => fail(s"expected ToolFailed, got $other")
     }
 
@@ -59,10 +62,10 @@ class AgentRecoverySpec extends AnyFlatSpec with Matchers {
         started.countDown()
         Thread.sleep(60_000) // interrupted by cancel
       }
-      ToolOutcome.Success(ujson.Str("slow done"))
+      ToolOutcome.success(ToolContent.Json(ujson.Str("slow done")))
     }
     val client = ScriptedLLMClient.of(calling(call("c1", "slow")), CompletionFixture.simple("finished"))
-    val agent  = built(Agent.builder("assistant", client).withTools(SpecTools.set(slow)))
+    val agent  = built(Agent.builder("assistant", client).withToolSet(SpecTools.set(slow)))
 
     val run = agent.start(thread, "go").fold(e => fail(e.message), identity)
     started.await(10, TimeUnit.SECONDS) shouldBe true
@@ -82,10 +85,10 @@ class AgentRecoverySpec extends AnyFlatSpec with Matchers {
         entered.release()
         Thread.sleep(60_000) // interrupted by cancel
       }
-      ToolOutcome.Success(ujson.Str("slow done"))
+      ToolOutcome.success(ToolContent.Json(ujson.Str("slow done")))
     }
     val client = ScriptedLLMClient.of(calling(call("c1", "slow")), CompletionFixture.simple("finished"))
-    val agent  = built(Agent.builder("assistant", client).withTools(SpecTools.set(slow)))
+    val agent  = built(Agent.builder("assistant", client).withToolSet(SpecTools.set(slow)))
 
     val first = agent.start(thread, "go").fold(e => fail(e.message), identity)
     entered.tryAcquire(10, TimeUnit.SECONDS) shouldBe true
@@ -105,10 +108,10 @@ class AgentRecoverySpec extends AnyFlatSpec with Matchers {
     val block = new AtomicBoolean(true)
     val slow = SpecTools.tool("slow") { (_, _) =>
       if (block.get) Thread.sleep(60_000) // interrupted at the deadline
-      ToolOutcome.Success(ujson.Str("slow done"))
+      ToolOutcome.success(ToolContent.Json(ujson.Str("slow done")))
     }
     val client = ScriptedLLMClient.of(calling(call("c1", "slow")), CompletionFixture.simple("in time"))
-    val agent  = built(Agent.builder("assistant", client).withTools(SpecTools.set(slow)))
+    val agent  = built(Agent.builder("assistant", client).withToolSet(SpecTools.set(slow)))
 
     val timed = agent.run(thread, "go", RunConfig().withBudgets(RunBudgets(timeout = Some(50.millis))))
     cause(timed.error) shouldBe a[GraphError.DeadlineExceeded]
@@ -118,9 +121,9 @@ class AgentRecoverySpec extends AnyFlatSpec with Matchers {
   }
 
   "StepLimitReached" should "be a completed turn: the next one runs normally" in {
-    val echo   = SpecTools.tool("echo")((a, _) => ToolOutcome.Success(ujson.Str(a.text)))
+    val echo   = SpecTools.tool("echo")((a, _) => ToolOutcome.success(ToolContent.Json(ujson.Str(a.text))))
     val client = ScriptedLLMClient.of(calling(call("c1", "echo")), CompletionFixture.simple("next turn"))
-    val agent  = built(Agent.builder("assistant", client).withMaxSteps(1).withTools(SpecTools.set(echo)))
+    val agent  = built(Agent.builder("assistant", client).withMaxSteps(1).withToolSet(SpecTools.set(echo)))
 
     val limited = agent.run(thread, "go").value
     limited.status shouldBe AgentStatus.StepLimitReached

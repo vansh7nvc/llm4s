@@ -1,6 +1,6 @@
 package org.llm4s.context
 
-import org.llm4s.annotation.Stable
+import org.llm4s.annotation.Experimental
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.{ Result, SemanticBlockId }
 import org.slf4j.LoggerFactory
@@ -26,27 +26,31 @@ import org.slf4j.LoggerFactory
  *
  * The grouping algorithm uses a tail-recursive state machine:
  *
- * 1. '''UserMessage''': Starts a new block expecting an assistant response
- * 2. '''AssistantMessage''': Completes a user block, or becomes standalone
- * 3. '''ToolMessage''': Attaches to the current block or becomes standalone
- * 4. '''SystemMessage''': Treated similarly to assistant (can complete blocks)
+ * 1. '''UserMessage''': Closes the open block, if any, and starts a new one expecting an assistant response
+ * 2. '''AssistantMessage''': Completes a user block still expecting one, which closes the pair; otherwise closes the
+ *    open block and starts a standalone one
+ * 3. '''ToolMessage''': Joins the open block (a user block still expecting its answer, or a standalone block); after a
+ *    completed pair there is none, so it starts a standalone tool block
+ * 4. '''SystemMessage''': Treated like an assistant message (it can complete a user block)
  *
  * @example
  * {{{
  * val messages = Seq(
  *   UserMessage("What's the weather?"),
  *   AssistantMessage("I'll check for you..."),
- *   ToolMessage("""{"temp": 72}""", "call_1"),
+ *   ToolMessage("""{"temp": 72}""", ToolCallId("call_1")),
  *   AssistantMessage("It's 72 degrees.")
  * )
  * val blocks = SemanticBlocks.groupIntoSemanticBlocks(messages)
- * // Result: One UserAssistantPair block containing all 4 messages
+ * // Result: three blocks. The pair ends at the first assistant message, so the tool result and the final answer
+ * // get a block each:
+ * //   UserAssistantPair(user, assistant), StandaloneTool(tool), StandaloneAssistant(answer)
  * }}}
  *
  * @see [[HistoryCompressor]] which uses semantic blocks for history compression
  * @see [[SemanticBlockType]] for the classification of block types
  */
-@Stable
+@Experimental
 object SemanticBlocks {
   private val logger = LoggerFactory.getLogger(getClass)
 
@@ -132,13 +136,27 @@ object SemanticBlocks {
  * @param blockType The classification of this block (pair, standalone, etc.)
  * @param expectingAssistantResponse True if the block is incomplete (awaiting response)
  */
-@Stable
-case class SemanticBlock(
+@Experimental
+final case class SemanticBlock private (
   id: SemanticBlockId,
   messages: Seq[Message],
   blockType: SemanticBlockType,
-  expectingAssistantResponse: Boolean = false
+  expectingAssistantResponse: Boolean
 ) {
+
+  /** Sets the block identifier. */
+  def withId(id: SemanticBlockId): SemanticBlock = copy(id = id)
+
+  /** Sets the messages in the block. */
+  def withMessages(messages: Seq[Message]): SemanticBlock = copy(messages = messages)
+
+  /** Sets the block classification. */
+  def withBlockType(blockType: SemanticBlockType): SemanticBlock = copy(blockType = blockType)
+
+  /** Sets whether the block awaits an assistant response. */
+  def withExpectingAssistantResponse(expectingAssistantResponse: Boolean): SemanticBlock =
+    copy(expectingAssistantResponse = expectingAssistantResponse)
+
   def addAssistantMessage(msg: AssistantMessage): SemanticBlock =
     copy(messages = messages :+ msg, expectingAssistantResponse = false)
 
@@ -148,21 +166,35 @@ case class SemanticBlock(
   def addToolMessage(msg: ToolMessage): SemanticBlock =
     copy(messages = messages :+ msg)
 
+  /** The first message's first 50 characters, `...` marking a cut (#4078). */
+  private def firstPreview: String =
+    messages.headOption.map(m => HistoryCompressor.preview(m.content)).getOrElse("No content")
+
   def getBlockSummary: String =
     blockType match {
       case SemanticBlockType.UserAssistantPair =>
-        val userContent = messages.headOption.map(_.content.take(50)).getOrElse("No content")
-        s"Q&A pair: '$userContent...'"
+        s"Q&A pair: '$firstPreview'"
       case SemanticBlockType.StandaloneAssistant =>
-        s"Assistant message: '${messages.head.content.take(50)}...'"
+        s"Assistant message: '$firstPreview'"
       case SemanticBlockType.StandaloneTool =>
-        s"Tool interaction: ${messages.head.getClass.getSimpleName}"
+        s"Tool interaction: ${messages.headOption.map(_.getClass.getSimpleName).getOrElse("no messages")}"
       case SemanticBlockType.Other =>
         s"Other block: ${messages.length} messages"
     }
 }
 
+@Experimental
 object SemanticBlock {
+
+  /** Creates a [[SemanticBlock]]; `expectingAssistantResponse` defaults to `false`. */
+  def apply(
+    id: SemanticBlockId,
+    messages: Seq[Message],
+    blockType: SemanticBlockType,
+    expectingAssistantResponse: Boolean = false
+  ): SemanticBlock =
+    new SemanticBlock(id, messages, blockType, expectingAssistantResponse)
+
   def startUserBlock(userMsg: UserMessage): SemanticBlock =
     SemanticBlock(
       id = SemanticBlockId.generate(),
@@ -211,8 +243,9 @@ object SemanticBlock {
  *  - '''StandaloneTool''': Tool output without context, may need special handling
  *  - '''Other''': Unclassified, treat conservatively
  */
-@Stable
+@Experimental
 sealed trait SemanticBlockType
+@Experimental
 object SemanticBlockType {
   case object UserAssistantPair   extends SemanticBlockType
   case object StandaloneAssistant extends SemanticBlockType

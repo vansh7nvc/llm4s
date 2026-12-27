@@ -36,6 +36,17 @@ set_is_empty() {
   [ -z "$current" ]
 }
 
+# ── Running sbt ──────────────────────────────────────────────────────────────
+
+# On Windows sbt 2's thin client cannot start its server when java's path has a space, as a default
+# JDK install does, so run sbt in this process there (#3861).
+run_sbt() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) sbt --server "$@" ;;
+    *) sbt "$@" ;;
+  esac
+}
+
 # ── Gather staged files ──────────────────────────────────────────────────────
 
 STAGED_FILES=$(git diff --cached --name-only --diff-filter=d)
@@ -56,7 +67,7 @@ done <<< "$STAGED_FILES"
 
 if [ "$BUILD_CONFIG_CHANGED" = true ]; then
   echo "Build config changed — running full build."
-  sbt scalafmtCheckAll scalafixAll compile test
+  run_sbt "scalafmtCheckAll; scalafixAll; compile; test"
   echo "All pre-commit checks passed!"
   exit 0
 fi
@@ -96,27 +107,80 @@ map_file_to_project() {
     modules/workspace/workspaceClient/*)  echo "workspaceClient" ;;
     modules/workspace/workspaceRunner/*)  echo "workspaceRunner" ;;
     modules/spring-boot-starter/*)        echo "springBootStarter" ;;
+    modules/secrets-vault/*)              echo "secretsVault" ;;
+    modules/secrets-aws/*)                echo "secretsAws" ;;
     modules/deploy-service/*)             echo "deployService" ;;
     modules/llm4s-effect/*)               echo "llm4sEffect" ;;
     modules/llm4s-zio/*)                  echo "llm4sZio" ;;
+    modules/llm4s-pekko/*)                echo "llm4sPekko" ;;
+    modules/llm4s-ox/*)                   echo "llm4sOx" ;;
     modules/java-api/*)                   echo "javaApi" ;;
+    modules/java-rag/*)                   echo "javaRag" ;;
+    modules/vectorstore-elasticsearch/*)  echo "vectorstoreElasticsearch" ;;
+    modules/vectorstore-redis/*)          echo "vectorstoreRedis" ;;
+    modules/rag-loader-api/*)             echo "ragLoaderApi" ;;
+    modules/rag-loader-testkit/*)         echo "ragLoaderTestkit" ;;
+    modules/rag-core/*)                   echo "ragCore" ;;
+    modules/rag-documents/*)              echo "ragDocuments" ;;
+    modules/rag-s3/*)                     echo "ragS3" ;;
+    modules/rag-testkit/*)                echo "ragTestkit" ;;
+    modules/reactor/*)                    echo "reactor" ;;
+    modules/spring-ai/*)                  echo "springAi" ;;
     modules/observability-prometheus/*)   echo "observabilityPrometheus" ;;
+    modules/observability-micrometer/*)   echo "observabilityMicrometer" ;;
     modules/knowledgegraph-neo4j/*)       echo "knowledgegraphNeo4j" ;;
+    modules/knowledgegraph-postgres/*)    echo "knowledgegraphPostgres" ;;
     modules/trace-opentelemetry/*)        echo "traceOpentelemetry" ;;
     modules/openai-compatible/*)          echo "openaiCompatible" ;;
+    modules/providers/azure-identity/*)   echo "azureIdentity" ;;
+    modules/spiffe/*)                     echo "spiffe" ;;
     modules/provider-testkit/*)           echo "providerTestkit" ;;
+    modules/schema-derivation/*)          echo "schemaDerivation" ;;
+    modules/schema-iron/*)                echo "schemaIron" ;;
+    modules/prompt/*)                     echo "prompt" ;;
+    modules/eval/*)                       echo "llm4sEval" ;;
+    modules/testkit/*)                    echo "testkit" ;;
+    modules/capabilities/*)               echo "capabilities" ;;
     modules/providers/bedrock/*)          echo "bedrock" ;;
     modules/providers/watsonx/*)          echo "watsonx" ;;
+    modules/providers/perplexity/*)       echo "perplexity" ;;
+    modules/providers/jlama/*)            echo "jlama" ;;
     modules/providers/jina/*)             echo "jina" ;;
+    modules/providers/jev/*)              echo "jev" ;;
     modules/providers/cohere/*)           echo "cohere" ;;
     modules/providers/voyage/*)           echo "voyage" ;;
     modules/gradle-demo/*)                echo "gradleDemo" ;;
     modules/memory-postgres/*)            echo "memoryPostgres" ;;
+    modules/memory-testkit/*)             echo "memoryTestkit" ;;
     modules/knowledgegraph/*)             echo "knowledgegraph" ;;
+    modules/doctor/*)                     echo "doctor" ;;
+    modules/repl/*)                       echo "repl" ;;
     modules/config-policy/*)              echo "configPolicy" ;;
     modules/observability/*)              echo "observability" ;;
     modules/agent-tools/*)                echo "agentTools" ;;
+    modules/tapir/*)                      echo "llm4sTapir" ;;
+    modules/sttp/*)                       echo "llm4sSttp" ;;
+    modules/agent-testkit/*)              echo "agentTestkit" ;;
+    modules/agent-checkpoint-sqlite/*)    echo "agentCheckpointSqlite" ;;
+    modules/agent-checkpoint-postgres/*)  echo "agentCheckpointPostgres" ;;
+    modules/agent-memory/*)               echo "agentMemory" ;;
+    modules/agent-a2a/*)                  echo "agentA2a" ;;
+    modules/agent-agui/*)                 echo "agentAgui" ;;
     modules/benchmarks/*)                 echo "benchmarks" ;;
+    # The comparative benchmarks (#2288): not in the root aggregate, so only a change to them compiles them.
+    modules/benchmarks-comparative/llm4s/*) echo "benchmarksComparativeLlm4s" ;;
+    modules/benchmarks-comparative/*)     echo "benchmarksComparative" ;;
+    modules/scalafix-rules/rules/*)       echo "scalafixRules" ;;
+    # The testkit projects: `scalafixTests/test` compiles the input and output and runs every rule on them.
+    modules/scalafix-rules/input-0.5/*|modules/scalafix-rules/tests-0.5/*) echo "scalafixTests05" ;;
+    modules/scalafix-rules/output/src/main/scala/fix/v1/*) echo "scalafixTests05" ;;
+    modules/scalafix-rules/input-0.6/*|modules/scalafix-rules/tests-0.6/*) echo "scalafixTests06" ;;
+    modules/scalafix-rules/output/src/main/scala/fix/v06/*) echo "scalafixTests06" ;;
+    modules/scalafix-rules/input-0.7/*|modules/scalafix-rules/tests-0.7/*) echo "scalafixTests07" ;;
+    modules/scalafix-rules/output/src/main/scala/fix/v07/*) echo "scalafixTests07" ;;
+    modules/scalafix-rules/input-1.0/*|modules/scalafix-rules/tests-1.0/*) echo "scalafixTests10" ;;
+    modules/scalafix-rules/output/src/main/scala/fix/v10/*) echo "scalafixTests10" ;;
+    modules/scalafix-rules/*)             echo "scalafixTests" ;;
     modules/anthropic/*)                  echo "anthropic" ;;
     modules/samples/*)                    echo "samples" ;;
     modules/memory/*)                     echo "memory" ;;
@@ -128,6 +192,7 @@ map_file_to_project() {
     modules/image/*)                      echo "image" ;;
     modules/agent/*)                      echo "agent" ;;
     modules/core/*)                       echo "core" ;;
+    modules/bom/*)                        echo "bom" ;;
     modules/rag/*)                        echo "rag" ;;
     modules/mcp/*)                        echo "mcp" ;;
     modules/it/*)                         echo "it" ;;
@@ -189,8 +254,38 @@ DOWNSTREAM_COMPILE=""
 propagate_downstream() {
   local proj="$1"
   case "$proj" in
+    vectorstoreElasticsearch)
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    vectorstoreRedis)
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    ragTestkit)
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    memoryTestkit)
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    javaRag)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      ;;
     javaApi)
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
+      set_add DOWNSTREAM_COMPILE javaRag
+      set_add DOWNSTREAM_COMPILE reactor
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      ;;
+    observabilityMicrometer)
+      set_add DOWNSTREAM_COMPILE springBootStarter
+      ;;
+    benchmarksComparativeLlm4s)
+      set_add DOWNSTREAM_COMPILE benchmarksComparative
+      ;;
+    springBootStarter)
+      set_add DOWNSTREAM_COMPILE springAi
       ;;
     llm4sEffect)
       set_add DOWNSTREAM_COMPILE samples
@@ -200,19 +295,41 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       ;;
+    llm4sPekko)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      ;;
+    llm4sOx)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      ;;
     media)
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
       set_add DOWNSTREAM_COMPILE rag
       set_add DOWNSTREAM_COMPILE image
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE benchmarks
+      set_add DOWNSTREAM_COMPILE javaRag
+      set_add DOWNSTREAM_COMPILE vectorstoreElasticsearch
+      set_add DOWNSTREAM_COMPILE vectorstoreRedis
+      set_add DOWNSTREAM_COMPILE ragTestkit
       ;;
     core)
       set_add DOWNSTREAM_COMPILE knowledgegraph
+      set_add DOWNSTREAM_COMPILE llm4sEval
+      set_add DOWNSTREAM_COMPILE ragLoaderApi
+      set_add DOWNSTREAM_COMPILE ragLoaderTestkit
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
       set_add DOWNSTREAM_COMPILE rag
       set_add DOWNSTREAM_COMPILE memory
       set_add DOWNSTREAM_COMPILE memoryPostgres
+      set_add DOWNSTREAM_COMPILE memoryTestkit
       set_add DOWNSTREAM_COMPILE mcp
       set_add DOWNSTREAM_COMPILE speech
       set_add DOWNSTREAM_COMPILE image
@@ -223,45 +340,139 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE voyage
       set_add DOWNSTREAM_COMPILE bedrock
       set_add DOWNSTREAM_COMPILE watsonx
+      set_add DOWNSTREAM_COMPILE perplexity
+      set_add DOWNSTREAM_COMPILE jlama
       set_add DOWNSTREAM_COMPILE jina
+      set_add DOWNSTREAM_COMPILE jev
       set_add DOWNSTREAM_COMPILE cohere
       set_add DOWNSTREAM_COMPILE openai
+      set_add DOWNSTREAM_COMPILE azureIdentity
+      set_add DOWNSTREAM_COMPILE spiffe
+      set_add DOWNSTREAM_COMPILE secretsVault
+      set_add DOWNSTREAM_COMPILE secretsAws
       set_add DOWNSTREAM_COMPILE workspaceClient
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE configPolicy
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE observability
       set_add DOWNSTREAM_COMPILE observabilityPrometheus
+      set_add DOWNSTREAM_COMPILE observabilityMicrometer
       set_add DOWNSTREAM_COMPILE traceOpentelemetry
       set_add DOWNSTREAM_COMPILE agent
+      set_add DOWNSTREAM_COMPILE agentTestkit
+      set_add DOWNSTREAM_COMPILE agentCheckpointSqlite
+      set_add DOWNSTREAM_COMPILE agentCheckpointPostgres
+      set_add DOWNSTREAM_COMPILE agentMemory
+      set_add DOWNSTREAM_COMPILE agentA2a
+      set_add DOWNSTREAM_COMPILE agentAgui
       set_add DOWNSTREAM_COMPILE agentTools
+      set_add DOWNSTREAM_COMPILE llm4sTapir
+      set_add DOWNSTREAM_COMPILE llm4sSttp
       set_add DOWNSTREAM_COMPILE knowledgegraphNeo4j
+      set_add DOWNSTREAM_COMPILE knowledgegraphPostgres
       set_add DOWNSTREAM_COMPILE gradleDemo
       set_add DOWNSTREAM_COMPILE providerTestkit
+      set_add DOWNSTREAM_COMPILE schemaDerivation
+      set_add DOWNSTREAM_COMPILE schemaIron
+      set_add DOWNSTREAM_COMPILE prompt
+      set_add DOWNSTREAM_COMPILE testkit
+      set_add DOWNSTREAM_COMPILE capabilities
+      set_add DOWNSTREAM_COMPILE doctor
+      set_add DOWNSTREAM_COMPILE repl
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE benchmarks
       set_add DOWNSTREAM_COMPILE javaApi
+      set_add DOWNSTREAM_COMPILE reactor
       set_add DOWNSTREAM_COMPILE llm4sEffect
       set_add DOWNSTREAM_COMPILE llm4sZio
+      set_add DOWNSTREAM_COMPILE llm4sPekko
+      set_add DOWNSTREAM_COMPILE llm4sOx
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
       set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE javaRag
+      set_add DOWNSTREAM_COMPILE vectorstoreElasticsearch
+      set_add DOWNSTREAM_COMPILE vectorstoreRedis
+      set_add DOWNSTREAM_COMPILE ragTestkit
       ;;
     knowledgegraph)
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
       set_add DOWNSTREAM_COMPILE rag
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE knowledgegraphNeo4j
+      set_add DOWNSTREAM_COMPILE knowledgegraphPostgres
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE benchmarks
+      set_add DOWNSTREAM_COMPILE javaRag
+      set_add DOWNSTREAM_COMPILE vectorstoreElasticsearch
+      set_add DOWNSTREAM_COMPILE vectorstoreRedis
+      set_add DOWNSTREAM_COMPILE ragTestkit
+      ;;
+    llm4sEval)
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
+      set_add DOWNSTREAM_COMPILE rag
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      set_add DOWNSTREAM_COMPILE it
+      set_add DOWNSTREAM_COMPILE benchmarks
+      set_add DOWNSTREAM_COMPILE javaRag
+      set_add DOWNSTREAM_COMPILE vectorstoreElasticsearch
+      set_add DOWNSTREAM_COMPILE vectorstoreRedis
+      set_add DOWNSTREAM_COMPILE ragTestkit
+      ;;
+    ragLoaderApi)
+      set_add DOWNSTREAM_COMPILE ragLoaderTestkit
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
+      set_add DOWNSTREAM_COMPILE rag
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      set_add DOWNSTREAM_COMPILE it
+      set_add DOWNSTREAM_COMPILE benchmarks
+      set_add DOWNSTREAM_COMPILE javaRag
+      set_add DOWNSTREAM_COMPILE vectorstoreElasticsearch
+      set_add DOWNSTREAM_COMPILE vectorstoreRedis
+      set_add DOWNSTREAM_COMPILE ragTestkit
+      ;;
+    ragLoaderTestkit)
+      set_add DOWNSTREAM_COMPILE ragS3
+      ;;
+    ragDocuments)
+      set_add DOWNSTREAM_COMPILE rag
+      ;;
+    ragS3)
+      set_add DOWNSTREAM_COMPILE rag
+      ;;
+    ragCore)
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
+      set_add DOWNSTREAM_COMPILE rag
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      set_add DOWNSTREAM_COMPILE it
+      set_add DOWNSTREAM_COMPILE benchmarks
+      set_add DOWNSTREAM_COMPILE javaRag
+      set_add DOWNSTREAM_COMPILE vectorstoreElasticsearch
+      set_add DOWNSTREAM_COMPILE vectorstoreRedis
+      set_add DOWNSTREAM_COMPILE ragTestkit
       ;;
     rag)
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE benchmarks
+      set_add DOWNSTREAM_COMPILE javaRag
       ;;
     memory)
       set_add DOWNSTREAM_COMPILE memoryPostgres
+      set_add DOWNSTREAM_COMPILE memoryTestkit
+      set_add DOWNSTREAM_COMPILE agentMemory
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
@@ -292,8 +503,11 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE javaApi
+      set_add DOWNSTREAM_COMPILE reactor
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
       set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE javaRag
       ;;
     gemini)
       set_add DOWNSTREAM_COMPILE samples
@@ -301,8 +515,11 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE javaApi
+      set_add DOWNSTREAM_COMPILE reactor
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
       set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE javaRag
       ;;
     anthropic)
       set_add DOWNSTREAM_COMPILE samples
@@ -310,20 +527,32 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE javaApi
+      set_add DOWNSTREAM_COMPILE reactor
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
       set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE javaRag
       ;;
     openaiCompatible)
+      set_add DOWNSTREAM_COMPILE spiffe
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
       set_add DOWNSTREAM_COMPILE rag
+      set_add DOWNSTREAM_COMPILE llm4sSttp
       set_add DOWNSTREAM_COMPILE openai
+      set_add DOWNSTREAM_COMPILE azureIdentity
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE configPolicy
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE benchmarks
       set_add DOWNSTREAM_COMPILE javaApi
+      set_add DOWNSTREAM_COMPILE reactor
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
       set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE javaRag
       ;;
     bedrock)
       set_add DOWNSTREAM_COMPILE samples
@@ -332,6 +561,18 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE it
       ;;
     watsonx)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE configPolicy
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    perplexity)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE configPolicy
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    jlama)
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE configPolicy
       set_add DOWNSTREAM_COMPILE workspaceSamples
@@ -347,12 +588,38 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       ;;
+    spiffe)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE configPolicy
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    azureIdentity)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE configPolicy
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    jev)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    secretsVault)
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    secretsAws)
+      set_add DOWNSTREAM_COMPILE it
+      ;;
     cohere)
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       ;;
     openai)
+      set_add DOWNSTREAM_COMPILE azureIdentity
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
       set_add DOWNSTREAM_COMPILE rag
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE configPolicy
@@ -360,8 +627,11 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE benchmarks
       set_add DOWNSTREAM_COMPILE javaApi
+      set_add DOWNSTREAM_COMPILE reactor
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
       set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE javaRag
       ;;
     workspaceShared)
       set_add DOWNSTREAM_COMPILE workspaceClient
@@ -380,13 +650,22 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE workspaceSamples
       ;;
     observability)
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
       set_add DOWNSTREAM_COMPILE rag
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE benchmarks
+      set_add DOWNSTREAM_COMPILE javaRag
+      set_add DOWNSTREAM_COMPILE vectorstoreElasticsearch
+      set_add DOWNSTREAM_COMPILE vectorstoreRedis
+      set_add DOWNSTREAM_COMPILE ragTestkit
       ;;
     observabilityPrometheus)
+      set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE observabilityMicrometer
       set_add DOWNSTREAM_COMPILE image
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
@@ -396,6 +675,16 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE it
       ;;
     agent)
+      set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE agentTestkit
+      set_add DOWNSTREAM_COMPILE agentCheckpointSqlite
+      set_add DOWNSTREAM_COMPILE agentCheckpointPostgres
+      set_add DOWNSTREAM_COMPILE agentMemory
+      set_add DOWNSTREAM_COMPILE agentA2a
+      set_add DOWNSTREAM_COMPILE agentAgui
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
       set_add DOWNSTREAM_COMPILE rag
       set_add DOWNSTREAM_COMPILE workspaceClient
       set_add DOWNSTREAM_COMPILE samples
@@ -404,15 +693,46 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE it
       set_add DOWNSTREAM_COMPILE benchmarks
       set_add DOWNSTREAM_COMPILE javaApi
+      set_add DOWNSTREAM_COMPILE reactor
       set_add DOWNSTREAM_COMPILE llm4sEffect
       set_add DOWNSTREAM_COMPILE llm4sZio
+      set_add DOWNSTREAM_COMPILE llm4sPekko
+      set_add DOWNSTREAM_COMPILE llm4sOx
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
+      set_add DOWNSTREAM_COMPILE javaRag
+      ;;
+    agentA2a)
+      # docs/guide/agents/a2a.md's snippet compiles in samples' tests
+      set_add DOWNSTREAM_COMPILE samples
+      ;;
+    agentCheckpointSqlite | agentCheckpointPostgres)
+      set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    deployService)
+      set_add DOWNSTREAM_COMPILE it
       ;;
     agentTools)
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       ;;
+    llm4sTapir)
+      set_add DOWNSTREAM_COMPILE samples
+      ;;
+    llm4sSttp)
+      set_add DOWNSTREAM_COMPILE samples
+      ;;
+    testkit)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE llm4sEffect
+      set_add DOWNSTREAM_COMPILE llm4sZio
+      set_add DOWNSTREAM_COMPILE repl
+      ;;
     providerTestkit)
+      set_add DOWNSTREAM_COMPILE ragCore
+      set_add DOWNSTREAM_COMPILE ragDocuments
+      set_add DOWNSTREAM_COMPILE ragS3
       set_add DOWNSTREAM_COMPILE rag
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
@@ -424,19 +744,53 @@ propagate_downstream() {
       set_add DOWNSTREAM_COMPILE anthropic
       set_add DOWNSTREAM_COMPILE openaiCompatible
       set_add DOWNSTREAM_COMPILE openai
+      set_add DOWNSTREAM_COMPILE azureIdentity
+      set_add DOWNSTREAM_COMPILE spiffe
       set_add DOWNSTREAM_COMPILE voyage
       set_add DOWNSTREAM_COMPILE bedrock
       set_add DOWNSTREAM_COMPILE watsonx
+      set_add DOWNSTREAM_COMPILE perplexity
+      set_add DOWNSTREAM_COMPILE jlama
       set_add DOWNSTREAM_COMPILE jina
+      set_add DOWNSTREAM_COMPILE jev
       set_add DOWNSTREAM_COMPILE cohere
       set_add DOWNSTREAM_COMPILE javaApi
+      set_add DOWNSTREAM_COMPILE reactor
       set_add DOWNSTREAM_COMPILE springBootStarter
+      set_add DOWNSTREAM_COMPILE springAi
       set_add DOWNSTREAM_COMPILE deployService
+      set_add DOWNSTREAM_COMPILE javaRag
       ;;
     knowledgegraphNeo4j)
       set_add DOWNSTREAM_COMPILE samples
       set_add DOWNSTREAM_COMPILE workspaceSamples
       set_add DOWNSTREAM_COMPILE it
+      ;;
+    knowledgegraphPostgres)
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE it
+      ;;
+    schemaDerivation)
+      set_add DOWNSTREAM_COMPILE schemaIron
+      set_add DOWNSTREAM_COMPILE samples
+      set_add DOWNSTREAM_COMPILE workspaceSamples
+      set_add DOWNSTREAM_COMPILE repl
+      ;;
+    prompt)
+      set_add DOWNSTREAM_COMPILE samples
+      ;;
+    doctor)
+      set_add DOWNSTREAM_COMPILE configPolicy
+      ;;
+    scalafixRules)
+      set_add DOWNSTREAM_COMPILE scalafixTests
+      set_add DOWNSTREAM_COMPILE scalafixTests05
+      set_add DOWNSTREAM_COMPILE scalafixTests06
+      set_add DOWNSTREAM_COMPILE scalafixTests07
+      set_add DOWNSTREAM_COMPILE scalafixTests10
+      ;;
+    repl)
+      set_add DOWNSTREAM_COMPILE samples
       ;;
   esac
 }
@@ -497,6 +851,7 @@ if ! command -v sbt &> /dev/null; then
 fi
 
 # Single SBT invocation with all commands
-sbt "${SBT_CMDS[@]}"
+# One argument: sbt 2's native client would join separate ones into a single command line (#3191)
+run_sbt "$(IFS=';'; echo "${SBT_CMDS[*]}")"
 
 echo "All pre-commit checks passed!"

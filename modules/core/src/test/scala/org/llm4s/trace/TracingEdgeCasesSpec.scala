@@ -1,5 +1,6 @@
 package org.llm4s.trace
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.llmconnect.config.TracingSettings
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
@@ -8,6 +9,7 @@ import org.scalatest.matchers.should.Matchers
 
 import scala.collection.mutable
 import scala.concurrent.duration.*
+import java.time.Instant
 
 class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
 
@@ -20,21 +22,20 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     TracingMode.fromString("OPENTELEMETRY") shouldBe TracingMode.Named("opentelemetry")
   }
 
-  it should "keep otel as an alias for opentelemetry" in {
-    TracingMode.fromString("otel") shouldBe TracingMode.Named("opentelemetry")
-    TracingMode.fromString("OTEL") shouldBe TracingMode.Named("opentelemetry")
+  it should "parse otel as Named too: the alias is the backend's to declare, not core's" in {
+    TracingMode.fromString("otel") shouldBe TracingMode.Named("otel")
+    TracingMode.fromString("OTEL") shouldBe TracingMode.Named("otel")
   }
 
   // =========================================================================
-  // Tracing.create - OpenTelemetry falls back to NoOp when class not found
+  // Tracing.fromSettings - OpenTelemetry is an error when its module is not on the classpath
   // =========================================================================
 
-  "Tracing.create" should "fall back to NoOpTracing for OpenTelemetry when module not on classpath" in {
+  "Tracing.fromSettings" should "fail for OpenTelemetry when its module is not on the classpath" in {
     val settings = TracingSettings(mode = TracingMode.Named("opentelemetry"))
 
-    val tracing = Tracing.create(settings)
-    // OpenTelemetryTracing class is not on the classpath in core tests, so it falls back
-    tracing shouldBe a[NoOpTracing]
+    // The backend is not on the classpath in core tests
+    Tracing.fromSettings(settings).isLeft shouldBe true
   }
 
   // =========================================================================
@@ -95,7 +96,13 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val events2  = mutable.Buffer.empty[TraceEvent]
     val combined = TracingComposer.combine(new RecordingTracing(events1), new RecordingTracing(events2))
 
-    combined.traceToolCall("calculator", """{"a":1}""", "42") shouldBe Right(())
+    combined.traceToolCall(
+      "calculator",
+      """{"a":1}""",
+      "42",
+      scala.concurrent.duration.Duration.Zero,
+      success = true
+    ) shouldBe Right(())
 
     events1 should have size 1
     events2 should have size 1
@@ -119,7 +126,7 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val events2  = mutable.Buffer.empty[TraceEvent]
     val combined = TracingComposer.combine(new RecordingTracing(events1), new RecordingTracing(events2))
 
-    combined.traceCompletion(createCompletion(), "gpt-4") shouldBe Right(())
+    combined.traceCompletion(createCompletion(), ModelName("gpt-4")) shouldBe Right(())
 
     events1 should have size 1
     events2 should have size 1
@@ -131,21 +138,21 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val events2  = mutable.Buffer.empty[TraceEvent]
     val combined = TracingComposer.combine(new RecordingTracing(events1), new RecordingTracing(events2))
 
-    combined.traceTokenUsage(TokenUsage(10, 5, 15), "gpt-4", "test") shouldBe Right(())
+    combined.traceTokenUsage(TokenUsage(10, 5, 15), ModelName("gpt-4"), "test") shouldBe Right(())
 
     events1 should have size 1
     events2 should have size 1
     events1.head shouldBe a[TraceEvent.TokenUsageRecorded]
   }
 
-  it should "call shutdown on all tracers" in {
+  it should "close all tracers" in {
     var shut1    = false
     var shut2    = false
-    val t1       = new RecordingTracing(mutable.Buffer.empty) { override def shutdown(): Unit = shut1 = true }
-    val t2       = new RecordingTracing(mutable.Buffer.empty) { override def shutdown(): Unit = shut2 = true }
+    val t1       = new RecordingTracing(mutable.Buffer.empty) { override def close(): Unit = shut1 = true }
+    val t2       = new RecordingTracing(mutable.Buffer.empty) { override def close(): Unit = shut2 = true }
     val combined = TracingComposer.combine(t1, t2)
 
-    combined.shutdown()
+    combined.close()
 
     shut1 shouldBe true
     shut2 shouldBe true
@@ -169,7 +176,7 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val tracer   = new RecordingTracing(events)
     val filtered = TracingComposer.filter(tracer)(_ => true)
 
-    filtered.traceCompletion(createCompletion(), "gpt-4") shouldBe Right(())
+    filtered.traceCompletion(createCompletion(), ModelName("gpt-4")) shouldBe Right(())
     events should have size 1
   }
 
@@ -178,16 +185,16 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val tracer   = new RecordingTracing(events)
     val filtered = TracingComposer.filter(tracer)(_ => true)
 
-    filtered.traceTokenUsage(TokenUsage(10, 5, 15), "m", "o") shouldBe Right(())
+    filtered.traceTokenUsage(TokenUsage(10, 5, 15), ModelName("m"), "o") shouldBe Right(())
     events should have size 1
   }
 
-  it should "delegate shutdown to underlying" in {
+  it should "delegate close to underlying" in {
     var shut     = false
-    val tracer   = new RecordingTracing(mutable.Buffer.empty) { override def shutdown(): Unit = shut = true }
+    val tracer   = new RecordingTracing(mutable.Buffer.empty) { override def close(): Unit = shut = true }
     val filtered = TracingComposer.filter(tracer)(_ => true)
 
-    filtered.shutdown()
+    filtered.close()
     shut shouldBe true
   }
 
@@ -199,7 +206,7 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val events = mutable.Buffer.empty[TraceEvent]
     val tracer = new RecordingTracing(events)
     val transformed = TracingComposer.transform(tracer) {
-      case e: TraceEvent.AgentRunEnded => e.copy(messages = Seq.empty)
+      case e: TraceEvent.AgentRunEnded => e.withMessages(Seq.empty)
       case other                       => other
     }
 
@@ -213,7 +220,13 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val tracer      = new RecordingTracing(events)
     val transformed = TracingComposer.transform(tracer)(identity)
 
-    transformed.traceToolCall("tool", "in", "out") shouldBe Right(())
+    transformed.traceToolCall(
+      "tool",
+      "in",
+      "out",
+      scala.concurrent.duration.Duration.Zero,
+      success = true
+    ) shouldBe Right(())
     events should have size 1
   }
 
@@ -231,7 +244,7 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val tracer      = new RecordingTracing(events)
     val transformed = TracingComposer.transform(tracer)(identity)
 
-    transformed.traceCompletion(createCompletion(), "gpt-4") shouldBe Right(())
+    transformed.traceCompletion(createCompletion(), ModelName("gpt-4")) shouldBe Right(())
     events should have size 1
   }
 
@@ -240,26 +253,26 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val tracer      = new RecordingTracing(events)
     val transformed = TracingComposer.transform(tracer)(identity)
 
-    transformed.traceTokenUsage(TokenUsage(10, 5, 15), "m", "o") shouldBe Right(())
+    transformed.traceTokenUsage(TokenUsage(10, 5, 15), ModelName("m"), "o") shouldBe Right(())
     events should have size 1
   }
 
-  it should "delegate shutdown to underlying" in {
+  it should "delegate close to underlying" in {
     var shut        = false
-    val tracer      = new RecordingTracing(mutable.Buffer.empty) { override def shutdown(): Unit = shut = true }
+    val tracer      = new RecordingTracing(mutable.Buffer.empty) { override def close(): Unit = shut = true }
     val transformed = TracingComposer.transform(tracer)(identity)
 
-    transformed.shutdown()
+    transformed.close()
     shut shouldBe true
   }
 
   // =========================================================================
-  // NoOpTracing.shutdown
+  // NoOpTracing.close
   // =========================================================================
 
-  "NoOpTracing" should "support shutdown without error" in {
+  "NoOpTracing" should "support close without error" in {
     val noop = new NoOpTracing()
-    noException should be thrownBy noop.shutdown()
+    noException should be thrownBy noop.close()
   }
 
   // =========================================================================
@@ -268,14 +281,16 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
 
   "ConsoleTracing" should "handle RAGOperationCompleted with all optional fields" in {
     val tracing = new ConsoleTracing()
-    val event = TraceEvent.RAGOperationCompleted(
-      "evaluate",
-      2500.millis,
-      Some(100),
-      Some(200),
-      Some(50),
-      Some(0.003)
-    )
+    val event = TraceEvent
+      .RAGOperationCompleted(
+        "evaluate",
+        2500.millis,
+        Some(100),
+        Some(200),
+        Some(50),
+        Some(0.003)
+      )
+      .withStageDurations(Map("search" -> 40.millis))
     tracing.traceEvent(event).isRight shouldBe true
   }
 
@@ -300,40 +315,25 @@ class TracingEdgeCasesSpec extends AnyFlatSpec with Matchers {
    * specs are about the composers, and the agent runtime is in `llm4s-agent` (#1242).
    */
   private def agentStateEvent(): TraceEvent.AgentRunEnded =
-    TraceEvent.AgentRunEnded("thread-1", "run-1", "assistant", "completed", Seq(UserMessage("Hello")), UsageSummary())
+    TraceEvent.AgentRunEnded(
+      "thread-1",
+      "run-1",
+      "assistant",
+      TraceEvent.RunStatus.Completed,
+      Seq(UserMessage("Hello")),
+      UsageSummary()
+    )
 
   private def createCompletion(): Completion =
     Completion(
       id = "comp-1",
-      created = 0L,
-      content = "Hello",
-      model = "gpt-4",
+      created = Instant.EPOCH,
+      model = ModelName("gpt-4"),
       message = AssistantMessage(Some("Hello"), Seq.empty)
     )
 
   /** Recording tracer for test assertions */
   private class RecordingTracing(events: mutable.Buffer[TraceEvent]) extends Tracing {
     def traceEvent(event: TraceEvent): Result[Unit] = { events += event; Right(()) }
-    def traceToolCall(toolName: String, input: String, output: String): Result[Unit] = {
-      events += TraceEvent.ToolExecuted(toolName, input, output, 0.millis, true)
-      Right(())
-    }
-    def traceError(error: Throwable, context: String): Result[Unit] = {
-      events += TraceEvent.ErrorOccurred(error, context)
-      Right(())
-    }
-    def traceCompletion(completion: Completion, model: String): Result[Unit] = {
-      events += TraceEvent.CompletionReceived(
-        completion.id,
-        model,
-        completion.message.toolCalls.size,
-        completion.message.content
-      )
-      Right(())
-    }
-    def traceTokenUsage(usage: TokenUsage, model: String, operation: String): Result[Unit] = {
-      events += TraceEvent.TokenUsageRecorded(usage, model, operation)
-      Right(())
-    }
   }
 }

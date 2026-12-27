@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Stream tokens to the terminal
+description: "Print each piece of an LLM reply as it is produced with streamComplete in Scala, and get the whole completion at the end."
+search_title: "Stream LLM tokens to the terminal in Scala"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 7
+type: recipe
 ---
 
 # Stream tokens to the terminal
@@ -15,7 +18,7 @@ Print each piece of the reply as the model produces it, and get the whole comple
 ## The problem
 
 A long answer can take seconds to generate. Streaming shows the user the first words at once.
-`streamComplete` calls your function with each `StreamedChunk` as it arrives, and returns the whole `Completion`
+`streamComplete` calls your function with each {% include api.html t="org.llm4s.llmconnect.model.StreamedChunk" %} as it arrives, and returns the whole {% include api.html t="org.llm4s.llmconnect.model.Completion" %}
 when the reply ends, so you print as you go and still get the full text and usage afterwards.
 
 ## The program
@@ -49,13 +52,13 @@ object StreamingRecipe extends RecipeApp {
     client
       .streamComplete(
         conversation,
-        CompletionOptions().withMaxTokens(200),
-        chunk =>
-          // A chunk can carry a tool call, a finish reason or reasoning instead of text: print only the text.
-          chunk.content.filter(_.nonEmpty).foreach { text =>
-            pieces += text
-            onText(text)
-          }
+        CompletionOptions().withMaxTokens(200)
+      )(chunk =>
+        // A chunk can carry a tool call, a finish reason or reasoning instead of text: print only the text.
+        chunk.contentDelta.filter(_.nonEmpty).foreach { text =>
+          pieces += text
+          onText(text)
+        }
       )
       .map(completion => Streamed(pieces.result(), completion.content))
   }
@@ -90,7 +93,7 @@ sbt "samples/runMain org.llm4s.samples.cookbook.StreamingRecipe"          # scri
 sbt "samples/runMain org.llm4s.samples.cookbook.StreamingRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 
@@ -103,7 +106,7 @@ steps; see [Streaming](../../guide/agents/streaming).
 ## Pitfalls
 
 - A chunk is not always text: it can carry a piece of a tool call, a finish reason or reasoning, with no content.
-  Print only `chunk.content`, and skip empty pieces.
+  Print only `chunk.contentDelta`, and skip empty pieces.
 - A chunk is a piece of a word as often as a whole one. Do not add spaces between chunks.
 - The callback runs on the client's thread, while the request is open. Keep it quick: hand slow work (a database
   write, a UI update across threads) to something else.

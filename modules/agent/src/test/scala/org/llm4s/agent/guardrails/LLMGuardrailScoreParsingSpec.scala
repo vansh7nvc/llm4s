@@ -1,5 +1,6 @@
 package org.llm4s.agent.guardrails
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.agent.guardrails.builtin._
 import org.llm4s.error.ValidationError
 import org.llm4s.llmconnect.LLMClient
@@ -7,6 +8,7 @@ import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import java.time.Instant
 
 /**
  * How a judge's reply is read as a score (#1405).
@@ -22,22 +24,19 @@ class LLMGuardrailScoreParsingSpec extends AnyFlatSpec with Matchers {
       Right(
         Completion(
           id = "test-id",
-          created = 0L,
-          content = reply,
-          model = "test-model",
+          created = Instant.EPOCH,
+          model = ModelName("test-model"),
           message = AssistantMessage(reply),
           usage = None
         )
       )
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
   }
 
   private def judge(reply: String, threshold: Double): Result[String] =

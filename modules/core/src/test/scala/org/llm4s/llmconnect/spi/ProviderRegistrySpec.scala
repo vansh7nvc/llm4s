@@ -1,14 +1,14 @@
 package org.llm4s.llmconnect.spi
 
-import org.llm4s.config.ProvidersConfigModel.NamedProviderConfig
+import org.llm4s.config.NamedProviderConfig
 import org.llm4s.error.ConfigurationError
-import org.llm4s.llmconnect.config.{ ContextWindowResolver, ProviderConfig }
-import org.llm4s.llmconnect.{ LLMClient, LlmClientOptions }
-import org.llm4s.model.ModelRegistryService
+import org.llm4s.llmconnect.config.ProviderConfig
+import org.llm4s.llmconnect.LLMClient
 import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
+import org.llm4s.llmconnect.spi.{ ProviderBuildContext, ProviderConfigContext }
 
 /**
  * Covers the registry that replaced core's central provider tables in #1131.
@@ -26,23 +26,23 @@ class ProviderRegistrySpec extends AnyWordSpec with Matchers:
     val id: ProviderId                 = ProviderId(name)
     val configSpec: ProviderConfigSpec = ProviderConfigSpec()
 
-    def buildConfig(providerName: String, section: NamedProviderConfig)(using
-      ContextWindowResolver
-    ): Result[ProviderConfig] = Left(ConfigurationError(s"stub $name"))
+    def buildConfig(section: NamedProviderConfig, context: ProviderConfigContext): Result[ProviderConfig] = Left(
+      ConfigurationError(s"stub $name")
+    )
 
-    def buildClient(config: ProviderConfig, options: LlmClientOptions)(using
-      ModelRegistryService
-    ): Result[LLMClient] = Left(ConfigurationError(s"stub $name"))
+    def build(config: ProviderConfig, context: ProviderBuildContext): Result[LLMClient] = Left(
+      ConfigurationError(s"stub $name")
+    )
 
   "ProviderRegistry.of" should {
     "resolve a descriptor by its id" in {
       val provider = new StubProvider("acme")
-      ProviderRegistry.of(provider).get(ProviderId("acme")) shouldBe Right(provider)
+      ProviderRegistry.of(provider).resolve(ProviderId("acme")) shouldBe Right(provider)
     }
 
     "resolve an id in any spelling, because ProviderId canonicalises" in {
       val provider = new StubProvider("acme")
-      ProviderRegistry.of(provider).get(ProviderId("  ACME ")) shouldBe Right(provider)
+      ProviderRegistry.of(provider).resolve(ProviderId("  ACME ")) shouldBe Right(provider)
     }
 
     "list registered ids in sorted canonical spelling" in {
@@ -54,7 +54,7 @@ class ProviderRegistrySpec extends AnyWordSpec with Matchers:
       val second = new StubProvider("acme")
 
       val registry = ProviderRegistry.of(first, second)
-      registry.get(ProviderId("acme")) shouldBe Right(second)
+      registry.resolve(ProviderId("acme")) shouldBe Right(second)
       registry.ids shouldBe Seq("acme")
     }
   }
@@ -69,14 +69,14 @@ class ProviderRegistrySpec extends AnyWordSpec with Matchers:
       // The test fixture provider is discovered through core's test META-INF/services, the same
       // path every provider module takes, so it stands in for any provider already on the classpath.
       val replacement = new StubProvider("fixturechat")
-      ProviderRegistry.default.withProvider(replacement).get(ProviderId("fixturechat")) shouldBe Right(replacement)
+      ProviderRegistry.default.withProvider(replacement).resolve(ProviderId("fixturechat")) shouldBe Right(replacement)
     }
   }
 
   "ProviderRegistry.withModule" should {
     "add every provider the module supplies" in {
       val module = new Llm4sProviderModule:
-        override def chatProviders: Seq[ProviderDescriptor] = Seq(new StubProvider("one"), new StubProvider("two"))
+        override def providers: Seq[ProviderDescriptor] = Seq(new StubProvider("one"), new StubProvider("two"))
 
       ProviderRegistry.of().withModule(module).ids shouldBe Seq("one", "two")
     }
@@ -112,7 +112,7 @@ class ProviderRegistrySpec extends AnyWordSpec with Matchers:
     "omit the config path when the lookup did not come from config" in {
       val message = ProviderRegistry
         .of()
-        .get(ProviderId("moonbeam"))
+        .resolve(ProviderId("moonbeam"))
         .left
         .toOption
         .getOrElse(fail("Expected an unresolved-provider error"))

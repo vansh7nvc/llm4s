@@ -1,6 +1,6 @@
 package org.llm4s.speech.io
 
-import org.llm4s.error.{ LLMError, NonRecoverableError }
+import org.llm4s.error.LLMError
 import org.llm4s.types.Result
 import org.llm4s.speech.{ GeneratedAudio, AudioMeta, AudioFormat }
 import org.llm4s.resource.ManagedResource
@@ -9,21 +9,21 @@ import java.io.{ ByteArrayOutputStream, DataOutputStream }
 import java.nio.file.{ Path, Files }
 import javax.sound.sampled.{ AudioFileFormat, AudioFormat => JAudioFormat, AudioSystem }
 import scala.util.Try
-import org.llm4s.types.TryOps
+import org.llm4s.syntax.toResult
 
 /**
  * Eliminates code duplication in WAV file generation across the speech module.
  * Provides centralized WAV file creation, format conversion, metadata validation,
  * and temporary file management.
  *
- * All generation entry points validate [[AudioMeta]] up front via [[validateMetadata]]
+ * All generation entry points validate [[org.llm4s.speech.AudioMeta AudioMeta]] up front via [[validateMetadata]]
  * so that invalid sample rates, channel counts, or bit depths fail fast with a
  * descriptive [[WavError]] rather than producing a corrupt WAV file.
  */
 object WavFileGenerator {
 
-  /** A WAV file could not be generated or saved; a [[NonRecoverableError]], as a core `ProcessingError` is. */
-  sealed trait WavError extends LLMError with NonRecoverableError
+  /** A WAV file could not be generated or saved; not retryable, as a core `ProcessingError` is not. */
+  sealed trait WavError extends LLMError
   final case class WavGenerationFailed(message: String, override val context: Map[String, String] = Map.empty)
       extends WavError
   final case class WavSaveFailed(message: String, override val context: Map[String, String] = Map.empty)
@@ -36,7 +36,7 @@ object WavFileGenerator {
   val MaxChannels: Int = 8
 
   /**
-   * Validate [[AudioMeta]] before it is used to generate or read a WAV file.
+   * Validate [[org.llm4s.speech.AudioMeta AudioMeta]] before it is used to generate or read a WAV file.
    *
    * Enforces that the sample rate is positive, the channel count is within
    * `[1, `[[MaxChannels]]`]`, and the bit depth is one of [[SupportedBitDepths]].
@@ -73,7 +73,7 @@ object WavFileGenerator {
     ManagedResource.tempFile(prefix, ".wav")
 
   /**
-   * Create a Java AudioFormat from [[AudioMeta]].
+   * Create a Java AudioFormat from [[org.llm4s.speech.AudioMeta AudioMeta]].
    */
   def createJavaAudioFormat(meta: AudioMeta): JAudioFormat =
     new JAudioFormat(
@@ -85,7 +85,7 @@ object WavFileGenerator {
     )
 
   /**
-   * Save [[GeneratedAudio]] as a WAV file using ManagedResource (eliminates duplication from AudioIO.saveWav).
+   * Save [[org.llm4s.speech.GeneratedAudio GeneratedAudio]] as a WAV file using ManagedResource (eliminates duplication from AudioIO.saveWav).
    *
    * The audio metadata is validated before writing.
    */
@@ -114,7 +114,7 @@ object WavFileGenerator {
   }
 
   /**
-   * Create [[GeneratedAudio]] from raw bytes with metadata, validating the metadata first.
+   * Create [[org.llm4s.speech.GeneratedAudio GeneratedAudio]] from raw bytes with metadata, validating the metadata first.
    */
   def createWavFromBytes(data: Array[Byte], meta: AudioMeta): Result[GeneratedAudio] =
     validateMetadata(meta).map(GeneratedAudio(data, _, AudioFormat.WavPcm16))
@@ -131,37 +131,33 @@ object WavFileGenerator {
     } yield savedPath
 
   /**
-   * Read a WAV file and return [[GeneratedAudio]], parsing actual RIFF/WAV header fields.
+   * Read a WAV file and return [[org.llm4s.speech.GeneratedAudio GeneratedAudio]] holding its samples as 16-bit PCM.
    *
-   * The parsed metadata is validated via [[validateMetadata]] so that a malformed or
-   * non-PCM file is rejected with a descriptive error rather than yielding garbage metadata.
-   *
-   * WAV header layout (little-endian):
-   *   Offset 22: NumChannels (Short)
-   *   Offset 24: SampleRate (Int)
-   *   Offset 34: BitsPerSample (Short)
-   *   Offset 44+: audio data
+   * The RIFF chunks are walked ([[AudioDecoding.parseWav]]), so a `LIST`, `fact` or extensible `fmt ` chunk is not
+   * returned as audio, and the format is read from `fmt `: 8-, 24- and 32-bit integer and 32-bit float data (as
+   * torch and soundfile write) is converted to 16-bit, so the samples keep their amplitude (#3144). A file that is not
+   * WAV, or holds another format, is a `WavGenerationFailed` naming the path and why.
    */
   def readWavFile(path: Path): Result[GeneratedAudio] =
-    Try {
-      val bytes = Files.readAllBytes(path)
-      import BinaryReader._
-      val (numChannels, _)   = bytes.read[Short](22)
-      val (sampleRate, _)    = bytes.read[Int](24)
-      val (bitsPerSample, _) = bytes.read[Short](34)
-      val meta               = AudioMeta(sampleRate = sampleRate, numChannels = numChannels, bitDepth = bitsPerSample)
-      (bytes.drop(44), meta)
-    }.toResult.left
+    Try(Files.readAllBytes(path)).toResult.left
       .map(_ => WavGenerationFailed(s"Failed to read WAV file: $path"))
-      .flatMap { case (audioData, meta) =>
-        validateMetadata(meta).map(GeneratedAudio(audioData, _, AudioFormat.WavPcm16))
+      .flatMap { bytes =>
+        AudioDecoding
+          .parseWav(bytes)
+          .getOrElse(Left(WavGenerationFailed(s"$path is not a WAV (RIFF/WAVE) file")))
+          .left
+          .map {
+            case e: WavGenerationFailed => e
+            case e                      => WavGenerationFailed(s"Failed to read WAV file $path: ${e.message}")
+          }
       }
+      .flatMap(pcm => validateMetadata(pcm.meta).map(GeneratedAudio(pcm.data, _, AudioFormat.WavPcm16)))
 
   /**
    * Utility for creating WAV headers manually (advanced usage).
    *
    * Validates the metadata, then uses BinaryWriter typeclass instances for correct
-   * little-endian encoding. Returns a [[Result]] rather than throwing, per project convention.
+   * little-endian encoding. Returns a [[org.llm4s.types.Result Result]] rather than throwing, per project convention.
    */
   def createWavHeader(dataSize: Int, meta: AudioMeta): Result[Array[Byte]] =
     for {

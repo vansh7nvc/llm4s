@@ -41,7 +41,7 @@ object EntityId {
    * Create an entity ID from a name (normalized).
    */
   def fromName(name: String): EntityId =
-    EntityId(name.toLowerCase.replaceAll("\\s+", "_"))
+    EntityId(name.toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", "_"))
 }
 
 /**
@@ -109,7 +109,7 @@ object MemoryType {
   /**
    * Parse a memory type from string.
    */
-  def fromString(s: String): MemoryType = s.toLowerCase match {
+  def fromString(s: String): MemoryType = s.toLowerCase(java.util.Locale.ROOT) match {
     case "conversation" => Conversation
     case "entity"       => Entity
     case "knowledge"    => Knowledge
@@ -159,10 +159,11 @@ final case class Memory(
     copy(metadata = metadata ++ newMetadata)
 
   /**
-   * Create a copy with an importance score.
+   * Create a copy with an importance score, clamped to [0, 1] (the infinities clamp to 0.0 and 1.0).
+   * A `NaN` score means no score: the copy's importance is `None`.
    */
   def withImportance(score: Double): Memory =
-    copy(importance = Some(math.max(0.0, math.min(1.0, score))))
+    copy(importance = if (score.isNaN) None else Some(math.max(0.0, math.min(1.0, score))))
 
   /**
    * Create a copy with an embedding vector.

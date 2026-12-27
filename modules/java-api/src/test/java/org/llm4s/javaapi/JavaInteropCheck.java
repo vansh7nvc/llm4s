@@ -124,12 +124,20 @@ public final class JavaInteropCheck {
       for (PendingInterrupt p : pending) {
         switch (p.kind()) {
           case APPROVAL -> {
-            log.add("approve:" + p.toolName() + ":" + p.argumentsJson() + ":" + p.reason().orElse("?"));
+            log.add("approve:" + p.toolName().orElse("?") + ":" + p.argumentsJson().orElse("?") + ":" + p.reason().orElse("?"));
             answers.add(Answer.approve(p.id()));
           }
           case QUESTION -> {
-            log.add("reply:" + p.toolName() + ":" + p.questionJson().orElse("?"));
+            log.add("reply:" + p.toolName().orElse("?") + ":" + p.questionJson().orElse("?"));
             answers.add(Answer.reply(p.id(), reply));
+          }
+          case MIDDLEWARE_QUESTION -> {
+            log.add("middleware:" + p.middleware().orElse("?") + ":" + p.questionJson().orElse("?"));
+            answers.add(Answer.reply(p.id(), reply));
+          }
+          case BREAKPOINT -> {
+            log.add("breakpoint:" + p.node().orElse("?") + ":" + p.phase().map(Enum::name).orElse("?"));
+            answers.add(Answer.proceed(p.id()));
           }
         }
       }
@@ -150,7 +158,9 @@ public final class JavaInteropCheck {
     switch (status.kind()) {
       case COMPLETED -> log.add("completed:" + status.answer().orElseThrow());
       case BLOCKED -> log.add("blocked:" + status.guardrail().orElseThrow() + ":" + status.reason().orElseThrow());
+      case TRUNCATED -> log.add("truncated:" + status.partialAnswer().orElseThrow());
       case STEP_LIMIT_REACHED -> log.add("step-limit");
+      case TOKEN_LIMIT_REACHED -> log.add("token-limit");
       case SUSPENDED -> log.add("suspended:" + status.pending().size());
     }
     log.add("answer:" + result.answer().orElse("-"));

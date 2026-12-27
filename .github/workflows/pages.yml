@@ -16,6 +16,12 @@ on:
       - 'modules/*/src/**'
       - 'modules/workspace/*/src/**'
       - '.github/workflows/pages.yml'
+      # The site's code and site/versions.yml (#3783), so adding or repointing a version deploys.
+      - 'site/**'
+
+  # Daily, so the GitHub numbers on the home page (scripts/update-site-stats.sh) are never more than a day old.
+  schedule:
+    - cron: '17 4 * * *'
 
   # Releases deploy by DISPATCHING this workflow on `main` from release.yml (scripts/dispatch-docs-deploy.sh), gated on
   # the Maven publish and the GitHub Release, with the release tag as `ref`.
@@ -37,22 +43,50 @@ on:
         required: false
         default: ''
         type: string
+      dry_run:
+        description: >-
+          Build only: run every build step (tag validation, checkout, Scaladoc, every version, the checks, the Pages artifact)
+          and skip the deploy. Required on any branch other than `main`, which the `github-pages` environment would
+          reject; on `main` it checks the release path without touching llm4s.org.
+        required: false
+        default: false
+        type: boolean
 
-# Sets permissions of the GITHUB_TOKEN
+# Read-only by default; only the deploy job may write to Pages (#2306, OpenSSF Scorecard Token-Permissions).
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
-# Allow only one concurrent deployment
+# Allow only one concurrent deployment. A build-only run gets a group of its own, per ref: GitHub keeps one pending run
+# per group, so a dry run sharing `pages` could displace (cancel) a real deploy waiting behind the current one.
 concurrency:
-  group: "pages"
+  group: ${{ inputs.dry_run && format('pages-dry-run-{0}', github.ref) || 'pages' }}
   cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # The Pages artifact: the Scaladoc, the versions, llms.txt and the root's files are assembled here.
+      SITE_ROOT: ${{ github.workspace }}/site/out/root
+    permissions:
+      contents: read
+      pages: read  # actions/configure-pages reads the site configuration
     steps:
+      # Only a run on `main` can deploy (the `github-pages` environment allows that branch alone). A run started anywhere
+      # else must say it is build-only, so it fails here, in seconds, instead of building for minutes and then being
+      # rejected by the environment, which is how #1152 surfaced.
+      - name: Check where this run may deploy
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          RUN_REF: ${{ github.ref }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            echo "::notice::Build-only run (dry_run): the deploy job is skipped and llm4s.org is not changed."
+          elif [ "$RUN_REF" != refs/heads/main ]; then
+            echo "::error::Only a run on main can deploy to the github-pages environment; this one is on $RUN_REF. Dispatch it on main, or pass -f dry_run=true to build without deploying."
+            exit 1
+          fi
+
       # The input reaches the checkout's `ref`, not a shell, but it is still checked first: only a release tag
       # (v1.2.3, v1.2.3-RC1) is accepted, and `refs/tags/` below stops a branch of the same name from being built.
       - name: Validate the requested ref
@@ -66,66 +100,96 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The requested release tag, or else the ref this run was started on.
           ref: ${{ inputs.ref != '' && format('refs/tags/{0}', inputs.ref) || github.ref }}
           fetch-depth: 0  # needed for `git describe` to see release tags
 
-      - name: Setup Ruby
-        uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: '3.2'
-          bundler-cache: true
-          working-directory: docs
-
-      - name: Setup Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-          cache: 'sbt'
-
-      - name: Setup sbt
-        uses: sbt/setup-sbt@v1
-
-      - name: Setup Pages
-        id: pages
-        uses: actions/configure-pages@v6
-
-      - name: Extract version from sbt
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # The site is the versions of site/versions.yml, each built from its own git ref by this checkout's site/ code
+      # (#3770). A release tag from before the cutover (#3785) has no such code: its docs are a version, built from main.
+      - name: Check the ref has the versioned site
         run: |
-          # Working version of this commit. On an untagged main, sbt-dynver returns
-          # something like 0.4.0+3-abc1234-SNAPSHOT, which is NOT resolvable from
-          # Maven Central. It is fine to display, but must never appear in an
-          # install snippet.
-          VERSION=$(sbt -no-colors 'print version' | tail -1 | tr -d '\n')
-
-          # Latest published release, from the GitHub Releases API. Install snippets use
-          # this, and it is deliberately NOT `git describe`: a tag exists from the moment
-          # it is pushed, whereas a Release is created only after `sbt ci-release` has
-          # actually published (see release.yml). `git describe` also answers "newest tag
-          # reachable from this ref", which silently gives the wrong answer when a newer
-          # release is still publishing, or when a release was cut from a branch other
-          # than the one being built.
-          LATEST=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null | sed 's/^v//')
-          if [ -z "$LATEST" ]; then
-            echo "::error::No published GitHub Release found; cannot determine the published version."
+          if [ ! -f site/versions/root.ts ]; then
+            echo "::error::This ref predates the versioned docs site (#3785). Its docs are built as a version, from main: see site/versions.yml."
             exit 1
           fi
 
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "latest_release=$LATEST" >> $GITHUB_OUTPUT
-          echo "Build version: $VERSION / latest release: $LATEST"
+      # Ruby and site/frozen/Gemfile's bundle are for the frozen Jekyll versions only (1.0).
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: '3.2'
+          bundler-cache: true
+          working-directory: site/frozen
 
-          sed -i "s/^version:.*/version: \"$VERSION\"/" docs/_data/project.yml
-          sed -i "s/^latest_release:.*/latest_release: \"$LATEST\"/" docs/_data/project.yml
+      - name: Setup Java
+        id: setup-java
+        continue-on-error: true
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          problem-matcher: true
 
-          echo "Updated docs/_data/project.yml:"
-          cat docs/_data/project.yml
+      - name: Wait before retrying Java setup
+        if: steps.setup-java.outcome == 'failure'
+        run: sleep 20
+
+      - name: Retry Java setup
+        if: steps.setup-java.outcome == 'failure'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          problem-matcher: true
+
+      # The sbt dependency cache that dependency-cache.yml saves, restored without saving. Written out rather than through
+      # .github/actions/restore-sbt-deps because the checkout above may be an older release tag that has neither that
+      # action nor scripts/sbt-deps-cache-key.sh. So it restores the newest entry by prefix (the key below never matches).
+      # The paths must be, string for string, the ones that script writes for ubuntu, or the restore misses.
+      - name: Restore the sbt dependency cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/.sbt
+            /home/runner/.cache/coursier
+            !/home/runner/.sbt/*.lock
+            !/home/runner/**/ivydata-*.properties
+          key: sbt-deps-v2-${{ runner.os }}-pages
+          restore-keys: |
+            sbt-deps-v2-${{ runner.os }}-
+
+      - name: Setup sbt
+        id: setup-sbt
+        continue-on-error: true
+        uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+        with:
+          disk-cache: false  # the docs build runs on an empty disk cache: it reads Scaladoc's warnings (#3191)
+
+      - name: Wait before retrying sbt setup
+        if: steps.setup-sbt.outcome == 'failure'
+        run: sleep 20
+
+      - name: Retry sbt setup
+        if: steps.setup-sbt.outcome == 'failure'
+        uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+        with:
+          disk-cache: false  # the docs build runs on an empty disk cache: it reads Scaladoc's warnings (#3191)
+
+      # sbt 2's launcher runs its native client, which joins separate command arguments into one command line; on
+      # Linux and macOS, `--server` in the machine sbtopts runs `sbt a b c` one command after another, as sbt 1 did
+      # (#3191). Not .sbtopts: the Windows launcher passes that file's lines to the JVM, and its steps pass one command.
+      - name: Run sbt in server mode
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          dir="${XDG_CONFIG_HOME:-$HOME/.config}/sbt"
+          mkdir -p "$dir" && echo --server >> "$dir/sbtopts"
+
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Generate Scaladoc
         run: |
@@ -136,12 +200,15 @@ jobs:
           # moved rag, knowledgegraph, memory, memory-postgres and mcp out of it, and a
           # core-only build silently dropped their API pages. See the `docs` project in
           # build.sbt for what it spans and how to keep it current.
+          # Anything listed here makes the build a snapshot.
+          git status --short
           sbt "docs/doc"
 
-          SCALADOC_DIR=$(find modules/docs/target -name "api" -type d | grep "scala-3" | head -1)
+          # sbt 2 writes it under the root's target/out (#3191)
+          SCALADOC_DIR=$(find target/out/jvm -maxdepth 3 -type d -path "*/scala-3*/llm4s-docs/api" | head -1)
 
           if [ -z "$SCALADOC_DIR" ] || [ ! -d "$SCALADOC_DIR" ]; then
-            echo "::error::Aggregate Scaladoc not found under modules/docs/target."
+            echo "::error::Aggregate Scaladoc not found under target/out/jvm/scala-3*/llm4s-docs/api."
             exit 1
           fi
 
@@ -166,30 +233,129 @@ jobs:
             exit 1
           fi
 
-          mkdir -p docs/scaladoc
-          cp -r "$SCALADOC_DIR"/* docs/scaladoc/
+          mkdir -p "$SITE_ROOT/scaladoc"
+          cp -r "$SCALADOC_DIR"/* "$SITE_ROOT/scaladoc/"
           echo "Scaladoc copied successfully"
 
-      - name: Build Jekyll site
-        working-directory: docs
+      # The Scaladoc's source links point at the release tag being deployed (`main` for a snapshot), it links JDK and
+      # Scala library types, and every `{% include api.html t="..." %}` in the guides has its page (#2291).
+      - name: Check the Scaladoc's cross-links and the guides' API links
         run: |
-          bundle install
-          bundle exec jekyll build --baseurl "${{ steps.pages.outputs.base_path }}"
+          REV=$(git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || echo main)
+          scripts/check-scaladoc-crosslinks.sh "$SITE_ROOT/scaladoc" "$REV"
+          scripts/check-api-links.sh "$SITE_ROOT/scaladoc"
+
+      # The Scaladoc gets a sitemap of its own (#2318), which the root's sitemap.xml lists (site/versions/root.ts).
+      - name: Generate the Scaladoc's sitemap
+        run: scripts/generate-scaladoc-sitemap.sh "$SITE_ROOT"
+
+      # The stars, forks, contributors, merged pull requests and releases in docs/_data/stats.yml, from the GitHub API on
+      # the day of the build. A failed call keeps the committed numbers. Each version is built from its git ref, so the
+      # build step below hands this file to site/build.sh (SITE_STATS) in place of the ref's.
+      - name: Refresh the GitHub numbers on the home page
         env:
-          JEKYLL_ENV: production
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/update-site-stats.sh "$GITHUB_REPOSITORY"
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install the site's dependencies
+        working-directory: site
+        run: npm ci --no-audit --no-fund
+
+      # The Scaladoc's types in the site's search (#3784): a Pagefind index of them beside the Scaladoc, at
+      # /scaladoc/pagefind/, which each Starlight version merges into its own search.
+      - name: Index the Scaladoc for the site's search
+        working-directory: site
+        run: node search/scaladoc-index.ts --scaladoc "$SITE_ROOT/scaladoc"
+
+      # Every Starlight version of site/versions.yml, each from its own git ref (the latest release's tag, main as
+      # /next/). One that fails to build fails the deploy: the latest version is the site.
+      - name: Build the Starlight versions
+        working-directory: site
+        env:
+          DOCS_SCALADOC_SEARCH: /scaladoc/pagefind/
+          SITE_STATS: ${{ github.workspace }}/docs/_data/stats.yml
+        run: node versions/cli.ts build --kind starlight
+
+      # Titles and descriptions, share cards, the version's sitemap, the theme's links and the navigation (#3784), on the
+      # version readers land on.
+      - name: Check the latest version
+        working-directory: site
+        run: checks/run.sh "$(node versions/cli.ts list --latest yes | cut -f3)"
+
+      # The Jekyll site at each frozen version's tag (v1.0.0), built with this checkout's bundle (site/frozen/Gemfile), and
+      # marked noindex. A frozen version that fails to build is left out of the site and the version menu, with a
+      # warning: an old version never stops the deploy of the latest.
+      - name: Build the frozen Jekyll versions
+        id: frozen
+        continue-on-error: true
+        working-directory: site
+        run: node versions/cli.ts build --kind jekyll --bundle-dir frozen
+
+      - name: Report a frozen version left out
+        if: steps.frozen.outcome != 'success'
+        run: echo "::warning::A frozen Jekyll version failed to build and is left out of this deploy (see the step before this one)."
+
+      # Each version under /<version>/, its images, fonts and PDFs in one shared pool, /_assets/<sha-256 prefix>.<ext>
+      # (site/versions/assets.ts), and /versions.json for the version menu, listing the versions deployed.
+      - name: Add the versions to the site
+        working-directory: site
+        run: node versions/cli.ts merge --into "$SITE_ROOT" --built yes
+
+      # llms.txt, llms-full.txt and llm4s-rules.md are generated from the pages, never kept by hand (#2287): from the
+      # latest version's docs/ at its ref, linking its pages, and again under /llms/<major.minor>/ for it and the
+      # previous minor. The build fails when a file is missing, llms.txt links a page that does not exist, or a Scala
+      # block of a page that is not compile-checked lacks its marker.
+      - name: Build llms.txt and llms-full.txt
+        run: |
+          IFS=$'\t' read -r VERSION REF BASE < <(cd site && node versions/cli.ts list --latest yes)
+          git show "$REF:project/DocSnippets.scala" > "$RUNNER_TEMP/DocSnippets.scala"
+          RELEASE="${REF#docs-}"  # a docs-only tag (docs-1.1.0) names its release as a release tag (v1.1.0) does
+          scripts/build-llms-txt.sh "${RELEASE#v}" "$SITE_ROOT" "site/.work/$VERSION/docs" "$RUNNER_TEMP/DocSnippets.scala" \
+            "site/out/reports/$VERSION/path-map.json"
+
+      # What is served outside the versions (site/versions/root.ts): / and every unversioned URL the Jekyll site served
+      # redirect into the latest version, with 404.html, robots.txt, the sitemap index and the news feeds. It fails
+      # when a redirect's target is not in the site.
+      - name: Write the site's root
+        run: |
+          cp docs/CNAME "$SITE_ROOT/CNAME"
+          cd site && node versions/cli.ts root --into "$SITE_ROOT"
+
+      # The search gate (#3784): every query of scripts/search-queries.tsv, the Scaladoc ones included (docs-site.yml
+      # runs the guide ones on each pull request), typed into the search box of /next/ in headless Chrome, each expected
+      # page in the top 3. /next/ because the queries follow main's pages. About 40 seconds.
+      - name: Search gate (next, every query)
+        working-directory: site
+        run: node checks/search.ts --root "$SITE_ROOT" --base /next/
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
-          path: docs/_site
+          path: ${{ env.SITE_ROOT }}
 
   deploy:
+    # A push has no inputs, so `inputs.dry_run` is empty there and the deploy runs.
+    if: ${{ inputs.dry_run != true }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     needs: build
+    permissions:
+      pages: write     # to deploy to GitHub Pages
+      id-token: write  # to verify the deployment originates from an appropriate source
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          # Milliseconds (the action's default is 10 minutes): a margin for a slow sync, not a size budget. The artifact's
+          # size is kept down by the shared asset pool above (part of #3770).
+          timeout: 1200000

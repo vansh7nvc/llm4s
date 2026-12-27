@@ -1,7 +1,8 @@
 package org.llm4s.imageprocessing.provider.geminiclient
 
+import org.llm4s.security.Secret
 import org.llm4s.error.NetworkError
-import org.llm4s.http.{ HttpRawResponse, HttpResponse, Llm4sHttpClient, MultipartPart, StreamingHttpResponse }
+import org.llm4s.http.{ HttpRequest, HttpResponse, Llm4sHttpClient }
 import org.llm4s.imageprocessing._
 import org.llm4s.types.Result
 import org.llm4s.imageprocessing.config.GeminiVisionConfig
@@ -14,24 +15,16 @@ import java.awt.image.BufferedImage
 import java.awt.Color
 import java.nio.file.Files
 import javax.imageio.ImageIO
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 import scala.util.{ Failure, Success, Try }
 
 /** Test double for the HTTP layer: every request gets the same canned outcome. */
 class FixedHttpClient(outcome: Result[HttpResponse]) extends Llm4sHttpClient {
-  override def get(u: String, h: Map[String, String], p: Map[String, String], t: FiniteDuration)          = outcome
-  override def post(u: String, h: Map[String, String], b: String, t: FiniteDuration)                      = outcome
-  override def postBytes(u: String, h: Map[String, String], d: Array[Byte], t: FiniteDuration)            = outcome
-  override def postMultipart(u: String, h: Map[String, String], p: Seq[MultipartPart], t: FiniteDuration) = outcome
-  override def put(u: String, h: Map[String, String], b: String, t: FiniteDuration)                       = outcome
-  override def delete(u: String, h: Map[String, String], t: FiniteDuration)                               = outcome
-  override def postRaw(u: String, h: Map[String, String], b: String, t: FiniteDuration) =
-    outcome.map(r => HttpRawResponse(r.statusCode, r.body.getBytes, r.headers))
-  override def postStream(u: String, h: Map[String, String], b: String, t: FiniteDuration) =
-    outcome.map(r => StreamingHttpResponse(r.statusCode, new java.io.ByteArrayInputStream(r.body.getBytes), r.headers))
+  override def send(request: HttpRequest) = outcome.map(_.toStreaming)
 }
 
 /** A [[GeminiVisionClient]] whose HTTP layer answers with a canned outcome. */
+@scala.annotation.nowarn("cat=deprecation")
 class MockGeminiVisionClient(config: GeminiVisionConfig, mockResponse: Try[(Int, String)])
     extends GeminiVisionClient(
       config,
@@ -42,13 +35,14 @@ class MockGeminiVisionClient(config: GeminiVisionConfig, mockResponse: Try[(Int,
       )
     )
 
+@scala.annotation.nowarn("cat=deprecation") // the bespoke vision clients are deprecated (#3155)
 class GeminiVisionClientSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEach {
 
   private val testConfig = GeminiVisionConfig(
-    apiKey = "test-key",
+    apiKey = Secret("test-key"),
     model = "gemini-3.6-flash",
-    connectTimeoutSeconds = 5,
-    requestTimeoutSeconds = 10
+    connectTimeout = 5.seconds,
+    requestTimeout = 10.seconds
   )
 
   // Valid JSON response from Gemini with 'person' and 'tree' keywords for tag/object extraction
@@ -150,7 +144,7 @@ class GeminiVisionClientSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     result.isRight shouldBe true
     result.foreach { r =>
       r.description should include("person")
-      r.confidence shouldBe 0.85
+      r.confidence shouldBe None
     }
   }
 
@@ -174,11 +168,11 @@ class GeminiVisionClientSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     }
   }
 
-  it should "extract text from response using 'says' pattern" in {
+  it should "leave text empty in analyzeImage, and return the reply itself from extractText (#3148)" in {
     val client = new MockGeminiVisionClient(testConfig, Success((200, validGeminiJson)))
-    val result = client.analyzeImage(tempImageFile.toString, None)
-    result.isRight shouldBe true
-    result.foreach(r => r.text shouldBe Some("hello"))
+    client.analyzeImage(tempImageFile.toString, None).map(_.text) shouldBe Right(None)
+    client.extractText(tempImageFile.toString) shouldBe
+      Right("A person standing near a tree outdoors. The image contains text says \"hello\".")
   }
 
   it should "return None for text when no text pattern is found" in {

@@ -1,5 +1,6 @@
 package org.llm4s.agent.guardrails.builtin
 
+import org.llm4s.annotation.Stable
 import org.llm4s.agent.guardrails.{ InputGuardrail, OutputGuardrail }
 import org.llm4s.error.ValidationError
 import org.llm4s.security.RegexSafetyManager
@@ -11,7 +12,7 @@ import scala.util.matching.Regex
 /**
  * Rejects text in which a regular expression finds no match.
  *
- * Works as both an [[InputGuardrail]] and an [[OutputGuardrail]]. Use it to enforce a format (an email address,
+ * Works as both an [[org.llm4s.agent.guardrails.InputGuardrail InputGuardrail]] and an [[org.llm4s.agent.guardrails.OutputGuardrail OutputGuardrail]]. Use it to enforce a format (an email address,
  * a phone number, an order id) or to require that some text is present.
  *
  * The pattern is searched for, not matched against the whole text: `[0-9]+` accepts `order 66`. Anchor the
@@ -25,9 +26,9 @@ import scala.util.matching.Regex
  * matching, and a match that exceeds its character-access budget (the guard against catastrophic backtracking)
  * is aborted. Only the companion's `String` factories also pre-screen the pattern itself: there a pattern that
  * is `null`, empty after trimming, longer than 1000 characters, or matches a known catastrophic-backtracking
- * shape is refused. The shape check is a rough textual heuristic aimed at nested quantifiers and quantified
- * alternation (it refuses `(a+)+` and `(cat|dog)*`): it refuses some harmless patterns and misses some
- * dangerous ones. A
+ * shape is refused. The shape check is a rough textual heuristic aimed at nested quantifiers and at quantified
+ * alternations whose alternatives overlap (it refuses `(a+)+` and `(a|ab)*`, and takes `(cat|dog)*`): it refuses
+ * some harmless patterns and misses some dangerous ones. A
  * pattern passed as a [[scala.util.matching.Regex]] or a compiled `java.util.regex.Pattern` (the constructors,
  * `RegexValidator(regex)`, [[RegexValidator.email]], [[RegexValidator.phone]] and
  * [[RegexValidator.alphanumeric]]) is used as given, with no pre-screen; its matching is still bounded.
@@ -59,7 +60,7 @@ import scala.util.matching.Regex
  * orderId.validate("ORD-123456\n") // Right: `$` also accepts one trailing line break
  * orderId.validate("ORD-12")       // Left(ValidationError): "Order ids look like ORD-123456"
  *
- * agent.run(query, tools, inputGuardrails = Seq(RegexValidator.email))
+ * Agent.builder("assistant", client).withInputGuardrails(RegexValidator.email).build()
  * }}}
  *
  * @param compiledPattern    the pattern to search for, already compiled; used as given, without the safety
@@ -70,7 +71,8 @@ import scala.util.matching.Regex
  *                           companion's `String` factories set it when the pattern is refused or does not
  *                           compile
  */
-class RegexValidator(
+@Stable
+final class RegexValidator private (
   compiledPattern: Pattern,
   patternDescription: String,
   errorMessage: Option[String] = None,
@@ -79,25 +81,12 @@ class RegexValidator(
     with OutputGuardrail {
 
   /**
-   * Build a validator from a Scala [[scala.util.matching.Regex]].
-   *
-   * The pattern is used as given, without the safety manager's pre-screen of its shape and length; matching is
-   * still bounded.
-   *
-   * @param pattern       the pattern to search for
-   * @param errorMessage  the detail to report on a plain mismatch
-   * @param fallbackError when set, `validate` fails every text with this detail
-   */
-  def this(pattern: Regex, errorMessage: Option[String], fallbackError: Option[String]) =
-    this(pattern.pattern, pattern.toString, errorMessage, fallbackError)
-
-  /**
    * Build a validator from a Scala [[scala.util.matching.Regex]] with a custom mismatch message.
    *
    * @param pattern      the pattern to search for
    * @param errorMessage the detail to report on a plain mismatch
    */
-  def this(pattern: Regex, errorMessage: Option[String]) =
+  private def this(pattern: Regex, errorMessage: Option[String]) =
     this(pattern.pattern, pattern.toString, errorMessage, None)
 
   /**
@@ -105,7 +94,7 @@ class RegexValidator(
    *
    * @param pattern the pattern to search for
    */
-  def this(pattern: Regex) =
+  private def this(pattern: Regex) =
     this(pattern.pattern, pattern.toString, None, None)
 
   /**
@@ -130,7 +119,7 @@ class RegexValidator(
               )
             )
           case Left(error) =>
-            Left(ValidationError.invalid("value", s"Regex security error: $error"))
+            Left(ValidationError.invalid("value", s"Regex security error: ${error.message}"))
         }
     }
 
@@ -163,7 +152,7 @@ object RegexValidator {
         new RegexValidator(
           Pattern.compile("(?!)"),
           pattern,
-          fallbackError = Some(s"Invalid or unsafe regex pattern: $error")
+          fallbackError = Some(s"Invalid or unsafe regex pattern: ${error.message}")
         )
     }
 
@@ -178,6 +167,17 @@ object RegexValidator {
    */
   def apply(pattern: Regex): RegexValidator =
     new RegexValidator(pattern)
+
+  /**
+   * Create a validator that searches for a [[scala.util.matching.Regex]], with a custom mismatch message. The pattern
+   * is used as given, as with the one-argument `Regex` factory.
+   *
+   * @param pattern      the pattern to search for
+   * @param errorMessage the detail to report when the pattern is not found
+   * @return the validator
+   */
+  def apply(pattern: Regex, errorMessage: String): RegexValidator =
+    new RegexValidator(pattern, Some(errorMessage))
 
   /**
    * Create a validator for a string pattern with a custom mismatch message.
@@ -197,7 +197,7 @@ object RegexValidator {
           Pattern.compile("(?!)"),
           pattern,
           Some(errorMessage),
-          Some(s"Invalid or unsafe regex pattern: $error")
+          Some(s"Invalid or unsafe regex pattern: ${error.message}")
         )
     }
 

@@ -1,15 +1,16 @@
 package org.llm4s.agent.guardrails.rag
 
-import org.llm4s.agent.guardrails.GuardrailAction
+import org.llm4s.annotation.Experimental
+import org.llm4s.agent.graph.middleware.ModelContext
+import org.llm4s.agent.guardrails.{ GuardrailAction, JudgeFence }
 import org.llm4s.error.ValidationError
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
+import org.llm4s.util.Margin.margin
 import org.slf4j.LoggerFactory
 
 import java.util.Locale
-
-import scala.util.Try
 
 /**
  * Result of source attribution evaluation.
@@ -20,7 +21,7 @@ import scala.util.Try
  * @param uncitedClaims Claims that should have been cited but weren't
  * @param explanation Brief explanation of the evaluation
  */
-final case class SourceAttributionResult(
+final private[guardrails] case class SourceAttributionResult(
   hasAttributions: Boolean,
   attributionScore: Double,
   citedSources: Seq[String],
@@ -66,6 +67,7 @@ final case class SourceAttributionResult(
  * @param minAttributionScore Minimum attribution quality score (default: 0.5)
  * @param onFail Action to take when attribution is insufficient (default: Block)
  */
+@Experimental
 class SourceAttributionGuardrail(
   val llmClient: LLMClient,
   val requireAttributions: Boolean = true,
@@ -85,6 +87,13 @@ class SourceAttributionGuardrail(
    * Validate that response properly attributes sources.
    */
   override def validateWithContext(output: String, context: RAGContext): Result[String] =
+    checked(output, context, llmClient)
+
+  /** As `validateWithContext(output, context)`, the judge called through `hook.accounted(llmClient)`, so its call is counted. */
+  override def validateWithContext(output: String, context: RAGContext, hook: ModelContext): Result[String] =
+    checked(output, context, hook.accounted(llmClient))
+
+  private def checked(output: String, context: RAGContext, client: LLMClient): Result[String] =
     if (context.retrievedChunks.isEmpty) {
       // No sources to attribute - pass through
       Right(output)
@@ -92,8 +101,8 @@ class SourceAttributionGuardrail(
       // Attributions not required - pass through
       Right(output)
     } else {
-      evaluateAttribution(output, context).flatMap { result =>
-        if (result.attributionScore >= minAttributionScore) {
+      evaluateAttribution(output, context, client).flatMap { result =>
+        if (JudgeScores.reaches(result.attributionScore, minAttributionScore)) {
           Right(output)
         } else {
           handleFailure(output, result)
@@ -130,8 +139,8 @@ class SourceAttributionGuardrail(
           ValidationError.invalid(
             "source_attribution",
             s"Response does not properly attribute sources. " +
-              s"Attribution score: ${"%.2f".format(result.attributionScore)} " +
-              s"(required: ${"%.2f".format(minAttributionScore)}).${uncitedInfo}"
+              s"Attribution score: ${"%.2f".formatLocal(Locale.ROOT, result.attributionScore)} " +
+              s"(required: ${"%.2f".formatLocal(Locale.ROOT, minAttributionScore)}).${uncitedInfo}"
           )
         )
 
@@ -150,16 +159,21 @@ class SourceAttributionGuardrail(
   private def warnNotAttributed(result: SourceAttributionResult, outcome: String): Unit =
     logger.warn(
       s"$name: response does not properly attribute sources (attribution score " +
-        s"${"%.2f".format(result.attributionScore)}, required ${"%.2f".format(minAttributionScore)}, " +
+        s"${"%.2f".formatLocal(Locale.ROOT, result.attributionScore)}, required ${"%.2f".formatLocal(Locale.ROOT, minAttributionScore)}, " +
         s"${result.uncitedClaims.size} uncited claim(s)) - $outcome"
     )
 
   /**
    * Evaluate the source attribution in the response.
    */
-  private def evaluateAttribution(output: String, context: RAGContext): Result[SourceAttributionResult] = {
-    val systemPrompt = buildSystemPrompt()
-    val userPrompt   = buildUserPrompt(output, context)
+  private def evaluateAttribution(
+    output: String,
+    context: RAGContext,
+    client: LLMClient
+  ): Result[SourceAttributionResult] = {
+    val fence        = JudgeFence.around((output +: context.sources) ++ context.retrievedChunks)
+    val systemPrompt = buildSystemPrompt() + "\n\n" + fence.notice
+    val userPrompt   = buildUserPrompt(output, context, fence)
 
     val conversation = Conversation(
       Seq(
@@ -169,12 +183,12 @@ class SourceAttributionGuardrail(
     )
 
     val options = CompletionOptions(
-      temperature = 0.0,
+      temperature = Some(0.0),
       maxTokens = Some(400)
     )
 
     for {
-      completion <- llmClient.complete(conversation, options)
+      completion <- client.complete(conversation, options)
       result     <- parseAttributionResult(completion.message.content)
     } yield result
   }
@@ -202,11 +216,11 @@ class SourceAttributionGuardrail(
       |- Use phrases like "according to...", "the source states...", "[Source: ...]"
       |- Clearly connect claims to source material""".stripMargin
 
-  private def buildUserPrompt(output: String, context: RAGContext): String = {
+  private def buildUserPrompt(output: String, context: RAGContext, fence: JudgeFence): String = {
     val sourcesInfo = if (context.sources.nonEmpty) {
       val sourceList = context.sources.zipWithIndex
         .map { case (src, i) =>
-          s"  ${i + 1}. $src"
+          s"  ${i + 1}.\n${fence.wrap(src)}"
         }
         .mkString("\n")
       s"Available sources:\n$sourceList"
@@ -216,40 +230,34 @@ class SourceAttributionGuardrail(
 
     val chunksPreview = context.retrievedChunks.zipWithIndex
       .map { case (chunk, i) =>
-        s"[Chunk ${i + 1}]: ${chunk.take(200)}${if (chunk.length > 200) "..." else ""}"
+        s"[Chunk ${i + 1}]:\n${fence.wrap(JudgeFence.excerpt(chunk, 200))}"
       }
       .mkString("\n")
 
-    s"""$sourcesInfo
+    margin"""$sourcesInfo
        |
        |Source content preview:
        |$chunksPreview
        |
        |Response to evaluate:
-       |\"\"\"
-       |$output
-       |\"\"\"
+       |${fence.wrap(output)}
        |
-       |Evaluate whether this response properly attributes information to the sources.""".stripMargin
+       |Evaluate whether this response properly attributes information to the sources."""
   }
 
   /**
    * Parse the structured attribution result from LLM response.
    */
   private def parseAttributionResult(response: String): Result[SourceAttributionResult] = {
-    val lines = response.split("\n").map(_.trim).filter(_.nonEmpty)
+    val lines = response.split("\n").map(_.trim).filter(_.nonEmpty).toSeq
 
     val hasAttributions = lines.find(_.startsWith("HAS_ATTRIBUTIONS:")).exists { line =>
       line.stripPrefix("HAS_ATTRIBUTIONS:").trim.toUpperCase(Locale.ROOT).startsWith("YES")
     }
 
-    val attributionScore = lines
-      .find(_.startsWith("ATTRIBUTION_SCORE:"))
-      .flatMap { line =>
-        val value = line.stripPrefix("ATTRIBUTION_SCORE:").trim.replaceAll("[^0-9.]", "")
-        Try(value.toDouble).toOption.map(s => Math.max(0.0, Math.min(1.0, s)))
-      }
-      .getOrElse(if (hasAttributions) 0.5 else 0.0)
+    // Read as LLMGuardrail reads a score (#3234): a number from 0 to 1, never clamped; a missing or unreadable
+    // ATTRIBUTION_SCORE is a Left, never a default score.
+    val attributionScoreRead = JudgeScores.required(lines, "ATTRIBUTION_SCORE:", "source_attribution_parse", response)
 
     val citedSources = lines
       .find(_.startsWith("CITED_SOURCES:"))
@@ -274,7 +282,7 @@ class SourceAttributionGuardrail(
       .map(_.stripPrefix("EXPLANATION:").trim)
       .getOrElse("No explanation provided")
 
-    Right(
+    attributionScoreRead.map { attributionScore =>
       SourceAttributionResult(
         hasAttributions = hasAttributions,
         attributionScore = attributionScore,
@@ -282,10 +290,11 @@ class SourceAttributionGuardrail(
         uncitedClaims = uncitedClaims,
         explanation = explanation
       )
-    )
+    }
   }
 }
 
+@Experimental
 object SourceAttributionGuardrail {
 
   /**

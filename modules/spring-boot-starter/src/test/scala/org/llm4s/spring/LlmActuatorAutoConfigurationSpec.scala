@@ -1,5 +1,6 @@
 package org.llm4s.spring
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.javaapi.{ JLlmClient, JLlmClientTestFactory }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
@@ -9,16 +10,17 @@ import org.scalatest.matchers.should.Matchers
 import org.springframework.boot.autoconfigure.AutoConfigurations
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.context.annotation.{ Bean, Configuration }
+import java.time.Instant
 
 object LlmActuatorAutoConfigurationSpec {
 
   val stubLlmClient: LLMClient = new LLMClient {
     override def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
-      Right(Completion("id", 0L, "mock", "m", AssistantMessage("mock")))
-    override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit): Result[Completion] =
-      Right(Completion("id", 0L, "mock", "m", AssistantMessage("mock")))
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+      Right(Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage("mock")))
+    override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit): Result[Completion] =
+      Right(Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage("mock")))
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
   @Configuration
@@ -30,7 +32,7 @@ object LlmActuatorAutoConfigurationSpec {
   @Configuration
   class CustomIndicatorConfig {
     @Bean
-    def llmHealthIndicator(client: JLlmClient): LlmHealthIndicator =
+    def llmHealthIndicator(client: JLlmClient): LlmIndicator =
       StarterTestSupport.indicator(client)
   }
 }
@@ -39,19 +41,19 @@ class LlmActuatorAutoConfigurationSpec extends AnyFlatSpec with Matchers {
   import LlmActuatorAutoConfigurationSpec._
 
   private val runner = new ApplicationContextRunner()
-    .withConfiguration(AutoConfigurations.of(classOf[Llm4sAutoConfiguration], classOf[LlmActuatorAutoConfiguration]))
+    .withConfiguration(AutoConfigurations.of(classOf[Llm4sAutoConfiguration], classOf[ActuatorAutoConfiguration]))
 
   "LlmActuatorAutoConfiguration" should "register LlmHealthIndicator when actuator is on the classpath" in {
     runner
       .withUserConfiguration(classOf[MockClientConfig])
-      .run(ctx => ctx.getBean(classOf[LlmHealthIndicator]) should not be null)
+      .run(ctx => ctx.getBean(classOf[LlmIndicator]) should not be null)
   }
 
   it should "pass the JLlmClient to the health indicator" in {
     runner
       .withUserConfiguration(classOf[MockClientConfig])
       .run { ctx =>
-        val indicator = ctx.getBean(classOf[LlmHealthIndicator])
+        val indicator = ctx.getBean(classOf[LlmIndicator])
         indicator.health().getStatus.getCode shouldBe "UP"
       }
   }
@@ -66,7 +68,7 @@ class LlmActuatorAutoConfigurationSpec extends AnyFlatSpec with Matchers {
       .withPropertyValues("llm4s.enabled=false")
       .run { ctx =>
         ctx.getStartupFailure shouldBe null
-        ctx.getBeansOfType(classOf[LlmHealthIndicator]).size() shouldBe 0
+        ctx.getBeansOfType(classOf[LlmIndicator]).size() shouldBe 0
       }
   }
 
@@ -80,7 +82,7 @@ class LlmActuatorAutoConfigurationSpec extends AnyFlatSpec with Matchers {
       .withPropertyValues("llm4s.enabled=true")
       .run { ctx =>
         ctx.getStartupFailure shouldBe null
-        ctx.getBeansOfType(classOf[LlmHealthIndicator]).keySet().toArray.toSeq shouldBe Seq("llmHealthIndicator")
+        ctx.getBeansOfType(classOf[LlmIndicator]).keySet().toArray.toSeq shouldBe Seq("llmHealthIndicator")
       }
   }
 
@@ -90,13 +92,13 @@ class LlmActuatorAutoConfigurationSpec extends AnyFlatSpec with Matchers {
       .withPropertyValues("llm4s.enabled=TRUE")
       .run { ctx =>
         ctx.getStartupFailure shouldBe null
-        ctx.getBeansOfType(classOf[LlmHealthIndicator]).size() shouldBe 1
+        ctx.getBeansOfType(classOf[LlmIndicator]).size() shouldBe 1
       }
   }
 
   it should "allow the LlmHealthIndicator bean to be overridden" in {
     runner
       .withUserConfiguration(classOf[MockClientConfig], classOf[CustomIndicatorConfig])
-      .run(ctx => ctx.getBeansOfType(classOf[LlmHealthIndicator]).size() shouldBe 1)
+      .run(ctx => ctx.getBeansOfType(classOf[LlmIndicator]).size() shouldBe 1)
   }
 }

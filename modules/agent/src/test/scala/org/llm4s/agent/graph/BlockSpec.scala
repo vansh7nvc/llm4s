@@ -63,7 +63,7 @@ class BlockSpec extends AnyFlatSpec with Matchers with EitherValues with OptionV
     store.latest(thread).value.value.checkpoint.status shouldBe CheckpointStatus.Failed
     val events = store.eventsAfter(thread, 0L, 100).value
     kinds(events) shouldBe Vector("RunStarted", "TaskFailed@guard", "RunFailed")
-    events.last.event shouldBe RunEvent.RunFailed(refusal("bad-1").message)
+    events.last.event shouldBe RunEvent.RunFailed(RunFailedDetails(refusal("bad-1").message))
   }
 
   it should "leave the thread usable: start applies a new input over the committed state" in {
@@ -143,11 +143,39 @@ class BlockSpec extends AnyFlatSpec with Matchers with EitherValues with OptionV
       def commit(threadId: ThreadId, commit: Commit): Result[Vector[EventRecord]] =
         if commit.checkpoint.exists(_.status == CheckpointStatus.Failed) then Left(ValidationError("store", "down"))
         else underlying.commit(threadId, commit)
-      def latest(threadId: ThreadId) = underlying.latest(threadId)
+      def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+      def renew(
+        threadId: ThreadId,
+        token: org.llm4s.agent.graph.FencingToken,
+        ttl: scala.concurrent.duration.FiniteDuration
+      ) =
+        underlying.renew(threadId, token, ttl)
+      def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+      def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+      def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
       def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int) =
         underlying.eventsAfter(threadId, afterSeq, limit)
       def compactEvents(threadId: ThreadId, beforeSeq: Long) = underlying.compactEvents(threadId, beforeSeq)
-      def deleteThread(threadId: ThreadId)                   = underlying.deleteThread(threadId)
+      def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+        underlying.deleteThread(threadId, token, fence)
+      def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+      def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+      def incompleteThreads(
+        tenantId: Option[org.llm4s.agent.graph.TenantId],
+        after: Option[org.llm4s.agent.graph.ThreadCursor],
+        limit: Int
+      ) = underlying.incompleteThreads(tenantId, after, limit)
+      def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+        underlying.latestOfRuns(threadId, runIds)
+      def sweep(
+        policy: org.llm4s.agent.graph.SweepPolicy,
+        after: Option[org.llm4s.agent.graph.ThreadId],
+        guard: org.llm4s.agent.graph.SweepGuard
+      ) =
+        underlying.sweep(policy, after, guard)
+      def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+      def checkpoint(threadId: ThreadId, checkpointId: String) = underlying.checkpoint(threadId, checkpointId)
+      def prune(threadId: ThreadId, policy: RetentionPolicy)   = underlying.prune(threadId, policy)
     }
 
     val (_, error) = GraphRuntime(closing).start(thread, guarded, "bad-1").awaited.value.failed
@@ -167,7 +195,28 @@ class BlockSpec extends AnyFlatSpec with Matchers with EitherValues with OptionV
     val checkpoint = store.latest(thread).value.value.checkpoint
 
     checkpoint.formatVersion shouldBe Checkpoint.CurrentFormat
-    Checkpoint.CurrentFormat shouldBe 4
+    Checkpoint.CurrentFormat shouldBe 10
+    checkpoint.outcome shouldBe defined
     Checkpoint.fromJson(Checkpoint.toJson(checkpoint)).value shouldBe checkpoint
+  }
+
+  "a format-8 checkpoint of a blocked run" should "read without the reason its outcome stored (#2853)" in {
+    val store = InMemoryCheckpointer()
+    GraphRuntime(store).start(thread, guarded, "bad-1").awaited.value.failed
+    val current = store.latest(thread).value.value.checkpoint.withOutcome(RunOutcome.Blocked("LengthCheck"))
+    // format 8 wrote the same outcome with one more field, the guardrail's reason
+    val written = Checkpoint.toJson(current)
+    written("formatVersion") = 8
+    def blocked(json: ujson.Value): Option[ujson.Obj] = json match
+      case obj: ujson.Obj if obj.value.get("$type").flatMap(_.strOpt).contains("Blocked") => Some(obj)
+      case ujson.Arr(items) => items.flatMap(blocked).headOption
+      case _                => None
+    blocked(written("outcome")).value("reason") = "refused 'my card is SECRET-42'"
+    ujson.write(written) should include("SECRET-42")
+
+    val read = Checkpoint.fromJson(written).value
+    read shouldBe current
+    read.formatVersion shouldBe Checkpoint.CurrentFormat
+    (ujson.write(Checkpoint.toJson(read)) should not).include("SECRET-42")
   }
 }

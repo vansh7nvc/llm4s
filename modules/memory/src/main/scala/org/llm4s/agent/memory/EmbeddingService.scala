@@ -3,6 +3,7 @@ package org.llm4s.agent.memory
 import org.llm4s.llmconnect.EmbeddingClient
 import org.llm4s.llmconnect.config.{ EmbeddingModelConfig, ProviderConfig }
 import org.llm4s.llmconnect.model.{ EmbeddingRequest, InputPurpose }
+import org.llm4s.error.ProcessingError
 import org.llm4s.types.Result
 
 /**
@@ -60,11 +61,17 @@ final class LLMEmbeddingService private (
 ) extends EmbeddingService {
 
   override def embed(text: String): Result[Array[Float]] =
-    embedBatch(Seq(text)).map(_.head)
+    embedBatch(Seq(text)).flatMap(only)
 
   /** Embeds the query with [[org.llm4s.llmconnect.model.InputPurpose.Query]], which the providers that embed queries differently honour. */
   override def embedQuery(text: String): Result[Array[Float]] =
-    embedAs(Seq(text), InputPurpose.Query).map(_.head)
+    embedAs(Seq(text), InputPurpose.Query).flatMap(only)
+
+  /** The one embedding of a one-text request; a response without one is an error, not an exception. */
+  private def only(embeddings: Seq[Array[Float]]): Result[Array[Float]] =
+    embeddings.headOption.toRight(
+      ProcessingError("llm-embedding-service", "The embedding provider returned no embedding for the text")
+    )
 
   override def embedBatch(texts: Seq[String]): Result[Seq[Array[Float]]] =
     embedAs(texts, InputPurpose.Document)
@@ -123,7 +130,7 @@ final class MockEmbeddingService(override val dimensions: Int = 1536) extends Em
    * Similar texts will have similar embeddings (useful for testing).
    */
   private def generateMockEmbedding(text: String): Array[Float] = {
-    val normalized = text.toLowerCase.trim
+    val normalized = text.toLowerCase(java.util.Locale.ROOT).trim
     val hash       = normalized.hashCode
     val rng        = new scala.util.Random(hash)
 
@@ -159,39 +166,13 @@ object VectorOps {
    * Calculate cosine similarity between two vectors.
    *
    * @return Similarity score between -1.0 and 1.0 (1.0 = identical)
-   *         Returns 0.0 for non-finite vectors (NaN, Inf, -Inf)
+   *         Returns 0.0 for empty, all-zero and non-finite vectors (NaN, Inf, -Inf)
    */
   def cosineSimilarity(a: Array[Float], b: Array[Float]): Double = {
     require(a.length == b.length, s"Vector dimensions must match: ${a.length} != ${b.length}")
 
-    if (a.isEmpty) return 0.0
-
-    // Check for non-finite values early
-    var i = 0
-    while (i < a.length) {
-      if (!java.lang.Float.isFinite(a(i)) || !java.lang.Float.isFinite(b(i))) {
-        return 0.0
-      }
-      i += 1
-    }
-
-    var dotProduct = 0.0
-    var normA      = 0.0
-    var normB      = 0.0
-
-    i = 0
-    while (i < a.length) {
-      dotProduct += a(i) * b(i)
-      normA += a(i) * a(i)
-      normB += b(i) * b(i)
-      i += 1
-    }
-
-    val denominator = math.sqrt(normA) * math.sqrt(normB)
-    val result      = if (denominator == 0.0) 0.0 else dotProduct / denominator
-
-    // Guard against NaN in result
-    if (java.lang.Double.isFinite(result)) result else 0.0
+    // an empty, all-zero or non-finite vector has no direction to compare: 0.0
+    org.llm4s.vectorstore.SearchScores.cosine(a, b).getOrElse(0.0)
   }
 
   /**

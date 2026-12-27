@@ -1,9 +1,13 @@
 ---
 layout: page
 title: Handoffs
-nav_order: 4
+description: "Hand a query from one LLM4S agent to a specialist agent: handoff configuration, handing back, handoff options and how handoffs work."
+search_title: "Agent handoffs in Scala: delegate to specialist agents"
+nav_order: 6
 parent: Agents
 grand_parent: User Guide
+type: guide
+module: llm4s-agent
 ---
 
 # Agent Handoffs
@@ -41,9 +45,12 @@ A handoff is a route inside one graph. The root agent and every agent reachable 
 import org.llm4s.agent.{Agent, Handoff}
 import org.llm4s.config.Llm4sConfig
 import org.llm4s.llmconnect.LLMConnect
+import org.llm4s.model.ModelRegistryService
 
 val result = for {
-  providerConfig <- Llm4sConfig.provider()
+  providerConfig <- Llm4sConfig.defaultProvider()
+  registry       <- Llm4sConfig.modelRegistryService()
+  given ModelRegistryService = registry
   client <- LLMConnect.getClient(providerConfig)
 
   // The specialist is a builder, not yet a built agent
@@ -187,7 +194,7 @@ val mainAgent = Agent.builder("main", client)
   .withHandoffs(Handoff.to("physics", physicsAgent, "Physics questions requiring expert explanation"))
   .build()
 
-mainAgent.run("Explain quantum entanglement")
+mainAgent.flatMap(_.run("Explain quantum entanglement"))
 ```
 
 ### Tool Specialist
@@ -195,16 +202,18 @@ mainAgent.run("Explain quantum entanglement")
 Tools belong to the agent that uses them:
 
 ```scala
-val dataAgent = Agent.builder("data", client)
-  .withSystemPrompt("You are a data analysis specialist.")
-  .withTools(new ToolRegistry(Seq(queryDatabaseTool, generateChartTool, exportCSVTool)))
-
-val mainAgent = Agent.builder("main", client)
-  .withTools(new ToolRegistry(basicTools))
-  .withHandoffs(Handoff.to("data", dataAgent, "Data analysis with database access"))
-  .build()
-
-mainAgent.flatMap(_.run("Analyze our Q4 sales data"))
+for {
+  dataTools <- ToolRegistry.of(Seq(queryDatabaseTool, generateChartTool, exportCSVTool))
+  mainTools <- ToolRegistry.of(basicTools)
+  dataAgent = Agent.builder("data", client)
+    .withSystemPrompt("You are a data analysis specialist.")
+    .withTools(dataTools)
+  mainAgent <- Agent.builder("main", client)
+    .withTools(mainTools)
+    .withHandoffs(Handoff.to("data", dataAgent, "Data analysis with database access"))
+    .build()
+  result <- mainAgent.run("Analyze our Q4 sales data")
+} yield result
 ```
 
 ### Customer Support Triage
@@ -235,24 +244,45 @@ triageAgent.flatMap(_.run("I can't log into my account and my payment failed"))
 
 ## Guardrails and Middleware Across Handoffs
 
-The root agent's run-boundary middleware guards the whole family. Its `beforeAgent` hooks - input
-guardrails among them - run on every turn's query, even when a specialist is active, before the
-specialist's own; its `afterAgent` hooks - output guardrails - run on every final answer, after the
-answering specialist's own. So guardrails given to the root keep applying after a handoff:
+The root agent's run-boundary middleware guards the whole family. Its `admit` stages - input
+guardrails among them - and its `beforeAgent` hooks run on every turn's query, even when a specialist is
+active, before the specialist's own; its `afterAgent` hooks - output guardrails - run on every final answer,
+after the answering specialist's own. A turn is admitted by the root and by the agent the thread is with
+before it is stored. So guardrails given to the root keep applying after a handoff:
 
 ```scala
-import org.llm4s.agent.graph.middleware.GuardrailMiddleware
 import org.llm4s.agent.guardrails.builtin.{ PIIMasker, ProfanityFilter }
 
 val triage = Agent.builder("triage", client)
-  .withMiddleware(GuardrailMiddleware(input = Seq(new ProfanityFilter()), output = Seq(new PIIMasker())))
+  .withInputGuardrails(ProfanityFilter())
+  .withOutputGuardrails(new PIIMasker())
   .withHandoffs(Handoff.to("billing", billingAgent, "Billing questions"))
   .build()
 // a query to billing two turns later still passes ProfanityFilter; billing's answers still pass PIIMasker
 ```
 
-A specialist's own boundary middleware applies only while it is active, inside the root's. A block
-from either ends the turn `Blocked`; an output block removes the whole turn, a handoff made in it
+A specialist's own boundary middleware applies only while it is active, inside the root's. On the
+turn that hands off to it, its admission stages - its input guardrails, and any middleware's `admit` - run on
+that turn's query at the handoff, before its model sees it (#3245): a refusal ends the turn `Blocked` and
+removes it, the handoff included, and a rewrite (a `PIIMasker`) replaces the stored query. When the handoff's model
+call used up the run's `maxTokens`, an LLM-judge guardrail that needs a call of its own cannot run, and the turn ends
+`TokenLimitReached`, not `Blocked`. Its `beforeAgent` hooks then run at the handoff too (#3312), on the stored query
+as its admission left it and before its model's first step, so they see every query it answers:
+
+- **Order.** Admission first, then the hooks, as at the start of a turn: a query a guardrail refuses never reaches a
+  hook, and a hook sees the query only as the guardrails rewrote it.
+- **State.** What the hooks write commits with the handoff, in the same step, so the target's first model call reads
+  it; an output block that retracts the turn restores it, as it does every key the turn wrote.
+- **A question.** A hook that asks (`AgentMiddleware.Asking`) suspends the run with the handoff stored: the source's
+  answer and the transfer are kept, and the thread is with the target, whose question's
+  `MiddlewareQuestionRequest.input` is `None`. The answer runs the target's hooks again, with it, and goes on into
+  the target; it does not retract the handoff, so the source's model call is not repeated and the answer reaches the
+  middleware that asked. A block after the answer retracts the turn, the stored handoff included.
+- **A block or a rewrite** is as for its admission: a block (or a blank query) retracts the turn with its handoff,
+  and a rewrite replaces the stored query.
+
+The hooks run at every handoff to an agent other than the root and the agent the turn started with, whose hooks the
+turn's input already ran. A block from either ends the turn `Blocked`; an output block removes the whole turn, a handoff made in it
 included, so the next turn starts with the agent that was active before it. Model and tool wrappers (`wrapModelCall`, `wrapToolCall`, such as
 `ContextWindowMiddleware` and `ApprovalMiddleware`) are per agent: give them to each agent that
 needs them. Do not give the root's guardrails to its specialists too: they would run twice.
@@ -326,6 +356,9 @@ The stored history is the same either way: `preserveContext = false` changes onl
 | Parallel agent execution | **Graph** |
 | Simple delegation | **Handoffs** |
 | Type-safe data flow | **Graph** |
+
+To hand a bounded task to another agent on a thread of its own, keeping control and getting back only its typed
+report, use [delegation](delegation) instead.
 
 For complex workflows, see the [multi-agent graph recipe](../../examples/cookbook/multi-agent-graph.html): agents as nodes of a typed graph, run in parallel and joined.
 

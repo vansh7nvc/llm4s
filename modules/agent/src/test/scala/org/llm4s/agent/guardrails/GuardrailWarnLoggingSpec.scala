@@ -1,5 +1,6 @@
 package org.llm4s.agent.guardrails
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import ch.qos.logback.classic.{ Level, Logger => LogbackLogger }
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
@@ -14,6 +15,7 @@ import org.scalatest.matchers.should.Matchers
 import org.slf4j.LoggerFactory
 
 import scala.jdk.CollectionConverters._
+import java.time.Instant
 
 /**
  * `GuardrailAction.Warn` is documented as "log a warning and let processing continue". These specs pin the
@@ -113,22 +115,19 @@ class GuardrailWarnLoggingSpec extends AnyFlatSpec with Matchers with BeforeAndA
       Right(
         Completion(
           id = "test-id",
-          created = 0L,
-          content = response,
-          model = "test-model",
+          created = Instant.EPOCH,
+          model = ModelName("test-model"),
           message = AssistantMessage(response),
           usage = Some(TokenUsage(promptTokens = 10, completionTokens = 5, totalTokens = 15))
         )
       )
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
   }
 
   // ==========================================================================

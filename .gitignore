@@ -6,6 +6,8 @@
 project/.bloop/
 .env.local
 /.bsp/
+# Scala CLI writes one beside the Scala 2.13 probes it runs
+docs/design/scala-2.13-interop/**/.bsp/
 target/
 .aider*
 .metals
@@ -41,3 +43,9 @@ modules/gradle-demo/.kotlin/
 
 # Scratch directory of deploy/scripts/deploy.sh
 deploy/rendered/
+
+# Built by scripts/build-llms-txt.sh when the docs site is built (#2287), never committed
+/docs/llms.txt
+/docs/llms-full.txt
+/docs/llm4s-rules.md
+/docs/llms/

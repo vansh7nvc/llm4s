@@ -1,15 +1,27 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.annotation.Stable
-import org.llm4s.error.ValidationError
+import org.llm4s.error.{
+  LLMError,
+  ModelNotFoundError,
+  NetworkError,
+  ServiceError,
+  TroubleshootingLinks,
+  ValidationError
+}
 import org.llm4s.http.{ HttpFailures, Llm4sHttpClient }
+import org.llm4s.llmconnect.LlmClientOptions
 import org.llm4s.llmconnect.BaseLifecycleLLMClient
 import org.llm4s.llmconnect.ProviderExchangeLogging
 import org.llm4s.llmconnect.config.OllamaConfig
 import org.llm4s.llmconnect.model._
+import org.llm4s.media.MediaSource
 import org.llm4s.llmconnect.streaming.StreamingAccumulator
-import org.llm4s.model.ModelRegistryService
-import org.llm4s.types.{ Result, TryOps }
+import org.llm4s.model.{ AdjustmentLog, ModelRegistryService, UnmappedOptions }
+import org.llm4s.syntax.toResult
+import org.llm4s.types.Result
 import org.llm4s.util.{ BoundedJson, Redaction }
 import org.slf4j.LoggerFactory
 
@@ -43,20 +55,22 @@ import scala.util.{ Try, Using }
  *
  * == Thinking ==
  *
- * A reply's `message.thinking` becomes the returned message's [[AssistantMessage.thinking]] (and so
- * [[Completion.thinking]]); streamed, each line's `thinking` is a [[StreamedChunk.thinkingDelta]] and
- * the accumulated text is the message's thinking. An assistant message's thinking text is sent back
+ * A reply's `message.thinking` becomes the returned message's [[org.llm4s.llmconnect.model.AssistantMessage.thinking AssistantMessage.thinking]] (and so
+ * [[org.llm4s.llmconnect.model.Completion.thinking Completion.thinking]]); streamed, each line's `thinking` is a [[org.llm4s.llmconnect.model.StreamedChunk.thinkingDelta StreamedChunk.thinkingDelta]] and
+ * the accumulated text is the message's thinking. `CompletionOptions.thinking` and `reasoning` are sent as `think`:
+ * `true` or `false`, or a level for a model that takes levels, as `/api/show` lists them (see [[OllamaThink]]).
+ * An assistant message's thinking text is sent back
  * as its `thinking`, as Ollama's tool-calling guide asks: a thinking model's follow-up request after
  * a tool call carries its earlier reasoning with the content and tool calls (#1381).
  *
  * == Structured output ==
  *
- * [[CompletionOptions.responseFormat]] is honoured through the top-level `format`
+ * [[org.llm4s.llmconnect.model.CompletionOptions.responseFormat CompletionOptions.responseFormat]] is honoured through the top-level `format`
  * field of `/api/chat`, on both the streaming and non-streaming paths:
  *
  *  - `None` sends no `format` key.
- *  - [[ResponseFormat.Json]] sends `"format": "json"` (JSON mode).
- *  - [[ResponseFormat.JsonSchema]] sends `"format": <schema object>` (structured outputs,
+ *  - [[org.llm4s.llmconnect.model.ResponseFormat.Json ResponseFormat.Json]] sends `"format": "json"` (JSON mode).
+ *  - [[org.llm4s.llmconnect.model.ResponseFormat.JsonSchema ResponseFormat.JsonSchema]] sends `"format": <schema object>` (structured outputs,
  *    which requires Ollama 0.5 or later; older servers reject or ignore the object).
  *    The `name` and `strict` parameters have no Ollama equivalent and are ignored.
  *
@@ -70,30 +84,37 @@ import scala.util.{ Try, Using }
  *
  * Non-streaming requests time out after 120 seconds; streaming requests
  * after 600 seconds. A section's `timeouts { request = ..., stream = ... }` block overrides
- * either ([[OllamaConfig.timeouts]]).
+ * either ([[org.llm4s.llmconnect.config.OllamaConfig.timeouts OllamaConfig.timeouts]]).
  *
  * @param config  Ollama configuration containing the model name and base URL.
  * @param metrics Receives per-call latency and token-usage events.
  *                Defaults to `MetricsCollector.noop`.
+ *
+ * Build one with the companion's factory, or let `LLMConnect.getClient` build it from a named section: the
+ * constructor is not public, so that an option can be added without breaking a caller, and the class is final.
  */
 @Stable
-class OllamaClient(
+final class OllamaClient private[provider] (
   config: OllamaConfig,
   protected val metrics: org.llm4s.metrics.MetricsCollector = org.llm4s.metrics.MetricsCollector.noop,
   exchangeLogging: ProviderExchangeLogging = ProviderExchangeLogging.Disabled,
-  private[provider] val httpClient: Llm4sHttpClient = Llm4sHttpClient.create()
+  httpClient: Llm4sHttpClient = Llm4sHttpClient.FromConfig
 )(using val registryService: ModelRegistryService)
     extends BaseLifecycleLLMClient {
 
+  // The injected client, or one routed by the config's proxy and TLS settings when none was given.
+  private[provider] val http: Llm4sHttpClient = Llm4sHttpClient.resolve(httpClient, config.network)
+
   protected def clientDescription: String = s"Ollama client for model ${config.model}"
-  protected def providerName: String      = "ollama"
-  protected def modelName: String         = config.model
+  protected def provider: ProviderId      = ProviderId("ollama")
+  private def providerName: String        = provider.asString
+  protected def modelName: ModelName      = config.model
 
   /** How long a non-streaming call may take: the section's `timeouts.request`, else [[OllamaClient.DefaultRequestTimeout]]. */
-  protected[provider] def requestTimeout: FiniteDuration = config.timeouts.requestOr(OllamaClient.DefaultRequestTimeout)
+  private[provider] def requestTimeout: FiniteDuration = config.timeouts.requestOr(OllamaClient.DefaultRequestTimeout)
 
   /** How long a streamed call may take: the section's `timeouts.stream`, else [[OllamaClient.DefaultStreamTimeout]]. */
-  protected[provider] def streamTimeout: FiniteDuration = config.timeouts.streamOr(OllamaClient.DefaultStreamTimeout)
+  private[provider] def streamTimeout: FiniteDuration = config.timeouts.streamOr(OllamaClient.DefaultStreamTimeout)
 
   override def complete(
     conversation: Conversation,
@@ -103,19 +124,75 @@ class OllamaClient(
   }
 
   private def connect(conversation: Conversation, options: CompletionOptions): Result[Completion] = {
-    val requestBody = createRequestBody(conversation, options, stream = false)
+    val think = thinkPlan(options)
+    requestBody(conversation, options, stream = false, think).flatMap { body =>
+      val adjustments = unsent(options, think)
+      send(body, options).map(_.withAdjustments(adjustments))
+    }
+  }
+
+  // what the request does not send goes on every Completion; this warns once per model and option
+  private lazy val adjustmentLog = new AdjustmentLog(providerName)
+
+  /**
+   * What `options` asks for that the request does not send as asked: `think`'s report, any prompt cache, and any
+   * service tier, which Ollama has none of.
+   */
+  private def unsent(options: CompletionOptions, think: OllamaThink.Plan): List[RequestAdjustment] = {
+    val adjustments = think.adjustments ++ UnmappedOptions.promptCache(config.model.asString, options) ++
+      UnmappedOptions.serviceTier("Ollama", options)
+    adjustmentLog.record(config.model.asString, adjustments)
+    adjustments
+  }
+
+  // the `think` values the model takes, from `/api/show`, once a reply has said; see `thinkControls`
+  @volatile private var discoveredThink: Option[OllamaThink.Controls] = None
+
+  /**
+   * The `think` values the model takes. `/api/show` lists them in `thinking.values`, so it is asked once, on the first
+   * request that sets `thinking` or `reasoning`, and its answer kept. A reply without them (a server older than the
+   * metadata) is read from its `capabilities` (see [[OllamaThink.fromShow]]), or else kept as the controls
+   * [[OllamaThink.byName]] gives; a failed call is not kept, so a later request asks again, and this one uses
+   * [[OllamaThink.byName]].
+   */
+  private def thinkControls(): OllamaThink.Controls =
+    discoveredThink.getOrElse {
+      val headers = Map("Content-Type" -> "application/json")
+      val body    = ujson.Obj("model" -> config.model.asString).render()
+      http.post(OllamaUrls.endpoint(config.baseUrl, "/api/show"), headers, body, timeout = requestTimeout) match {
+        case Right(response) if response.statusCode >= 200 && response.statusCode < 300 =>
+          val controls = Try(ujson.read(response.body)).toOption
+            .flatMap(OllamaThink.fromShow(config.model.asString, _))
+            .getOrElse(OllamaThink.byName(config.model.asString))
+          discoveredThink = Some(controls)
+          controls
+        case other =>
+          val why = other.fold(_.message, response => s"HTTP ${response.statusCode}")
+          OllamaClient.logger.debug(s"Ollama /api/show for ${config.model} failed ($why); think follows the model name")
+          OllamaThink.byName(config.model.asString)
+      }
+    }
+
+  /** The `think` field for `options`, asking for the model's controls only when it sets thinking or reasoning. */
+  private def thinkPlan(options: CompletionOptions): OllamaThink.Plan =
+    if (!OllamaThink.asked(options)) OllamaThink.Plan(None, Nil)
+    else OllamaThink.plan(config.model.asString, options, thinkControls())
+
+  private def send(requestBody: ujson.Obj, options: CompletionOptions): Result[Completion] = {
     val requestText = requestBody.render()
-    val url         = s"${config.baseUrl}/api/chat"
+    val url         = OllamaUrls.endpoint(config.baseUrl, "/api/chat")
     val headers     = Map("Content-Type" -> "application/json")
     val startedAt   = Instant.now()
-    httpClient.post(url, headers, requestText, timeout = requestTimeout) match {
+    http.post(url, headers, requestText, timeout = requestTimeout) match {
       case Left(error) =>
-        recordingExchange(startedAt, requestText, "")(Left(error))
+        recordingExchange(startedAt, requestText, "")(Left(OllamaClient.notRunningHint(error)))
       case Right(response) =>
         val result =
           if (response.statusCode >= 200 && response.statusCode < 300) {
             Try(ujson.read(response.body)).toResult
               .flatMap(json => Try(parseCompletion(json)).toResult.flatMap(identity))
+              // RFC 0009, Part 3: a reply `length` cut while it called a tool runs no call
+              .flatMap(ToolCallRules.checked)
           } else {
             mapError(response.statusCode, response.body, response.headers, options)
           }
@@ -145,7 +222,22 @@ class OllamaClient(
             "Use a model whose Ollama page lists the 'tools' capability, or send no tools."
         )
       )
-    else HttpErrorMapper.mapHttpError(status, body, providerName, headers)
+    else if (status == 404) {
+      // Ollama answers 404 for a model it has not pulled: say which command fetches it (#2285).
+      val details = HttpErrorMapper.extractErrorDetails(body, status, provider)
+      val action  = TroubleshootingLinks.ollamaModelMissingAction(config.model.asString)
+      val entry   = TroubleshootingLinks.Entry.OllamaModelMissing
+      Left(
+        // `model "x" not found` is the typed error; any other 404 (a wrong path) keeps its status
+        if (ProviderErrorSignals.isModelNotFound(status, HttpErrorMapper.errorCodes(body), details))
+          ModelNotFoundError(provider, details)
+            .withModel(config.model.asString)
+            .withHttpStatus(status)
+            .withHint(action, entry)
+        else ServiceError(404, provider, details).withHint(action, entry)
+      )
+    } else
+      Left(HttpErrorMapper.naming(HttpErrorMapper.toError(status, body, provider, headers), config.model.asString))
 
   private def recordExchange(
     startedAt: Instant,
@@ -154,13 +246,15 @@ class OllamaClient(
     result: Result[Completion]
   ): Unit =
     ProviderExchangeRecorder.record(
-      exchangeLogging = exchangeLogging,
-      provider = providerName,
-      model = Some(config.model),
-      startedAt = startedAt,
-      requestBody = requestBody,
-      responseBody = Option(responseBody).filter(_.nonEmpty),
-      result = result
+      exchangeLogging,
+      ProviderExchangeCall(
+        provider = provider,
+        startedAt = startedAt,
+        requestBody = requestBody,
+        model = Some(config.model),
+        responseBody = Option(responseBody).filter(_.nonEmpty)
+      ),
+      result
     )
 
   /**
@@ -177,36 +271,48 @@ class OllamaClient(
     result
   }
 
-  override def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions = CompletionOptions(),
+  override def streamComplete(conversation: Conversation, options: CompletionOptions = CompletionOptions())(
     onChunk: StreamedChunk => Unit
   ): Result[Completion] = completeWithMetrics {
-    val requestBody = createRequestBody(conversation, options, stream = true)
+    val think = thinkPlan(options)
+    requestBody(conversation, options, stream = true, think).flatMap { body =>
+      val adjustments = unsent(options, think)
+      stream(body, options, onChunk).map(_.withAdjustments(adjustments))
+    }
+  }
+
+  private def stream(
+    requestBody: ujson.Obj,
+    options: CompletionOptions,
+    onChunk: StreamedChunk => Unit
+  ): Result[Completion] = {
     val requestText = requestBody.render()
-    val url         = s"${config.baseUrl}/api/chat"
+    val url         = OllamaUrls.endpoint(config.baseUrl, "/api/chat")
     val headers     = Map("Content-Type" -> "application/json")
     val startedAt   = Instant.now()
     val rawResponse = new StringBuilder
 
-    httpClient.postStream(url, headers, requestText, timeout = streamTimeout) match {
+    http.postStream(url, headers, requestText, timeout = streamTimeout) match {
       case Left(error) =>
-        recordingExchange(startedAt, requestText, "")(Left(error))
+        recordingExchange(startedAt, requestText, "")(Left(OllamaClient.notRunningHint(error)))
       case Right(response) if response.statusCode != 200 =>
         val err = Using(response.body)(in => new String(in.readAllBytes(), StandardCharsets.UTF_8)).getOrElse("")
         recordingExchange(startedAt, requestText, err)(
           mapError(response.statusCode, err, response.headers, options)
         )
       case Right(response) =>
-        val accumulator = StreamingAccumulator.create()
+        val accumulator = StreamingAccumulator(config.model)
         val ids         = new OllamaClient.CallIds
         var failure     = Option.empty[org.llm4s.error.LLMError]
         var sawCalls    = false
+        var sawDone     = false // `done: true` ends the reply; a stream without it was cut off (RFC 0009, rule 1)
+        // an error or `done: true` ends the reply: nothing after it is read (#4389)
+        def replyUnfinished = failure.isEmpty && !sawDone
         val processResult = Using(new BufferedReader(new InputStreamReader(response.body, StandardCharsets.UTF_8))) {
           reader =>
-            // Check `failure` before reading: a downstream predicate runs only after the next
-            // `readLine()`, which would block on a server that holds the connection open.
-            Iterator.continually(if (failure.isEmpty) reader.readLine() else null).takeWhile(_ != null).foreach {
+            // Checked before reading: a downstream predicate runs only after the next `readLine()`,
+            // which would block on a server that holds the connection open.
+            Iterator.continually(if (replyUnfinished) reader.readLine() else null).takeWhile(_ != null).foreach {
               line =>
                 rawResponse.append(line).append('\n')
                 val trimmed = line.trim
@@ -214,6 +320,7 @@ class OllamaClient(
                   val json = ujson.read(trimmed)
                   // Ollama streams incremental content in json lines
                   val done = json.obj.get("done").exists(_.bool)
+                  sawDone = sawDone || done
                   val contentOpt = json.obj
                     .get("message")
                     .flatMap(_.obj.get("content"))
@@ -222,15 +329,17 @@ class OllamaClient(
                   val thinkingOpt = OllamaClient.thinking(json.obj.get("message"))
                   val id          = json.obj.get("id").flatMap(_.strOpt).getOrElse("")
 
-                  OllamaClient.parseToolCalls(json.obj.get("message"), ids) match {
+                  // an error after the 200 status, `{"error":"..."}`, ends the stream with it (RFC 0009, rule 2)
+                  OllamaClient.streamError(json, provider).foreach(error => failure = Some(error))
+                  if (failure.isEmpty) OllamaClient.parseToolCalls(json.obj.get("message"), ids) match {
                     case Left(error) => failure = Some(error)
                     case Right(calls) =>
                       sawCalls = sawCalls || calls.nonEmpty
-                      val finish = if (done) Some(if (sawCalls) "tool_calls" else "stop") else None
+                      val finish = Option.when(done)(OllamaClient.finishReason(json, sawCalls))
                       val head = StreamedChunk(
                         id = id,
-                        content = contentOpt,
-                        toolCall = None,
+                        contentDelta = contentOpt,
+                        toolCallDelta = None,
                         finishReason = finish,
                         thinkingDelta = thinkingOpt
                       )
@@ -239,18 +348,20 @@ class OllamaClient(
                         if (calls.isEmpty) Seq(head)
                         else {
                           val callChunks = calls
-                            .map(c => StreamedChunk(id = id, content = None, toolCall = Some(c), finishReason = None))
+                            .map(c =>
+                              StreamedChunk(id = id, contentDelta = None, toolCallDelta = Some(c), finishReason = None)
+                            )
                           val withText =
                             if (contentOpt.isDefined || thinkingOpt.isDefined) Seq(head.withFinishReason(None))
                             else Seq.empty
                           val closing =
                             if (finish.isDefined)
-                              Seq(head.withContent(None: Option[String]).withThinkingDelta(None: Option[String]))
+                              Seq(head.withContentDelta(None: Option[String]).withThinkingDelta(None: Option[String]))
                             else Seq.empty
                           withText ++ callChunks ++ closing
                         }
                       chunks.foreach { chunk =>
-                        accumulator.addChunk(chunk)
+                        accumulator.addChunk(ToolCallRules.wholeCall(chunk))
                         onChunk(chunk)
                       }
 
@@ -258,7 +369,7 @@ class OllamaClient(
                       if (done) {
                         val prompt = json.obj.get("prompt_eval_count").flatMap(_.numOpt).map(_.toInt).getOrElse(0)
                         val comp   = json.obj.get("eval_count").flatMap(_.numOpt).map(_.toInt).getOrElse(0)
-                        if (prompt > 0 || comp > 0) accumulator.updateTokens(prompt, comp)
+                        accumulator.updateUsage(TokenUsage(prompt, comp, prompt + comp))
                       }
                   }
                 }
@@ -266,11 +377,13 @@ class OllamaClient(
         }.toEither.left.map(HttpFailures.streamReadError(_, url, streamTimeout))
 
         val result = processResult
-          .flatMap(_ => failure.fold(accumulator.toCompletion)(Left(_)))
+          .flatMap(_ => failure.toLeft(()))
+          .filterOrElse(_ => sawDone, OllamaClient.unfinished(url))
+          .flatMap(_ => accumulator.toCompletion)
           .map { c =>
             // the accumulator reports streamed calls on the message only
             val cost = c.usage.flatMap(u => CostEstimator.estimate(config.model, u))
-            c.withModel(config.model).withToolCalls(c.message.toolCalls.toList).withEstimatedCost(cost)
+            c.withEstimatedCost(cost)
           }
 
         recordingExchange(startedAt, requestText, rawResponse.result())(result)
@@ -281,6 +394,23 @@ class OllamaClient(
     conversation: Conversation,
     options: CompletionOptions,
     stream: Boolean
+  ): Result[ujson.Obj] = requestBody(conversation, options, stream, thinkPlan(options))
+
+  private def requestBody(
+    conversation: Conversation,
+    options: CompletionOptions,
+    stream: Boolean,
+    think: OllamaThink.Plan
+  ): Result[ujson.Obj] =
+    PartEncoding
+      .check(provider, conversation.messages, OllamaClient.userPart, PartEncoding.textOnly)
+      .map(_ => encode(conversation, options, stream, think))
+
+  private def encode(
+    conversation: Conversation,
+    options: CompletionOptions,
+    stream: Boolean,
+    think: OllamaThink.Plan
   ): ujson.Obj = {
     val toolNames = conversation.messages
       .collect { case am: AssistantMessage => am.toolCalls }
@@ -289,14 +419,21 @@ class OllamaClient(
       .toMap
     val msgs = ujson.Arr.from(conversation.messages.map {
       case SystemMessage(content) => ujson.Obj("role" -> "system", "content" -> content)
-      case UserMessage(content)   => ujson.Obj("role" -> "user", "content" -> content)
+      case um: UserMessage        =>
+        // checked above: every part is text or an inline image
+        val encoded = um.parts.map(OllamaClient.userPart)
+        val message =
+          ujson.Obj("role" -> "user", "content" -> encoded.collect { case Left(text) => text }.mkString("\n"))
+        val images = encoded.collect { case Right(image) => ujson.Str(image) }
+        if (images.nonEmpty) message("images") = ujson.Arr.from(images)
+        message
       case am: AssistantMessage =>
         val message = ujson.Obj("role" -> "assistant", "content" -> am.content)
         am.thinkingText.foreach(thinking => message("thinking") = thinking)
         if (am.toolCalls.nonEmpty)
           message("tool_calls") = ujson.Arr.from(am.toolCalls.zipWithIndex.map { case (tc, index) =>
             ujson.Obj(
-              "id" -> tc.id,
+              "id" -> tc.id.asString,
               "function" -> ujson.Obj(
                 "index"     -> index,
                 "name"      -> tc.name,
@@ -305,33 +442,39 @@ class OllamaClient(
             )
           })
         message
-      case ToolMessage(content, toolCallId) =>
-        val message = ujson.Obj("role" -> "tool", "content" -> content, "tool_call_id" -> toolCallId)
+      case tm: ToolMessage =>
+        val toolCallId = tm.toolCallId
+        val message    = ujson.Obj("role" -> "tool", "content" -> tm.content, "tool_call_id" -> toolCallId.asString)
         toolNames.get(toolCallId).foreach(name => message("tool_name") = name)
         message
     })
 
-    val opts = ujson.Obj(
-      "temperature" -> options.temperature,
-      "top_p"       -> options.topP
-    )
+    // the sampling options are sent only when the caller set them: unset, the model's own defaults apply
+    val opts = ujson.Obj()
+    options.temperature.foreach(t => opts("temperature") = t)
+    options.topP.foreach(p => opts("top_p") = p)
     options.maxTokens.foreach(t => opts("num_predict") = t)
+    // Ollama's runtime options take both penalties under these names; a model whose runner has no use for one
+    // ignores it, as it does any option
+    options.presencePenalty.foreach(p => opts("presence_penalty") = p)
+    options.frequencyPenalty.foreach(p => opts("frequency_penalty") = p)
 
     val body = ujson.Obj(
-      "model"    -> config.model,
+      "model"    -> config.model.asString,
       "messages" -> msgs,
       "stream"   -> stream,
       "options"  -> opts
     )
     if (options.tools.nonEmpty)
-      body("tools") = ujson.Arr.from(options.tools.map(t => OllamaClient.encodeTool(t.toOpenAITool(strict = false))))
+      body("tools") = ujson.Arr.from(options.tools.map(t => OllamaClient.encodeTool(t.toolDefinition(strict = false))))
     options.responseFormat.foreach(rf => body("format") = OllamaClient.encodeFormat(rf))
+    think.think.foreach(value => body("think") = value)
     body
   }
 
   private def parseCompletion(json: ujson.Value): Result[Completion] = {
     val id      = json.obj.get("id").flatMap(_.strOpt).getOrElse(java.util.UUID.randomUUID().toString)
-    val created = System.currentTimeMillis() / 1000
+    val created = Instant.now()
     val content = json.obj
       .get("message")
       .flatMap(_.obj.get("content"))
@@ -350,38 +493,98 @@ class OllamaClient(
       Completion(
         id = id,
         created = created,
-        content = content,
-        toolCalls = calls.toList,
         usage = usage,
         model = config.model,
         message = (if (calls.isEmpty) AssistantMessage(content)
                    else AssistantMessage(Some(content).filter(_.nonEmpty), calls))
           .withThinking(OllamaClient.thinking(json.obj.get("message")).getOrElse("")),
-        estimatedCost = cost
+        estimatedCost = cost,
+        finishReason = OllamaClient.finishReason(json, calls.nonEmpty)
       )
     }
   }
 
-  override def getContextWindow(): Int = config.contextWindow
+  override def contextWindow: Int = config.contextWindow
 
-  override def getReserveCompletion(): Int = config.reserveCompletion
+  override def reserveCompletion: Int = config.reserveCompletion
 
-  override protected def releaseResources(): Unit =
-    (httpClient: Any) match {
-      case c: AutoCloseable => c.close()
-      case _                => ()
-    }
+  /**
+   * Asks the server for the configured model with `POST /api/show`, which loads nothing and generates nothing.
+   * `Right(())` means the server answered and has the model. A model that is not pulled is the `ServiceError` 404 a
+   * completion gets, with the `ollama pull` hint; nothing listening at the base URL is a `NetworkError` with the
+   * hint to start the server. Ollama takes no key, so none is checked.
+   */
+  override def validate(): Result[Unit] = validateNotClosed.flatMap { _ =>
+    val headers = Map("Content-Type" -> "application/json")
+    val body    = ujson.Obj("model" -> config.model.asString).render()
+    http
+      .post(
+        OllamaUrls.endpoint(config.baseUrl, "/api/show"),
+        headers,
+        body,
+        timeout = requestTimeout.min(OllamaClient.ValidationTimeout)
+      )
+      .left
+      .map(OllamaClient.notRunningHint)
+      .flatMap { response =>
+        if (response.statusCode >= 200 && response.statusCode < 300) Right(())
+        else mapError(response.statusCode, response.body, response.headers, CompletionOptions())
+      }
+  }
+
+  // A client the caller supplied is the caller's to close (#2341).
+  override protected def releaseResources(): Unit = Llm4sHttpClient.closeIfOwned(httpClient, http)
 }
 
 object OllamaClient {
 
+  /**
+   * The failure a streamed line reports, `{"error":"..."}`, which Ollama sends once the 200 status is out (a model
+   * that fails to load, a runner that crashes). It states no status, so it is a 502, retried like a bad gateway.
+   */
+  private[provider] def streamError(json: ujson.Value, provider: ProviderId): Option[LLMError] =
+    json.objOpt
+      .flatMap(_.get("error"))
+      .filter(error => error != ujson.Null && error != ujson.Str(""))
+      .map { error =>
+        val message = error.strOpt.orElse(error.objOpt.flatMap(_.get("message")).flatMap(_.strOpt))
+        HttpErrorMapper.mapStreamError(502, message.getOrElse(error.render()), provider)
+      }
+
+  /** A stream that ended without `done: true`: cut off, so a retry may succeed (RFC 0009, rule 1). */
+  private[provider] def unfinished(url: String): NetworkError =
+    NetworkError("stream ended without done: true; the reply is incomplete", None, url)
+
+  /**
+   * A refused connection - nothing listening at the section's `baseUrl` - with the command that starts the
+   * server and its troubleshooting link (#2285). Any other error is returned unchanged.
+   */
+  private[provider] def notRunningHint(error: LLMError): LLMError = error match {
+    case network: NetworkError if network.message.contains(": connection failed:") =>
+      network.withHint(TroubleshootingLinks.OllamaNotRunningAction, TroubleshootingLinks.Entry.OllamaNotRunning)
+    case other => other
+  }
+
+  /**
+   * The user-message parts Ollama's `/api/chat` takes: text, joined into `content`, and inline images,
+   * sent raw base64 in `images`. It fetches no URL and has no files, and takes no documents.
+   */
+  private[provider] val userPart: PartialFunction[ContentPart, Either[String, String]] = {
+    case ContentPart.Text(text) => Left(text)
+    case ContentPart.Image(inline: MediaSource.Inline, _) =>
+      Right(PartEncoding.base64(inline))
+  }
+
   /** The timeout of a non-streaming call when the section sets no `timeouts.request`: two minutes. */
   val DefaultRequestTimeout: FiniteDuration = 120.seconds
+
+  /** The longest `validate()` waits for its one request: ten seconds. */
+  val ValidationTimeout: FiniteDuration = 10.seconds
 
   /** The timeout of a streamed call when the section sets no `timeouts.stream`: ten minutes. */
   val DefaultStreamTimeout: FiniteDuration = 10.minutes
 
-  import org.llm4s.types.TryOps
+  import org.llm4s.syntax.toResult
 
   private val logger = LoggerFactory.getLogger(getClass)
 
@@ -495,7 +698,20 @@ object OllamaClient {
           Either.cond(ids.claim(serverId), serverId, malformed(s"tool call id '$serverId' is used more than once"))
         case None => Right(ids.nextId())
       }
-    } yield ToolCall(id, name, args)
+    } yield ToolCall(ToolCallId(id), name, args)
+
+  /**
+   * The reply's [[FinishReason]] from its last line's `done_reason` (RFC 0009): `stop` is `ToolCalls` when the reply
+   * called a tool and `Stop` otherwise, `length` is `Length`, any other value `Other`, and none `Unknown`.
+   */
+  private[provider] def finishReason(json: ujson.Value, calledTools: Boolean): FinishReason =
+    json.obj.get("done_reason").flatMap(_.strOpt).filter(_.nonEmpty) match {
+      case Some("stop")   => if (calledTools) FinishReason.ToolCalls else FinishReason.Stop
+      case Some("length") => FinishReason.Length
+      case Some("")       => FinishReason.Unknown
+      case Some(other)    => FinishReason.Other(other)
+      case None           => FinishReason.Unknown
+    }
 
   /** The `thinking` of a reply's `message`, or of one streamed line; none when absent, null or empty. */
   private[provider] def thinking(message: Option[ujson.Value]): Option[String] =
@@ -512,26 +728,29 @@ object OllamaClient {
       case Some(_) => Left(malformed("`tool_calls` is not an array"))
     }
 
-  /** Value of the `/api/chat` `format` field for a [[ResponseFormat]]; `name` and `strict` are not sent. */
+  /** Value of the `/api/chat` `format` field for a [[org.llm4s.llmconnect.model.ResponseFormat ResponseFormat]]; `name` and `strict` are not sent. */
   private[provider] def encodeFormat(format: ResponseFormat): ujson.Value = format match {
     case ResponseFormat.Json                     => ujson.Str("json")
     case ResponseFormat.JsonSchema(schema, _, _) => schema
   }
 
   /**
-   * Constructs an [[OllamaClient]], wrapping any construction-time exception
-   * in a `Left`.
+   * A [[OllamaClient]] for `config`, or why one cannot be built: a config its provider refuses, or anything the
+   * client's construction fails on, is a `Left`, never an exception.
+   * `options.httpClient`, when set, carries every request and stays the caller's to close.
    *
-   * @param config  Ollama configuration with model name and server base URL.
-   * @param metrics Receives per-call latency and token-usage events.
-   *                Defaults to `MetricsCollector.noop`.
-   * @return `Right(client)` on success; `Left(LLMError)` if construction fails
-   *         (e.g. invalid base URL).
+   * @param config  the provider's configuration.
+   * @param options the metrics collector, exchange logging and HTTP client of the client; none of them by default.
    */
-  def apply(
-    config: OllamaConfig,
-    metrics: org.llm4s.metrics.MetricsCollector = org.llm4s.metrics.MetricsCollector.noop,
-    exchangeLogging: ProviderExchangeLogging = ProviderExchangeLogging.Disabled
-  )(using ModelRegistryService): Result[OllamaClient] =
-    Try(new OllamaClient(config, metrics, exchangeLogging)).toResult
+  def apply(config: OllamaConfig, options: LlmClientOptions = LlmClientOptions())(using
+    ModelRegistryService
+  ): Result[OllamaClient] =
+    Try(
+      new OllamaClient(
+        config,
+        options.metrics,
+        options.exchangeLogging,
+        Llm4sHttpClient.suppliedOrFromConfig(options.httpClient)
+      )
+    ).toResult
 }

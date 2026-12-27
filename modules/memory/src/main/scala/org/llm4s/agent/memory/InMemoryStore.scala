@@ -4,8 +4,6 @@ import org.llm4s.error.NotFoundError
 import org.llm4s.error.ValidationError
 import org.llm4s.types.Result
 
-import java.time.Instant
-
 /**
  * In-memory implementation of MemoryStore.
  *
@@ -29,20 +27,73 @@ import java.time.Instant
  */
 final case class InMemoryStore private (
   private val memories: Map[MemoryId, Memory],
-  config: MemoryStoreConfig
-) extends MemoryStore {
+  config: MemoryStoreConfig,
+  private val applied: Map[String, AppliedWrite],
+  private val fences: Map[String, Long]
+) extends TransactionalMemoryStore {
 
+  /**
+   * Applies the write to this value and returns the new one: the transaction is the value, so a caller that shares
+   * the store between threads serialises its updates (as `llm4s-agent-memory`'s tenant cell does).
+   */
+  override def applyAtomically(
+    key: AppliedWriteKey,
+    token: Long,
+    add: Seq[Memory],
+    remove: Seq[MemoryId],
+    bounds: MemoryBounds
+  ): Result[(TransactionalMemoryStore, AppliedWrite)] =
+    fenced(key, token).map { store =>
+      store.applied.get(key.value) match {
+        case Some(recorded) => (store, recorded)
+        case None if remove.exists(id => !store.memories.contains(id)) =>
+          val outcome = TransactionalMemoryStore.Superseded
+          (store.copy(applied = store.applied + (key.value -> outcome)), outcome)
+        case None =>
+          val adds    = TransactionalMemoryStore.distinctById(add)
+          val removed = remove.distinct.filter(id => store.memories.contains(id) && !adds.exists(_.id == id)).toVector
+          val written = store.memories -- removed ++ adds.map(m => m.id -> m)
+          val evicted =
+            bounds.overflow(written.values.filter(m => bounds.counts(m.metadata)).map(MemoryBounds.Entry.of).toSeq)
+          val outcome  = AppliedWrite(adds.map(_.id), removed, evicted.size)
+          val recorded = store.copy(memories = written -- evicted, applied = store.applied + (key.value -> outcome))
+          (recorded, outcome)
+      }
+    }
+
+  override def appliedWrite(
+    key: AppliedWriteKey,
+    token: Long
+  ): Result[(TransactionalMemoryStore, Option[AppliedWrite])] =
+    fenced(key, token).map(store => (store, store.applied.get(key.value)))
+
+  override def forgetApplied(key: AppliedWriteKey, token: Long): Result[TransactionalMemoryStore] =
+    fenced(key, token).map(store => store.copy(applied = store.applied - key.value))
+
+  override def appliedWriteCount: Result[Int] = Right(applied.size)
+
+  /** This store with `token` as `key.scope`'s newest, or the refusal of a token older than it. */
+  private def fenced(key: AppliedWriteKey, token: Long): Result[InMemoryStore] =
+    fences.get(key.scope) match {
+      case Some(newest) if token < newest => Left(TransactionalMemoryStore.stale(key.scope, token, newest))
+      case _                              => Right(copy(fences = fences + (key.scope -> token)))
+    }
+
+  /**
+   * Store `memory`, replacing any memory with its id. With `config.maxMemories`, the oldest other memories are evicted
+   * to stay within it: never the memory just stored, whatever its timestamp. `InMemoryStore` is the only store that
+   * reads `maxMemories`; the durable stores are bounded by `TransactionalMemoryStore`'s `MemoryBounds` instead.
+   */
   override def store(memory: Memory): Result[MemoryStore] = {
     val updated = memories + (memory.id -> memory)
 
-    // Check if we need cleanup
     config.maxMemories match {
       case Some(max) if updated.size > max =>
-        // Remove oldest memories to stay under limit
-        val toRemove    = updated.size - max
-        val sorted      = updated.values.toSeq.sortBy(_.timestamp)
+        val toRemove = updated.size - math.max(max, 1)
+        // oldest first, then by id as recall orders ids, so the same store always evicts the same memories
+        val sorted      = (updated - memory.id).values.toSeq.sorted(MemoryFilter.RecallOrder.reverse)
         val idsToRemove = sorted.take(toRemove).map(_.id).toSet
-        Right(copy(memories = updated.filterNot { case (id, _) => idsToRemove.contains(id) }))
+        Right(copy(memories = updated -- idsToRemove))
 
       case _ =>
         Right(copy(memories = updated))
@@ -57,7 +108,7 @@ final case class InMemoryStore private (
     limit: Int
   ): Result[Seq[Memory]] = {
     val filtered = memories.values.filter(filter.matches).toSeq
-    val sorted   = filtered.sortBy(_.timestamp)(Ordering[Instant].reverse)
+    val sorted   = filtered.sorted(MemoryFilter.RecallOrder)
     Right(sorted.take(limit))
   }
 
@@ -74,10 +125,13 @@ final case class InMemoryStore private (
   }
 
   /**
-   * Semantic search for memories similar to an embedded query vector.
+   * Semantic search for memories similar to an embedded query vector, scored by the shared rule
+   * (`org.llm4s.vectorstore.SearchScores`): `(1 + cos) / 2`, and a memory whose embedding cannot be compared with the
+   * query (another dimension, all zeros, a non-finite component) is left out.
    *
-   * Computes cosine similarity between the query embedding and the stored
-   * memory embeddings, returning the top-K results.
+   * Without an embedded memory among those `filter` accepts, a keyword search. When there are embedded memories but
+   * none has the query's dimension, a `ConfigurationError`: the store was written with another embedding model, and a
+   * keyword fallback would hide that.
    */
   def search(
     query: String,
@@ -85,47 +139,14 @@ final case class InMemoryStore private (
     topK: Int,
     filter: MemoryFilter
   ): Result[Seq[ScoredMemory]] = {
-    if (queryEmbedding.isEmpty) {
-      return Right(Seq.empty)
-    }
+    val filtered = memories.values.filter(filter.matches).toSeq
+    val embedded = filtered.flatMap(m => m.embedding.filter(_.nonEmpty).map(m -> _))
 
-    val filtered         = memories.values.filter(filter.matches).toSeq
-    val embeddedMemories = filtered.filter(_.isEmbedded)
-
-    if (embeddedMemories.nonEmpty) {
-      val queryNonFinite = containsNonFinite(queryEmbedding)
-      val candidates = embeddedMemories.flatMap { memory =>
-        memory.embedding.flatMap { vector =>
-          if (vector.length != queryEmbedding.length) {
-            None
-          } else if (queryNonFinite || containsNonFinite(vector)) {
-            None
-          } else {
-            val similarity           = VectorOps.cosineSimilarity(queryEmbedding, vector)
-            val normalizedSimilarity = (similarity + 1.0) / 2.0
-            val score                = math.max(0.0, math.min(1.0, normalizedSimilarity))
-            Some(ScoredMemory(memory, score))
-          }
-        }
-      }
-
-      if (candidates.isEmpty) keywordSearch(query, filtered, topK)
-      else Right(candidates.sorted(ScoredMemory.byScoreDescending).take(topK))
-    } else {
-      keywordSearch(query, filtered, topK)
-    }
-  }
-
-  /**
-   * Check if an array contains any non-finite values (NaN, Inf, -Inf).
-   */
-  private def containsNonFinite(arr: Array[Float]): Boolean = {
-    var i = 0
-    while (i < arr.length) {
-      if (!java.lang.Float.isFinite(arr(i))) return true
-      i += 1
-    }
-    false
+    if (embedded.isEmpty) keywordSearch(query, filtered, topK)
+    else
+      MemoryEmbeddings
+        .rank(queryEmbedding, embedded)
+        .map(_.sorted(ScoredMemory.byScoreDescending).take(math.max(topK, 0)))
   }
 
   /**
@@ -142,15 +163,11 @@ final case class InMemoryStore private (
     memories: Seq[Memory],
     topK: Int
   ): Result[Seq[ScoredMemory]] = {
-    val phrases = KeywordTokens.queryPhrases(query).map(KeywordTokens.words).filter(_.nonEmpty).distinct
+    val phrases = KeywordTokens.searchPhrases(query)
 
     if (phrases.isEmpty) Right(Seq.empty)
     else {
-      val scored = memories.map { memory =>
-        val words   = KeywordTokens.words(memory.content)
-        val matched = phrases.count(phrase => words.containsSlice(phrase))
-        ScoredMemory(memory, matched.toDouble / phrases.size)
-      }
+      val scored = memories.map(memory => ScoredMemory(memory, KeywordTokens.score(phrases, memory.content)))
 
       Right(
         scored
@@ -172,7 +189,7 @@ final case class InMemoryStore private (
   override def update(id: MemoryId, updateFn: Memory => Memory): Result[MemoryStore] =
     memories.get(id) match {
       case Some(memory) =>
-        val updated = updateFn(memory)
+        val updated = MemoryEmbeddings.afterUpdate(memory, updateFn(memory))
         if (updated.id != id) {
           Left(
             ValidationError(
@@ -191,12 +208,13 @@ final case class InMemoryStore private (
   override def count(filter: MemoryFilter): Result[Long] =
     Right(memories.values.count(filter.matches).toLong)
 
+  /** Removes every memory; applied writes and fencing tokens are kept, as [[TransactionalMemoryStore]] requires. */
   override def clear(): Result[MemoryStore] =
     Right(copy(memories = Map.empty))
 
   override def recent(limit: Int, filter: MemoryFilter): Result[Seq[Memory]] = {
     val filtered = memories.values.filter(filter.matches).toSeq
-    val sorted   = filtered.sortBy(_.timestamp)(Ordering[Instant].reverse)
+    val sorted   = filtered.sorted(MemoryFilter.RecallOrder)
     Right(sorted.take(limit))
   }
 
@@ -216,13 +234,13 @@ object InMemoryStore {
   /**
    * Create an empty in-memory store with default configuration.
    */
-  def empty: InMemoryStore = InMemoryStore(Map.empty, MemoryStoreConfig.default)
+  def empty: InMemoryStore = new InMemoryStore(Map.empty, MemoryStoreConfig.default, Map.empty, Map.empty)
 
   /**
    * Create an empty in-memory store with custom configuration.
    */
   def apply(config: MemoryStoreConfig = MemoryStoreConfig.default): InMemoryStore =
-    InMemoryStore(Map.empty, config)
+    new InMemoryStore(Map.empty, config, Map.empty, Map.empty)
 
   /**
    * Create an empty in-memory store with an embedding service.

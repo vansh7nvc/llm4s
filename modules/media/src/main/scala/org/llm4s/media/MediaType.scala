@@ -1,5 +1,7 @@
 package org.llm4s.media
 
+import java.util.Locale
+
 /**
  * A media type: its MIME string, its canonical file extension, and its [[MediaCategory]].
  *
@@ -34,6 +36,12 @@ sealed trait ImageMediaType extends MediaType {
 sealed trait AudioMediaType extends MediaType {
   final def category: MediaCategory = MediaCategory.Audio
 }
+
+/**
+ * A [[MediaType]] statically known to be a document a model can read, so document APIs can
+ * require one. PDF is an `application` type; the others are `text`.
+ */
+sealed trait DocumentMediaType extends MediaType
 
 object MediaType {
 
@@ -87,14 +95,47 @@ object MediaType {
     val extension = "ogg"
   }
 
+  case object Pdf extends DocumentMediaType {
+    val mimeType  = "application/pdf"
+    val extension = "pdf"
+    val category  = MediaCategory.Application
+  }
+
+  case object PlainText extends DocumentMediaType {
+    val mimeType  = "text/plain"
+    val extension = "txt"
+    val category  = MediaCategory.Text
+  }
+
+  case object Markdown extends DocumentMediaType {
+    val mimeType  = "text/markdown"
+    val extension = "md"
+    val category  = MediaCategory.Text
+  }
+
+  case object Html extends DocumentMediaType {
+    val mimeType  = "text/html"
+    val extension = "html"
+    val category  = MediaCategory.Text
+  }
+
+  case object Csv extends DocumentMediaType {
+    val mimeType  = "text/csv"
+    val extension = "csv"
+    val category  = MediaCategory.Text
+  }
+
   /** Every known image type, in declaration order. */
   val images: Seq[ImageMediaType] = Seq(Png, Jpeg, Gif, WebP, Bmp, Tiff)
 
   /** Every known audio type, in declaration order. */
   val audio: Seq[AudioMediaType] = Seq(Wav, Mp3, Flac, Ogg)
 
+  /** Every known document type, in declaration order. */
+  val documents: Seq[DocumentMediaType] = Seq(Pdf, PlainText, Markdown, Html, Csv)
+
   /** Every known media type. */
-  val all: Seq[MediaType] = images ++ audio
+  val all: Seq[MediaType] = images ++ audio ++ documents
 
   /**
    * Extensions that name a type but are not its canonical [[MediaType.extension]].
@@ -103,7 +144,7 @@ object MediaType {
    * rather than in whichever call site happened to remember them.
    */
   private val extensionAliases: Map[String, MediaType] =
-    Map("jpeg" -> Jpeg, "tif" -> Tiff, "wave" -> Wav, "oga" -> Ogg)
+    Map("jpeg" -> Jpeg, "tif" -> Tiff, "wave" -> Wav, "oga" -> Ogg, "markdown" -> Markdown, "htm" -> Html)
 
   private val byExtension: Map[String, MediaType] =
     all.map(t => t.extension -> t).toMap ++ extensionAliases
@@ -111,26 +152,32 @@ object MediaType {
   private val byMimeType: Map[String, MediaType] =
     all.map(t => t.mimeType -> t).toMap ++ Map(
       // Registered alternates that appear in the wild for types we already model.
-      "image/jpg"    -> Jpeg,
-      "audio/x-wav"  -> Wav,
-      "audio/mp3"    -> Mp3,
-      "audio/x-flac" -> Flac
+      "image/jpg"       -> Jpeg,
+      "audio/x-wav"     -> Wav,
+      "audio/mp3"       -> Mp3,
+      "audio/x-flac"    -> Flac,
+      "text/x-markdown" -> Markdown
     )
 
   /** The media type named by a file extension, with or without a leading dot. */
   def fromExtension(extension: String): Option[MediaType] =
-    byExtension.get(extension.trim.toLowerCase.stripPrefix("."))
+    byExtension.get(extension.trim.toLowerCase(Locale.ROOT).stripPrefix("."))
 
-  /** The media type named by the extension of a file path or URL. */
+  /**
+   * The media type named by the extension of a file path or URL.
+   *
+   * A URL's query string and fragment are ignored.
+   */
   def fromPath(path: String): Option[MediaType] = {
-    val trimmed = path.trim
-    val name    = trimmed.substring(trimmed.lastIndexOf('/') + 1)
+    val trimmed  = path.trim
+    val pathOnly = if (trimmed.contains("://")) trimmed.takeWhile(char => char != '?' && char != '#') else trimmed
+    val name     = pathOnly.substring(pathOnly.lastIndexOf('/') + 1)
     if (name.contains('.')) fromExtension(name.substring(name.lastIndexOf('.') + 1)) else None
   }
 
   /** The media type with this MIME string, ignoring any `;charset=...` parameters. */
   def fromMimeType(mimeType: String): Option[MediaType] =
-    byMimeType.get(mimeType.trim.toLowerCase.takeWhile(_ != ';').trim)
+    byMimeType.get(mimeType.trim.toLowerCase(Locale.ROOT).takeWhile(_ != ';').trim)
 
   /** As [[fromExtension]], but only matches image types. */
   def imageFromExtension(extension: String): Option[ImageMediaType] =

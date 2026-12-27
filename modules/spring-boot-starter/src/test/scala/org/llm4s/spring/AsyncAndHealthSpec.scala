@@ -1,19 +1,22 @@
 package org.llm4s.spring
 
-import org.llm4s.error.APIError
-import org.llm4s.javaapi.{ JLlmClient, JLlmClientTestFactory, LlmException }
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.error.ServiceError
+import org.llm4s.javaapi.{ JLlmClient, JLlmClientTestFactory, LlmErrorKind, LlmException }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import org.springframework.boot.actuate.health.{ Health, Status }
+import BootLine.{ Health, Status }
 import org.springframework.boot.autoconfigure.AutoConfigurations
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.context.annotation.{ Bean, Configuration }
 
 import java.time.Duration
 import java.util.concurrent.{
+  AbstractExecutorService,
   Callable,
   CountDownLatch,
   ExecutionException,
@@ -25,6 +28,7 @@ import java.util.concurrent.{
 }
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference }
 import scala.jdk.CollectionConverters._
+import java.time.Instant
 
 object AsyncAndHealthSpec {
 
@@ -59,16 +63,38 @@ object AsyncAndHealthSpec {
             throw e
         }
       }
-      override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit): Result[Completion] =
+      override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit): Result[Completion] =
         complete(c, o)
-      override def getContextWindow(): Int     = 4096
-      override def getReserveCompletion(): Int = 512
+      override def contextWindow: Int     = 4096
+      override def reserveCompletion: Int = 512
     }
 
     def client: JLlmClient = JLlmClientTestFactory.create(llm)
   }
 
-  def ok(text: String): Result[Completion] = Right(Completion("id", 0L, text, "m", AssistantMessage(text)))
+  /**
+   * Runs tasks on `pool`, but `execute` (and so `submit`) returns only once `started` has counted down.
+   *
+   * The health probe measures its timeout from `submit`; on a loaded runner the pool thread may not pick the
+   * task up within a short timeout, and `cancel(true)` then cancels a task that never runs, so the provider is
+   * never interrupted (#2722). Gating `submit` on the provider having been entered makes the timeout always
+   * cancel a call already in progress.
+   */
+  final class StartAwaitingExecutor(pool: ExecutorService, started: CountDownLatch) extends AbstractExecutorService {
+    override def execute(r: Runnable): Unit = {
+      pool.execute(r)
+      if (!started.await(30, TimeUnit.SECONDS)) throw new IllegalStateException("the task never started")
+    }
+    override def shutdown(): Unit                                = pool.shutdown()
+    override def shutdownNow(): java.util.List[Runnable]         = pool.shutdownNow()
+    override def isShutdown: Boolean                             = pool.isShutdown
+    override def isTerminated: Boolean                           = pool.isTerminated
+    override def awaitTermination(t: Long, u: TimeUnit): Boolean = pool.awaitTermination(t, u)
+  }
+
+  def ok(text: String): Result[Completion] = Right(
+    Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage(text))
+  )
 
   def echo: FakeProvider = new FakeProvider(_ => ok("echo"))
 
@@ -108,7 +134,7 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
   private val secret = "sk-TOPSECRET-1234567890abcdef"
 
   private val runner = new ApplicationContextRunner()
-    .withConfiguration(AutoConfigurations.of(classOf[Llm4sAutoConfiguration], classOf[LlmActuatorAutoConfiguration]))
+    .withConfiguration(AutoConfigurations.of(classOf[Llm4sAutoConfiguration], classOf[ActuatorAutoConfiguration]))
     .withPropertyValues("llm4s.provider=ollama", "llm4s.model=m")
 
   private def withPool[A](p: ExecutorService)(f: ExecutorService => A): A =
@@ -141,7 +167,7 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "complete exceptionally with the LlmException and the original error" in {
-    val error    = APIError("openai", "service unavailable")
+    val error    = ServiceError(503, ProviderId("openai"), "service unavailable")
     val provider = new FakeProvider(_ => Left(error))
     withPool(pool(1)) { ex =>
       val template = new LLM4STemplate(provider.client, ex)
@@ -226,7 +252,10 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
       val queued   = template.completeAsync("2")
       val rejected = template.completeAsync("3")
       rejected.isCompletedExceptionally shouldBe true
-      intercept[ExecutionException](rejected.get()).getCause shouldBe a[RejectedExecutionException]
+      val refused = intercept[ExecutionException](rejected.get()).getCause
+      refused shouldBe a[LlmException]
+      refused.asInstanceOf[LlmException].getKind shouldBe LlmErrorKind.OTHER
+      refused.getCause shouldBe a[RejectedExecutionException]
       blocker.release.countDown()
       running.get(secs, TimeUnit.SECONDS) shouldBe "x"
       queued.get(secs, TimeUnit.SECONDS) shouldBe "x"
@@ -301,7 +330,7 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
     clock: AtomicLong = new AtomicLong(0),
     ttl: Duration = Duration.ofSeconds(60),
     timeout: Duration = Duration.ofSeconds(5)
-  ) = new LlmHealthIndicator(
+  ) = new LlmIndicator(
     provider.client,
     HealthSettings("openai", "gpt-4o", probe, ttl, timeout, Seq(secret)),
     ex,
@@ -360,7 +389,9 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
 
   it should "be DOWN with the key redacted when the probe fails" in {
     val provider =
-      new FakeProvider(_ => Left(APIError("openai", s"401 for key $secret and token sk-anotherSecret123456")))
+      new FakeProvider(_ =>
+        Left(ServiceError(503, ProviderId("openai"), s"401 for key $secret and token sk-anotherSecret123456"))
+      )
     withPool(pool(1)) { ex =>
       val h = indicator(provider, probe = true, ex).health()
       h.getStatus shouldBe Status.DOWN
@@ -373,11 +404,23 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "remove a registered credential the settings do not list, before its own redaction" in
+    org.llm4s.security.KnownSecrets.isolated {
+      val registered = "plain-registered-credential-77"
+      org.llm4s.security.Secret(registered)
+      val provider = new FakeProvider(_ => Left(ServiceError(503, ProviderId("openai"), s"rejected $registered")))
+      withPool(pool(1)) { ex =>
+        val error = indicator(provider, probe = true, ex).health().getDetails.get("error").toString
+        error should include("rejected")
+        (error should not).include(registered)
+      }
+    }
+
   it should "redact a configured key even when it does not look like a token" in {
     val plain    = "correct-horse-battery"
-    val provider = new FakeProvider(_ => Left(APIError("openai", s"rejected credential $plain")))
+    val provider = new FakeProvider(_ => Left(ServiceError(503, ProviderId("openai"), s"rejected credential $plain")))
     withPool(pool(1)) { ex =>
-      val ind = new LlmHealthIndicator(
+      val ind = new LlmIndicator(
         provider.client,
         HealthSettings("openai", "gpt-4o", true, Duration.ofSeconds(60), Duration.ofSeconds(5), Seq(plain)),
         ex
@@ -390,7 +433,8 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
 
   it should "be DOWN on timeout, interrupt the provider call, and cache that outcome for the TTL" in {
     val provider = new FakeProvider(p => { p.blockUntilReleasedOrInterrupted(); ok("late") })
-    withPool(pool(1)) { ex =>
+    // the timeout runs from a submit that returns only once the provider call is in progress (#2722)
+    withPool(new StartAwaitingExecutor(pool(1), provider.entered)) { ex =>
       val ind = indicator(provider, probe = true, ex, timeout = Duration.ofMillis(100))
       val h   = ind.health()
       h.getStatus shouldBe Status.DOWN
@@ -399,6 +443,24 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
       ind.health().getStatus shouldBe Status.DOWN
       provider.calls.get shouldBe 1
     }
+  }
+
+  it should "be DOWN on timeout when the probe never started, and the cancelled probe then never calls the provider (#2722)" in {
+    // the only pool thread is busy, so the probe is still queued when its timeout fires: cancel(true) cancels a
+    // task that never runs, rather than leaving it to call the provider once the thread is free
+    val busy     = new FakeProvider(p => { p.blockUntilReleasedOrInterrupted(); ok("busy") })
+    val provider = echo
+    val ex       = pool(1)
+    val running  = new LLM4STemplate(busy.client, ex).completeAsync("q")
+    busy.entered.await(secs, TimeUnit.SECONDS) shouldBe true
+    val h = indicator(provider, probe = true, ex, timeout = Duration.ofMillis(100)).health()
+    h.getStatus shouldBe Status.DOWN
+    h.getDetails.get("probe") shouldBe "timeout"
+    busy.release.countDown()
+    running.get(secs, TimeUnit.SECONDS) shouldBe "busy"
+    ex.shutdown()
+    ex.awaitTermination(secs, TimeUnit.SECONDS) shouldBe true
+    provider.calls.get shouldBe 0
   }
 
   it should "be DOWN when the provider throws a fatal error instead of answering, and never print the settings secrets" in {
@@ -516,7 +578,7 @@ class AsyncAndHealthSpec extends AnyFlatSpec with Matchers {
         p.health.probe shouldBe true
         p.health.probeTtl shouldBe Duration.ofMinutes(5)
         p.health.probeTimeout shouldBe Duration.ofSeconds(2)
-        val ind = ctx.getBean(classOf[LlmHealthIndicator])
+        val ind = ctx.getBean(classOf[LlmIndicator])
         (1 to 5).foreach(_ => ind.health().getStatus shouldBe Status.UP)
         ProbeClientConfig.provider.calls.get shouldBe 1
       }

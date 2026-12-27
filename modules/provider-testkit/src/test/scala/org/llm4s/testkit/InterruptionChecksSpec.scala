@@ -1,5 +1,6 @@
 package org.llm4s.testkit
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import com.sun.net.httpserver.HttpExchange
 import org.llm4s.error.{ CancelledError, SimpleError }
 import org.llm4s.http.Llm4sHttpClient
@@ -12,8 +13,20 @@ import org.scalatest.matchers.should.Matchers
 
 import scala.concurrent.duration.*
 import scala.util.Try
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicReference
 
 class InterruptionChecksSpec extends AnyFlatSpec with Matchers with ProviderModuleChecks:
+
+  // the checks' bound, short here: a client that misbehaves fails a case only after it, while one that honours the
+  // interrupt returns in milliseconds, well inside it
+  override protected def interruptionWait: FiniteDuration = 1.second
+
+  "interruptionWait" should "be 10 seconds unless a spec overrides it" in {
+    class Defaults extends ProviderModuleChecks:
+      def bound: FiniteDuration = this.interruptionWait
+    Defaults().bound shouldBe 10.seconds
+  }
 
   /** Calls `url` with Llm4sHttpClient; streams one chunk per line received. */
   final private class HttpStub(url: String, honour: Boolean) extends LLMClient:
@@ -29,7 +42,7 @@ class InterruptionChecksSpec extends AnyFlatSpec with Matchers with ProviderModu
           SimpleError("swallowed")
         }
 
-    def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+    def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
       http
         .postStream(url, Map.empty, "{}", 30.seconds)
         .flatMap { response =>
@@ -37,7 +50,7 @@ class InterruptionChecksSpec extends AnyFlatSpec with Matchers with ProviderModu
           val read = Try {
             val reader = new java.io.BufferedReader(new java.io.InputStreamReader(response.body))
             Iterator.continually(reader.readLine()).takeWhile(_ != null).filter(_.nonEmpty).foreach { line =>
-              onChunk(StreamedChunk(id = "s", content = Some(line)))
+              onChunk(StreamedChunk(id = "s", contentDelta = Some(line)))
             }
           }
           Left(read.fold(e => SimpleError(e.toString), _ => SimpleError("stream ended")))
@@ -45,8 +58,8 @@ class InterruptionChecksSpec extends AnyFlatSpec with Matchers with ProviderModu
         .left
         .map(e => if Thread.currentThread().isInterrupted then CancelledError("stub.stream") else e)
 
-    def getContextWindow(): Int     = 1000
-    def getReserveCompletion(): Int = 100
+    def contextWindow: Int     = 1000
+    def reserveCompletion: Int = 100
 
   "assertCancelsWhenInterrupted" should "pass for a client that honours interruption" in {
     LocalProviderTestServer.withServer("/x")(LocalProviderTestServer.holdOpen) { base =>
@@ -74,16 +87,16 @@ class InterruptionChecksSpec extends AnyFlatSpec with Matchers with ProviderModu
       afterInterrupt()
 
     def complete(c: Conversation, o: CompletionOptions): Result[Completion] = waitThen()
-    def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+    def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
       waitThen()
-    def getContextWindow(): Int     = 1000
-    def getReserveCompletion(): Int = 100
+    def contextWindow: Int     = 1000
+    def reserveCompletion: Int = 100
 
   private def failureOf(check: => Any): String =
     intercept[TestFailedException](check).getMessage
 
   private def completion =
-    Completion("c", 0L, "late", "m", AssistantMessage("late"))
+    Completion("c", Instant.EPOCH, ModelName("m"), AssistantMessage("late"))
 
   "assertCancelsWhenInterrupted" should "say so when a client clears the interrupt flag" in {
     failureOf(assertCancelsWhenInterrupted(Misbehaving(() => Left(CancelledError("stub"))))) should include(
@@ -98,9 +111,15 @@ class InterruptionChecksSpec extends AnyFlatSpec with Matchers with ProviderModu
   }
 
   it should "say so when an interrupted client throws" in {
-    failureOf(assertCancelsWhenInterrupted(Misbehaving(() => throw new IllegalStateException("boom")))) should include(
-      "threw instead of returning a Result"
-    )
+    val boom   = new IllegalStateException("boom")
+    val thrown = new AtomicReference[Throwable]()
+    val client = Misbehaving { () =>
+      // The throw ends the check's worker thread: record it there rather than print it to stderr (#3908)
+      Thread.currentThread().setUncaughtExceptionHandler((_, e) => thrown.set(e))
+      throw boom
+    }
+    failureOf(assertCancelsWhenInterrupted(client)) should include("threw instead of returning a Result")
+    (thrown.get should be).theSameInstanceAs(boom)
   }
 
   "assertCancelsStreamWhenInterrupted" should "say so when no chunk arrives before the server stalls" in {

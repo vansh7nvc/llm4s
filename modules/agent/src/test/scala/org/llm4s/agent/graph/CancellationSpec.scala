@@ -1,5 +1,7 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.graph.GraphTestSupport.*
 import org.llm4s.error.{ CancelledError, ValidationError }
 import org.scalatest.EitherValues
@@ -11,7 +13,7 @@ import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
 import scala.concurrent.duration.DurationInt
 import scala.util.Try
 
-class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
+class CancellationSpec extends AnyFlatSpec with TestTimeLimit with Matchers with EitherValues {
 
   private val thread = ThreadId("t-1")
 
@@ -207,7 +209,7 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
         val latest = store.latest(thread).value.get
         latest.checkpoint.status shouldBe CheckpointStatus.Running
         val last = store.eventsAfter(thread, 0L, 100).value.last
-        last.event shouldBe RunEvent.RunCancelled
+        last.event shouldBe RunEvent.RunCancelled(RunStoppedDetails.empty)
         last.checkpointId shouldBe Some(latest.checkpoint.id)
         error shouldBe GraphError.Cancelled(Some(thread.value), Some(latest.checkpoint.id))
 
@@ -294,11 +296,39 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
       val underlying = InMemoryCheckpointer()
       def commit(threadId: ThreadId, commit: Commit) =
         if broken.get then Left(ValidationError("store", "down")) else underlying.commit(threadId, commit)
-      def latest(threadId: ThreadId) = underlying.latest(threadId)
+      def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+      def renew(
+        threadId: ThreadId,
+        token: org.llm4s.agent.graph.FencingToken,
+        ttl: scala.concurrent.duration.FiniteDuration
+      ) =
+        underlying.renew(threadId, token, ttl)
+      def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+      def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+      def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
       def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int) =
         underlying.eventsAfter(threadId, afterSeq, limit)
       def compactEvents(threadId: ThreadId, beforeSeq: Long) = underlying.compactEvents(threadId, beforeSeq)
-      def deleteThread(threadId: ThreadId)                   = underlying.deleteThread(threadId)
+      def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+        underlying.deleteThread(threadId, token, fence)
+      def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+      def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+      def incompleteThreads(
+        tenantId: Option[org.llm4s.agent.graph.TenantId],
+        after: Option[org.llm4s.agent.graph.ThreadCursor],
+        limit: Int
+      ) = underlying.incompleteThreads(tenantId, after, limit)
+      def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+        underlying.latestOfRuns(threadId, runIds)
+      def sweep(
+        policy: org.llm4s.agent.graph.SweepPolicy,
+        after: Option[org.llm4s.agent.graph.ThreadId],
+        guard: org.llm4s.agent.graph.SweepGuard
+      ) =
+        underlying.sweep(policy, after, guard)
+      def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+      def checkpoint(threadId: ThreadId, checkpointId: String) = underlying.checkpoint(threadId, checkpointId)
+      def prune(threadId: ThreadId, policy: RetentionPolicy)   = underlying.prune(threadId, policy)
     }
     val f       = afterOthers(blockOn = Set("b"), others = 1, onBlock = () => broken.set(true))
     val runtime = GraphRuntime(failing)
@@ -307,7 +337,7 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
         runtime.start(thread, f.graph, Vector("a", "b"), RunConfig().withRunId(RunId("run-1")), Durability.Async)
       )
     result.failed._2 match {
-      case GraphError.CheckpointWriteFailed(_, _, Some(_: GraphError.Cancelled)) => succeed
+      case e: GraphError.CheckpointWriteFailed if e.runError.exists(_.isInstanceOf[GraphError.Cancelled]) => succeed
       case other => fail(s"expected CheckpointWriteFailed with the cancellation, got $other")
     }
     // the thread claim was released: the next call is refused for the thread's state, not ThreadBusy
@@ -322,19 +352,48 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
     // cancelled, so the interrupt lands while the queue is not yet drained
     val arrived = new CountDownLatch(1)
     val release = new CountDownLatch(1)
+    val gate    = release // the store has a `release` of its own
     val slow = new Checkpointer {
       val underlying = InMemoryCheckpointer()
       def commit(threadId: ThreadId, commit: Commit) =
         if commit.checkpoint.exists(_.status == CheckpointStatus.Completed) then {
           arrived.countDown()
-          release.await(10, TimeUnit.SECONDS)
+          gate.await(10, TimeUnit.SECONDS)
         }
         underlying.commit(threadId, commit)
-      def latest(threadId: ThreadId) = underlying.latest(threadId)
+      def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+      def renew(
+        threadId: ThreadId,
+        token: org.llm4s.agent.graph.FencingToken,
+        ttl: scala.concurrent.duration.FiniteDuration
+      ) =
+        underlying.renew(threadId, token, ttl)
+      def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+      def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+      def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
       def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int) =
         underlying.eventsAfter(threadId, afterSeq, limit)
       def compactEvents(threadId: ThreadId, beforeSeq: Long) = underlying.compactEvents(threadId, beforeSeq)
-      def deleteThread(threadId: ThreadId)                   = underlying.deleteThread(threadId)
+      def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+        underlying.deleteThread(threadId, token, fence)
+      def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+      def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+      def incompleteThreads(
+        tenantId: Option[org.llm4s.agent.graph.TenantId],
+        after: Option[org.llm4s.agent.graph.ThreadCursor],
+        limit: Int
+      ) = underlying.incompleteThreads(tenantId, after, limit)
+      def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+        underlying.latestOfRuns(threadId, runIds)
+      def sweep(
+        policy: org.llm4s.agent.graph.SweepPolicy,
+        after: Option[org.llm4s.agent.graph.ThreadId],
+        guard: org.llm4s.agent.graph.SweepGuard
+      ) =
+        underlying.sweep(policy, after, guard)
+      def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+      def checkpoint(threadId: ThreadId, checkpointId: String) = underlying.checkpoint(threadId, checkpointId)
+      def prune(threadId: ThreadId, policy: RetentionPolicy)   = underlying.prune(threadId, policy)
     }
     val f       = Fixture(blockOn = Set.empty)
     val runtime = GraphRuntime(slow)
@@ -382,11 +441,39 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
         else if failOnInterrupt then Left(ValidationError("store", "interrupted"))
         else throw new InterruptedException("store interrupted")
       } else underlying.commit(threadId, commit)
-    def latest(threadId: ThreadId) = underlying.latest(threadId)
+    def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+    def renew(
+      threadId: ThreadId,
+      token: org.llm4s.agent.graph.FencingToken,
+      ttl: scala.concurrent.duration.FiniteDuration
+    ) =
+      underlying.renew(threadId, token, ttl)
+    def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+    def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+    def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
     def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int) =
       underlying.eventsAfter(threadId, afterSeq, limit)
     def compactEvents(threadId: ThreadId, beforeSeq: Long) = underlying.compactEvents(threadId, beforeSeq)
-    def deleteThread(threadId: ThreadId)                   = underlying.deleteThread(threadId)
+    def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+      underlying.deleteThread(threadId, token, fence)
+    def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+    def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+    def incompleteThreads(
+      tenantId: Option[org.llm4s.agent.graph.TenantId],
+      after: Option[org.llm4s.agent.graph.ThreadCursor],
+      limit: Int
+    ) = underlying.incompleteThreads(tenantId, after, limit)
+    def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+      underlying.latestOfRuns(threadId, runIds)
+    def sweep(
+      policy: org.llm4s.agent.graph.SweepPolicy,
+      after: Option[org.llm4s.agent.graph.ThreadId],
+      guard: org.llm4s.agent.graph.SweepGuard
+    ) =
+      underlying.sweep(policy, after, guard)
+    def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+    def checkpoint(threadId: ThreadId, checkpointId: String)            = underlying.checkpoint(threadId, checkpointId)
+    def prune(threadId: ThreadId, policy: RetentionPolicy)              = underlying.prune(threadId, policy)
   }
 
   private def eventsOf(store: Checkpointer): Vector[EventRecord] = store.eventsAfter(thread, 0L, 1000).value
@@ -406,7 +493,7 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
         store.release.countDown()
         awaitResult(handle).value.completed._2 shouldBe Vector("A")
         store.latest(thread).value.map(_.checkpoint.status) shouldBe Some(CheckpointStatus.Completed)
-        eventsOf(store).map(_.event) should not contain RunEvent.RunCancelled
+        eventsOf(store).map(_.event) should not contain RunEvent.RunCancelled(RunStoppedDetails.empty)
       }
   }
 
@@ -424,7 +511,7 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
         claim.status shouldBe CheckpointStatus.Running
         error shouldBe GraphError.Cancelled(Some(thread.value), Some(claim.id))
         val last = eventsOf(store).last
-        last.event shouldBe RunEvent.RunCancelled
+        last.event shouldBe RunEvent.RunCancelled(RunStoppedDetails.empty)
         last.checkpointId shouldBe Some(claim.id)
         runtime.recover(thread, Fixture(Set.empty).graph).awaited.value.completed._2 shouldBe Vector("A")
       }
@@ -441,9 +528,9 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
         val error   = awaitResult(handle).value.failed._2
         val claim   = store.latest(thread).value.get.checkpoint
         error shouldBe GraphError.DeadlineExceeded(thread.value, Some(claim.id))
-        org.llm4s.error.LLMError.isRecoverable(error) shouldBe true
-        eventsOf(store).last.event shouldBe RunEvent.RunTimedOut
-        eventsOf(store).map(_.event) should not contain RunEvent.RunCancelled
+        error.isRetryable shouldBe true
+        eventsOf(store).last.event shouldBe RunEvent.RunTimedOut(RunStoppedDetails.empty)
+        eventsOf(store).map(_.event) should not contain RunEvent.RunCancelled(RunStoppedDetails.empty)
         runtime.recover(thread, Fixture(Set.empty).graph).awaited.value.completed._2 shouldBe Vector("A")
       }
   }
@@ -469,13 +556,59 @@ class CancellationSpec extends AnyFlatSpec with Matchers with EitherValues {
           case other                              => fail(s"expected the node's own failure, got $other")
         }
         val events = eventsOf(store).map(_.event)
-        events.collect { case f: RunEvent.RunFailed => f } should not be empty
-        events should not contain RunEvent.RunCancelled
+        events.collect { case RunEvent.RunFailed(f) => f } should not be empty
+        events should not contain RunEvent.RunCancelled(RunStoppedDetails.empty)
       }
   }
 
   "TaskExecutor.bounded" should "return results in task order" in {
     val tasks = (1 to 20).toVector.map(i => () => { Thread.sleep((20 - i).toLong); i })
     TaskExecutor.bounded(4).runAll(tasks) shouldBe (1 to 20).toVector
+  }
+
+  it should "run a lone task on a thread of its own and return its result" in {
+    val caller = Thread.currentThread()
+    val ran    = new java.util.concurrent.atomic.AtomicReference[Thread]()
+    TaskExecutor
+      .bounded(4)
+      .runAll(Vector { () =>
+        ran.set(Thread.currentThread()); 7
+      }) shouldBe Vector(7)
+    ran.get should not be caller
+    ran.get.isVirtual shouldBe true
+  }
+
+  it should "rethrow a lone task's exception as it was thrown" in {
+    val boom = new IllegalStateException("boom")
+    val thrown = intercept[IllegalStateException] {
+      TaskExecutor.bounded(4).runAll(Vector[() => Int](() => throw boom))
+    }
+    thrown shouldBe theSameInstanceAs(boom)
+  }
+
+  it should "interrupt and join a lone task before an interrupted caller sees InterruptedException, even when the task swallows it" in {
+    val started = new CountDownLatch(1)
+    val taskSaw = new AtomicBoolean(false)
+    val joined  = new AtomicBoolean(false)
+    val outcome = new LinkedBlockingQueue[Either[Throwable, Vector[Int]]]()
+    // the task swallows its interrupt and returns normally: the caller must still be told it was interrupted
+    val task: () => Int = () => {
+      started.countDown()
+      val slept = DefaultRunHandle.guarded(Thread.sleep(30000))
+      taskSaw.set(slept.isLeft)
+      Thread.sleep(50)
+      joined.set(true)
+      1
+    }
+    val caller = Thread.ofVirtual().start { () =>
+      val result = DefaultRunHandle.guarded(TaskExecutor.bounded(4).runAll(Vector(task)))
+      // the task had ended by the time the caller's wait gave up
+      outcome.put(result.left.map(e => if joined.get then e else new AssertionError("task not joined", e)))
+    }
+    started.await(10, TimeUnit.SECONDS) shouldBe true
+    caller.interrupt()
+    val result = Option(outcome.poll(10, TimeUnit.SECONDS)).getOrElse(fail("the caller never returned"))
+    result.left.toOption.get shouldBe an[InterruptedException]
+    taskSaw.get shouldBe true
   }
 }

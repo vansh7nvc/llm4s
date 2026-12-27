@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Classify text into an enum
+description: "Classify a customer message into an enum with LLM4S structured output: a Ticket case class with a fixed category set and an urgency field."
+search_title: "Classify text into an enum with an LLM in Scala"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 1
+type: recipe
 ---
 
 # Classify text into an enum
@@ -24,6 +27,7 @@ reply that does not fit is a `Left`, not an exception.
 The whole program, [`StructuredOutputRecipe.scala`](https://github.com/llm4s/llm4s/blob/main/modules/samples/src/main/scala/org/llm4s/samples/cookbook/StructuredOutputRecipe.scala). `script` is the stand-in for a model that answers without a
 network or a key; `demo` runs the recipe and returns what to print.
 
+{% raw %}
 ```scala
 package org.llm4s.samples.cookbook
 
@@ -64,7 +68,7 @@ object StructuredOutputRecipe extends RecipeApp {
   val ticketSchema = Schema
     .`object`[Ticket]("A customer support ticket")
     .withRequiredField("category", Schema.string("The kind of ticket").withEnum(categories))
-    .withRequiredField("urgency", Schema.integer("From 1 (can wait) to 5 (urgent)").withRange(Some(1), Some(5)))
+    .withRequiredField("urgency", Schema.integer("From 1 (can wait) to 5 (urgent)").withMinimum(1).withMaximum(5))
     .withRequiredField("summary", Schema.string("One sentence describing the problem"))
 
   def classify(client: LLMClient, text: String): Result[Ticket] =
@@ -94,6 +98,7 @@ object StructuredOutputRecipe extends RecipeApp {
     classify(client, message).map(t => s"category=${t.category} urgency=${t.urgency} summary=${t.summary}")
 }
 ```
+{% endraw %}
 
 ## Run it
 
@@ -102,7 +107,7 @@ sbt "samples/runMain org.llm4s.samples.cookbook.StructuredOutputRecipe"         
 sbt "samples/runMain org.llm4s.samples.cookbook.StructuredOutputRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 

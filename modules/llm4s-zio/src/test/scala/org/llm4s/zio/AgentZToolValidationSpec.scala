@@ -1,5 +1,6 @@
 package org.llm4s.zio
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -11,7 +12,9 @@ import org.llm4s.llmconnect.model.*
 import org.llm4s.toolapi.{ Schema, ToolBuilder, ToolRegistry }
 import org.llm4s.types.Result
 import upickle.default.*
+import zio.durationInt
 import zio.test.*
+import java.time.Instant
 
 /**
  * Tool calls with invalid arguments, driven through `AgentZ`.
@@ -28,7 +31,7 @@ object AgentZToolValidationSpec extends ZIOSpecDefault {
   /** Counts executions that got past argument extraction, i.e. the tool's real body. */
   private val executed = new AtomicInteger(0)
 
-  private val echoTool = ToolBuilder[Map[String, Any], EchoResult](
+  private val echoTool = ToolBuilder[EchoResult](
     "echo",
     "echoes",
     Schema.`object`[Map[String, Any]]("params").withRequiredField("v", Schema.string("value"))
@@ -37,12 +40,12 @@ object AgentZToolValidationSpec extends ZIOSpecDefault {
       executed.incrementAndGet()
       EchoResult(v)
     }
-  ).buildSafe() match {
+  ).build() match {
     case Right(t) => t
     case Left(e)  => throw new IllegalStateException(s"could not build tool: $e")
   }
 
-  private def tools: ToolRegistry = new ToolRegistry(Seq(echoTool))
+  private def tools: ToolRegistry = ToolRegistry.of(Seq(echoTool)).toOption.get
 
   final private class Recording(reply: Int => Completion) extends LLMClient {
     val conversations = new CopyOnWriteArrayList[Conversation]()
@@ -52,25 +55,18 @@ object AgentZToolValidationSpec extends ZIOSpecDefault {
       conversations.add(c)
       Right(reply(i))
     }
-    def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+    def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
       complete(c, o)
-    def getContextWindow(): Int     = 8192
-    def getReserveCompletion(): Int = 512
+    def contextWindow: Int     = 8192
+    def reserveCompletion: Int = 512
   }
 
   private def text(s: String): Completion =
-    Completion(id = "t", created = 0L, content = s, model = "m", message = AssistantMessage(Some(s)))
+    Completion(id = "t", created = Instant.EPOCH, model = ModelName("m"), message = AssistantMessage(Some(s)))
 
   private def callWith(i: Int, args: ujson.Value): Completion = {
-    val calls = Seq(ToolCall(id = s"call-$i", name = "echo", arguments = args))
-    Completion(
-      id = s"t$i",
-      created = 0L,
-      content = "",
-      model = "m",
-      message = AssistantMessage("", calls),
-      toolCalls = calls.toList
-    )
+    val calls = Seq(ToolCall(id = ToolCallId(s"call-$i"), name = "echo", arguments = args))
+    Completion(id = s"t$i", created = Instant.EPOCH, model = ModelName("m"), message = AssistantMessage("", calls))
   }
 
   private def toolResults(c: Conversation): Seq[ToolMessage] = c.messages.collect { case m: ToolMessage => m }
@@ -144,13 +140,11 @@ object AgentZToolValidationSpec extends ZIOSpecDefault {
               case 1 => Right(callWith(1, ujson.Obj()))
               case _ => Left(SimpleError("provider down"))
             }
-          def streamComplete(
-            c: Conversation,
-            o: CompletionOptions,
+          def streamComplete(c: Conversation, o: CompletionOptions)(
             onChunk: StreamedChunk => Unit
           ): Result[Completion] = complete(c, o)
-          def getContextWindow(): Int     = 1
-          def getReserveCompletion(): Int = 1
+          def contextWindow: Int     = 1
+          def reserveCompletion: Int = 1
         }
         val agent = z(client)()
         for {
@@ -158,5 +152,5 @@ object AgentZToolValidationSpec extends ZIOSpecDefault {
           err   <- agent.continueConversation(first, "q2").flip
         } yield assertTrue(Fixtures.causeOf(err) == SimpleError("provider down"))
       }
-    ) @@ TestAspect.sequential
+    ) @@ TestAspect.sequential @@ TestAspect.timeout(120.seconds)
 }

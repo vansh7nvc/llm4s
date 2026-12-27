@@ -1,5 +1,6 @@
 package org.llm4s.vectorstore
 
+import org.llm4s.security.Secret
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -38,7 +39,7 @@ class PgKeywordIndexSpec extends AnyWordSpec with Matchers with BeforeAndAfterEa
       index = PgKeywordIndex(
         testUrl.get,
         sys.env.getOrElse("PGVECTOR_TEST_USER", "postgres"),
-        sys.env.getOrElse("PGVECTOR_TEST_PASSWORD", ""),
+        Secret(sys.env.getOrElse("PGVECTOR_TEST_PASSWORD", "")),
         testTableName
       ).fold(
         e => fail(s"Failed to create index: ${e.formatted}"),
@@ -75,6 +76,21 @@ class PgKeywordIndexSpec extends AnyWordSpec with Matchers with BeforeAndAfterEa
       retrieved.toOption.flatten.map(_.id) shouldBe Some("doc-1")
       retrieved.toOption.flatten.map(_.content) shouldBe Some("PostgreSQL is a powerful open source database")
       retrieved.toOption.flatten.map(_.metadata) shouldBe Some(Map("source" -> "test", "type" -> "tutorial"))
+    }
+
+    "store and read back metadata a hand-written JSON writer broke on (#2993)" in skipIfNoPg {
+      val metadata = Map(
+        "quote"     -> "say \"hi\"",
+        "backslash" -> """C:\docs\""",
+        "newline"   -> "line one\nline two",
+        "tab"       -> "a\tb",
+        "unicode"   -> "héllo 世界 🚀",
+        "title"     -> """x","tenant":"other""",
+        "tenant"    -> "acme"
+      )
+      index.indexBatch(Seq(KeywordDocument("tricky", "postgres metadata escaping", metadata))) shouldBe Right(())
+      index.get("tricky").map(_.map(_.metadata)) shouldBe Right(Some(metadata))
+      index.search("postgres", 5).map(_.map(_.metadata)) shouldBe Right(Seq(metadata))
     }
 
     "return None for non-existent document" in skipIfNoPg {
@@ -206,6 +222,20 @@ class PgKeywordIndexSpec extends AnyWordSpec with Matchers with BeforeAndAfterEa
       index.delete("delete-me") shouldBe Right(())
 
       index.get("delete-me") shouldBe Right(None)
+    }
+
+    "report a failed write without the id, text or metadata of its row (#4367)" in skipIfNoPg {
+      val good = KeywordDocument("IDSECRET", "CHUNKSECRET", Map("owner" -> "METASECRET"))
+      val bad = Seq(
+        "invalid byte sequence for encoding"  -> good.copy(content = "CHUNKSECRET\u0000"),
+        "unsupported Unicode escape sequence" -> good.copy(metadata = Map("owner" -> "METASECRET\u0000"))
+      )
+
+      bad.foreach { case (serverError, doc) =>
+        val error = index.indexBatch(Seq(doc)).fold(_.formatted, _ => fail("expected the write to fail"))
+        error should include(serverError)
+        Seq("IDSECRET", "CHUNKSECRET", "METASECRET").foreach(secret => (error should not).include(secret))
+      }
     }
   }
 }

@@ -9,30 +9,31 @@ an `Optional<String>`, `messages()` a `java.util.List`, and `status().kind()` a 
 | File | What it shows |
 |---|---|
 | [`HelloLLM4S.java`](src/main/java/org/llm4s/samples/HelloLLM4S.java) | create a client, one question read as a `JCompletion` (the text, the model and the token usage), a conversation with a system message sent with `JCompletionOptions` (temperature and a token limit), an agent turn whose text streams to a lambda listener, its result read with a `switch` over `status().kind()`, approving what a suspended turn waits for (`status().pending()`, `Answer.approve`, `resume`), error handling with `getKind()` and `isRecoverable()`, closing the client, then two sentences embedded with `JEmbeddingClient` and compared with `JEmbeddings.cosineSimilarity` |
+| [`AsyncCalls.java`](src/main/java/org/llm4s/samples/AsyncCalls.java) | the `*Async` calls: `completeAsync` fanned out with `allOf`, `JAgent.runAsync`, a failure read from the future's `LlmException`, and `withAsyncExecutor` with `orTimeout`. It answers from `FakeLlmClient`, so `gradle runAsyncCalls` needs no API key |
 | [`application.conf`](src/main/resources/application.conf) | the provider, as a named section, and the embedding model |
 | [`build.gradle.kts`](build.gradle.kts) | the one dependency: `org.llm4s:llm4s-java-api_3` |
 
-It needs a JDK (17 or newer) and [Gradle](https://gradle.org/install/) 8 or newer. No Gradle wrapper is
+It needs JDK 21 or newer and [Gradle](https://gradle.org/install/) 8 or newer. No Gradle wrapper is
 committed (a wrapper jar is a binary); run `gradle wrapper` once if you want one.
 
 ## Run it
 
-`llm4s-java-api` ships with 0.5.0 and is not on Maven Central yet, so for now publish it to your local Maven
-repository from the root of this repository, which is where `build.gradle.kts` looks:
-
-```bash
-sbt 'set ThisBuild / version := "0.1.0-SNAPSHOT"' publishM2
-```
-
-Then, with a provider key in the environment (the sample's default is OpenAI):
+`llm4s-java-api` is on Maven Central from 0.5.0. With a provider key in the environment (the sample's default is
+OpenAI), run the sample against a release:
 
 ```bash
 cd modules/samples/gradle-java
-OPENAI_API_KEY=sk-... gradle run
+OPENAI_API_KEY=sk-... gradle run -Pllm4sVersion=1.0.0
 ```
 
-Once 0.5.0 is published, skip the `sbt` step and run `gradle run -Pllm4sVersion=0.5.0`, and change the default
-`llm4sVersion` in `build.gradle.kts` to that release.
+Without `-Pllm4sVersion` the build uses `0.1.0-SNAPSHOT`, the code in this checkout, which you publish to your
+local Maven repository first. From the root of this repository:
+
+```bash
+sbt 'set ThisBuild / version := "0.1.0-SNAPSHOT"; publishM2'
+cd modules/samples/gradle-java
+OPENAI_API_KEY=sk-... gradle run
+```
 
 ### Another provider, or another model
 
@@ -42,11 +43,11 @@ pass them through `JAVA_OPTS`:
 
 ```bash
 gradle installDist
-JAVA_OPTS="-Dllm4s.providers.openai-main.model=gpt-4o" build/install/hello-llm4s/bin/hello-llm4s
+JAVA_OPTS="-Dllm4s.providers.openai-main.model=gpt-5.6-terra" build/install/hello-llm4s/bin/hello-llm4s
 ```
 
 A provider's key comes from its own environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...); see the
-[configuration guide](https://llm4s.org/getting-started/configuration). With no key the sample says which
+[configuration guide](https://llm4s.org/1.1/getting-started/configuration/). With no key the sample says which
 variable to set and exits with status 1, as it does when a call fails.
 
 The embedding model is separate, `llm4s.embeddings.model` in the same file (or `EMBEDDING_MODEL`), because not every
@@ -58,7 +59,11 @@ chat provider has one: with Anthropic for chat, point it at another, such as `ol
 build `CompletionOptions` with `Option.empty()` and `Nil$.MODULE$`, and pass the model registry around yourself.
 `llm4s-java-api` hides all of that behind `Llm4s`, `JLlmClient`, `ConversationBuilder`, `JCompletionOptions` and
 `LlmResult`, and its
-POM brings the provider modules and the Scala 3 library at the right version, so this project pins none of them.
+POM brings `llm4s-core`, `llm4s-agent` and the Scala 3 library at the right version, so this project pins none of them.
+It brings no provider module: `build.gradle.kts` declares `llm4s-openai`, the provider `application.conf` names. With
+another provider, swap it for that provider's module (`llm4s-ollama`, `llm4s-anthropic`, ...), so the OpenAI SDK and
+its OkHttp, Jackson and Kotlin standard library stay off the classpath
+([#1496](https://github.com/llm4s/llm4s/issues/1496)).
 
-CI builds this project against the library on every pull request (the `Kotlin API` job does both), so it does
+CI builds this project against the library on every pull request (the `Kotlin, Java and framework consumers` job does both), so it does
 not drift from the API it demonstrates.

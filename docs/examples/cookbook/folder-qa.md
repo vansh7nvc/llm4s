@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Answer questions over a folder of files
+description: "Answer questions over a folder of files in Scala: ingest each file into the LLM4S RAG pipeline, retrieve passages and answer from them."
+search_title: "Answer questions over a folder of files with RAG in Scala"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 4
+type: recipe
 ---
 
 # Answer questions over a folder of files
@@ -15,7 +18,7 @@ Ingest every file in a folder into the RAG pipeline, retrieve the passages for a
 ## The problem
 
 You have a folder of documents (here a three-file handbook) and want answers drawn from them, with the files
-they came from. `llm4s-rag`'s `RAG` pipeline reads every supported file in a folder (text, Markdown, PDF, Word and
+they came from. `llm4s-rag`'s {% include api.html t="org.llm4s.rag.RAG" %} pipeline reads every supported file in a folder (text, Markdown, PDF, Word and
 more), chunks and embeds it, keeps it in an in-memory vector store and keyword index, and answers a question from the
 passages that match best (hybrid search). The recipe runs offline: `BagOfWordsEmbeddings`, a stand-in embedding model
 in [`Recipe.scala`](https://github.com/llm4s/llm4s/blob/main/modules/samples/src/main/scala/org/llm4s/samples/cookbook/Recipe.scala), turns text into word-count vectors without a network call.
@@ -34,7 +37,8 @@ import org.llm4s.llmconnect.model.{ AssistantMessage, MessageRole }
 import org.llm4s.llmconnect.spi.ProviderRegistry
 import org.llm4s.model.ModelRegistryService
 import org.llm4s.rag.{ RAG, RAGAnswerResult }
-import org.llm4s.types.{ Result, TryOps }
+import org.llm4s.syntax.toResult
+import org.llm4s.types.Result
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{ Files, Path }
@@ -59,7 +63,11 @@ object FolderQaRecipe extends RecipeApp {
       given ModelRegistryService = models
       config = RAG
         .builder()
-        .withEmbeddings(BagOfWordsEmbeddings.id.asString, BagOfWordsEmbeddings.Model, BagOfWordsEmbeddings.Dimensions)
+        .withEmbeddings(
+          BagOfWordsEmbeddings.id.asString,
+          BagOfWordsEmbeddings.Model.asString,
+          BagOfWordsEmbeddings.Dimensions
+        )
         .withTopK(2)
         .withLLM(client)
       rag <- RAG.build(config, _ => Right(BagOfWordsEmbeddings.config))
@@ -87,8 +95,9 @@ object FolderQaRecipe extends RecipeApp {
 
   /** Answers with the first passage of the context the pipeline put in the prompt. */
   def script: ScriptedClient = new ScriptedClient((conversation, _) => {
-    val prompt = conversation.messages.filter(_.role == MessageRole.User).map(_.content).mkString
-    Right(AssistantMessage(prompt.linesIterator.find(_.startsWith("[1] ")).fold("I do not know.")(_.drop(4))))
+    val prompt       = conversation.messages.filter(_.role == MessageRole.User).map(_.content).mkString
+    val firstPassage = prompt.linesIterator.dropWhile(_ != "[1]").takeWhile(_ != "</context>").toList.lastOption
+    Right(AssistantMessage(firstPassage.getOrElse("I do not know.")))
   })
 
   def demo(client: LLMClient): Result[String] =
@@ -106,7 +115,7 @@ sbt "samples/runMain org.llm4s.samples.cookbook.FolderQaRecipe"          # scrip
 sbt "samples/runMain org.llm4s.samples.cookbook.FolderQaRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 
@@ -121,7 +130,7 @@ val config = RAG
   .builder()
   .withEmbeddings("openai", "text-embedding-3-small") // needs llm4s-openai and OPENAI_API_KEY
   .withLLM(client)
-RAG.build(config, _ => Llm4sConfig.embeddings().map(_._2))
+RAG.build(config, _ => Llm4sConfig.embeddings())
 ```
 
 See [Embeddings configuration](../../getting-started/configuration#embeddings-configuration) and the

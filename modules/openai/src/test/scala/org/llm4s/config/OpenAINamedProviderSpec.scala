@@ -1,8 +1,8 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.*
+import org.llm4s.types.ProviderModelTypes.*
 import org.llm4s.http.{ HttpResponse, MockHttpClient }
-import org.llm4s.llmconnect.config.{ AzureConfig, OpenAIConfig }
+import org.llm4s.llmconnect.config.{ AzureConfig, OpenAIApi, OpenAIConfig, OpenAIReasoningSummary }
 import org.llm4s.llmconnect.provider.{ AzureProvider, OpenAIProvider, RequestyProvider }
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -32,7 +32,7 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
           provider = Some(" openai "),
           model = Some(" gpt-4o-mini "),
           baseUrl = Some(" https://api.openai.com/v1 "),
-          apiKey = Some(" sk-test "),
+          apiKey = Some(ApiKey(" sk-test ")),
           extras = Map("organization" -> " org-demo ")
         )
       ) match
@@ -53,7 +53,7 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
           provider = Some("azure"),
           model = Some("gpt-4o"),
           baseUrl = None,
-          apiKey = Some("azure-key"),
+          apiKey = Some(ApiKey("azure-key")),
           extras = Map("endpoint" -> "https://my-resource.openai.azure.com", "apiVersion" -> "2024-02-01")
         )
       ) match
@@ -74,7 +74,7 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
           provider = Some("openai"),
           model = Some("gpt-4o-mini"),
           baseUrl = None,
-          apiKey = Some("   "),
+          apiKey = Some(ApiKey("   ")),
         )
       ) match
         case Left(err) =>
@@ -92,7 +92,7 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
           provider = Some("azure"),
           model = Some("gpt-4o"),
           baseUrl = None,
-          apiKey = Some("azure-key"),
+          apiKey = Some(ApiKey("azure-key")),
           extras = Map("endpoint" -> "   ")
         )
       ) match
@@ -111,7 +111,7 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
         provider = Some("azure"),
         model = Some("gpt-4o"),
         baseUrl = None,
-        apiKey = Some("azure-key"),
+        apiKey = Some(ApiKey("azure-key")),
         extras = Map("endpoint" -> "https://x.openai.azure.com", "organization" -> "org-1")
       )
 
@@ -133,8 +133,8 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "openai-main"
           |  providers {
-          |    provider = "openai-main"
           |    openai-main {
           |      provider = "openai"
           |      model = "gpt-4o-mini"
@@ -146,8 +146,8 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
 
       Llm4sConfig.defaultProvider(ConfigSource.string(hocon)) match
         case Right(openai: OpenAIConfig) =>
-          openai.model shouldBe "gpt-4o-mini"
-          openai.apiKey shouldBe "named-openai-key"
+          openai.model.asString shouldBe "gpt-4o-mini"
+          openai.apiKey.reveal shouldBe "named-openai-key"
           openai.baseUrl shouldBe OpenAIProvider.DEFAULT_BASE_URL
         case other =>
           fail(s"Expected OpenAIConfig, got $other")
@@ -167,7 +167,7 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
           |}
           |""".stripMargin
 
-      Llm4sConfig.provider(ConfigSource.string(hocon), "requesty-main") match
+      Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("requesty-main")) match
         case Right(requesty: OpenAIConfig) =>
           requesty.baseUrl shouldBe RequestyProvider.DEFAULT_BASE_URL
           requesty.providerId shouldBe ProviderId("requesty")
@@ -200,13 +200,118 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
           |""".stripMargin
 
       def organization(name: String) =
-        Llm4sConfig.provider(ConfigSource.string(hocon), name) match
+        Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName(name)) match
           case Right(openai: OpenAIConfig) => openai.organization
           case other                       => fail(s"Expected OpenAIConfig, got $other")
 
       organization("openai-main") shouldBe Some("org-1")
       organization("requesty-main") shouldBe Some("org-2")
       organization("openai-plain") shouldBe None
+    }
+
+    "load api = responses and reasoningSummary = auto into an openai section's config" in {
+      val hocon =
+        """
+          |llm4s.providers.openai-main {
+          |  provider = "openai"
+          |  model = "gpt-6.1-terra"
+          |  apiKey = "sk-test"
+          |  api = "responses"
+          |  reasoningSummary = "auto"
+          |}
+          |""".stripMargin
+
+      Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("openai-main")) match
+        case Right(config: OpenAIConfig) =>
+          config.api shouldBe Some(OpenAIApi.Responses)
+          config.reasoningSummary shouldBe Some(OpenAIReasoningSummary.Auto)
+        case other => fail(s"Expected OpenAIConfig, got $other")
+    }
+
+    "load keepReasoning = false, written as a boolean or a string, into an openai section's config" in {
+      List("false", "\"false\"").foreach { written =>
+        val hocon =
+          s"""
+            |llm4s.providers.openai-main {
+            |  provider = "openai"
+            |  model = "gpt-6.1-terra"
+            |  apiKey = "sk-test"
+            |  keepReasoning = $written
+            |}
+            |""".stripMargin
+        Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("openai-main")) match
+          case Right(config: OpenAIConfig) => config.keepReasoning shouldBe false
+          case other                       => fail(s"Expected OpenAIConfig, got $other")
+      }
+    }
+
+    "keep reasoning in an openai section that does not say" in {
+      val hocon =
+        """
+          |llm4s.providers.openai-main {
+          |  provider = "openai"
+          |  model = "gpt-6.1-terra"
+          |  apiKey = "sk-test"
+          |}
+          |""".stripMargin
+      Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("openai-main")) match
+        case Right(config: OpenAIConfig) => config.keepReasoning shouldBe true
+        case other                       => fail(s"Expected OpenAIConfig, got $other")
+    }
+
+    "fail an openai section with a keepReasoning it does not know, naming the section and the key" in {
+      val hocon =
+        """
+          |llm4s.providers.openai-main {
+          |  provider = "openai"
+          |  model = "gpt-6.1-terra"
+          |  apiKey = "sk-test"
+          |  keepReasoning = "sometimes"
+          |}
+          |""".stripMargin
+      Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("openai-main")) match
+        case Left(error) =>
+          error.message should include("openai-main")
+          error.message should include("keepReasoning")
+        case Right(config) => fail(s"Expected a failure, got $config")
+    }
+
+    "fail an openai section with an api it does not know, naming the section and both values" in {
+      val hocon =
+        """
+          |llm4s.providers.openai-main {
+          |  provider = "openai"
+          |  model = "gpt-4o"
+          |  apiKey = "sk-test"
+          |  api = "response"
+          |}
+          |""".stripMargin
+
+      Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("openai-main")) match
+        case Left(error) =>
+          error.message should include("openai-main")
+          error.message should include("chat-completions")
+          error.message should include("responses")
+        case Right(config) => fail(s"Expected a failure, got $config")
+    }
+
+    "report api on a requesty section as an unknown key and drop it" in {
+      val name = ProviderName("requesty-main")
+      val raw = RawNamedProviderSection(
+        provider = Some("requesty"),
+        model = Some("openai/gpt-4o-mini"),
+        baseUrl = None,
+        apiKey = Some(ApiKey("rq-key")),
+        extras = Map("api" -> "responses")
+      )
+
+      val (cfg, warnings) = NamedProviderConfigNormalizer
+        .normalize(name, raw)
+        .flatMap(NamedProviderSectionValidator.validateWithWarnings(name, RequestyProvider, _))
+        .fold(err => fail(err.message), identity)
+
+      cfg.extra("api") shouldBe None
+      warnings.head should include("llm4s.providers.requesty-main has unknown key(s) api, which are ignored")
     }
 
     "fail an Azure section with no endpoint, naming the key" in {
@@ -219,7 +324,7 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
           |}
           |""".stripMargin
 
-      Llm4sConfig.provider(ConfigSource.string(hocon), "azure-main") match
+      Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("azure-main")) match
         case Left(err) =>
           err.message should include("Provider 'azure-main' (provider = azure) is missing required fields")
           err.message should include("- endpoint:")
@@ -242,9 +347,9 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
           |}
           |""".stripMargin
 
-      Llm4sConfig.provider(ConfigSource.string(hocon), "azure-main") match
+      Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("azure-main")) match
         case Right(azure: AzureConfig) =>
-          azure.endpoint shouldBe "https://my-resource.openai.azure.com"
+          azure.endpoint shouldBe BaseUrl("https://my-resource.openai.azure.com")
           azure.apiVersion shouldBe AzureConfig.DEFAULT_API_VERSION
         case other =>
           fail(s"Expected AzureConfig, got $other")
@@ -254,8 +359,8 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "openai-main"
           |  providers {
-          |    provider = "openai-main"
           |    openai-main {
           |      provider = "openai"
           |      model = "gpt-4o-mini"
@@ -274,7 +379,7 @@ class OpenAINamedProviderSpec extends AnyWordSpec with Matchers:
 
       val httpClient = new MockHttpClient(HttpResponse(200, responseBody, Map.empty))
 
-      Llm4sConfig.listModels("openai-main", ConfigSource.string(hocon), httpClient) match
+      Llm4sConfig.listModels(ProviderName("openai-main"), ConfigSource.string(hocon), httpClient) match
         case Right(models) =>
           models.map(_.name.asString) shouldBe List("gpt-4o-mini")
           models.map(_.provider) shouldBe List(ProviderId("openai"))

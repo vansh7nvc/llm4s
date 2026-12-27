@@ -1,5 +1,7 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import upickle.default.ReadWriter
@@ -8,17 +10,27 @@ import java.time.Instant
 import java.util.concurrent.{ CopyOnWriteArrayList, CountDownLatch, TimeUnit }
 import scala.jdk.CollectionConverters.*
 
-class EventTypeSpec extends AnyFlatSpec with Matchers:
+class EventTypeSpec extends AnyFlatSpec with TestTimeLimit with Matchers:
 
   final case class Ping(n: Int) derives ReadWriter
   private val ping = EventType[Ping]("test.ping", 1)
 
   private def durable(name: String, version: Int, payload: ujson.Value): StreamEvent =
     StreamEvent.Durable(
-      EventRecord("t", 1L, "r", None, None, None, Instant.EPOCH, RunEvent.Custom(name, version, payload))
+      EventRecord(
+        "t",
+        1L,
+        "r",
+        FencingToken(1L),
+        None,
+        None,
+        None,
+        Instant.EPOCH,
+        RunEvent.Custom(name, version, payload)
+      )
     )
   private def live(name: String, version: Int, payload: ujson.Value): StreamEvent =
-    StreamEvent.Live("t", "r", "task", "node", name, version, payload)
+    StreamEvent.Live(LiveEvent("t", "r", FencingToken(1L), "task", "node", name, version, payload))
 
   "EventType" should "match a durable custom event of its name and version" in {
     ping.unapply(durable("test.ping", 1, ujson.Obj("n" -> 3))) shouldBe Some(Ping(3))
@@ -37,10 +49,24 @@ class EventTypeSpec extends AnyFlatSpec with Matchers:
     ping.unapply(live("test.ping", 1, ujson.Str("nope"))) shouldBe None
   }
 
+  it should "return None for a payload that is null, but not for a type that has a value for it" in {
+    ping.unapply(live("test.ping", 1, ujson.Null)) shouldBe None
+    ping.unapply(durable("test.ping", 1, ujson.Null)) shouldBe None
+    ping.decode(ujson.Null) shouldBe None
+
+    val json = EventType[ujson.Value]("test.json", 1)
+    json.decode(json.encode(ujson.Null)) shouldBe Some(ujson.Null)
+    val maybe = EventType[Option[Int]]("test.maybe", 1)
+    maybe.decode(maybe.encode(None)) shouldBe Some(None)
+    EventType[Unit]("test.unit", 1).decode(ujson.Null) shouldBe Some(())
+  }
+
   it should "not match kernel events or markers" in {
     ping.unapply(StreamEvent.LiveGap(2)) shouldBe None
     ping.unapply(
-      StreamEvent.Durable(EventRecord("t", 1L, "r", None, None, None, Instant.EPOCH, RunEvent.RunCompleted))
+      StreamEvent.Durable(
+        EventRecord("t", 1L, "r", FencingToken(1L), None, None, None, Instant.EPOCH, RunEvent.RunCompleted)
+      )
     ) shouldBe None
   }
 

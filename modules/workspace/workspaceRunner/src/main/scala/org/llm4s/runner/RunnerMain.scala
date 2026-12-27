@@ -9,6 +9,7 @@ import java.nio.file.{ Files, Paths }
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.{ ConcurrentHashMap, Executors, ScheduledExecutorService, TimeUnit }
 import scala.concurrent.{ ExecutionContext, Future }
+import scala.concurrent.duration._
 import scala.util.{ Failure, Success, Try }
 
 /**
@@ -35,6 +36,7 @@ object RunnerMain extends cask.MainRoutes {
   private val isWindows: Boolean = System.getProperty("os.name").contains("Windows")
 
   // Resolve sandbox config:
+  // - WORKSPACE_SANDBOX_CONFIG, a whole config as JSON (validated), replaces the profile; setting both fails fast
   // - If WORKSPACE_SANDBOX_PROFILE is not set or empty -> default to permissive (backwards compatible)
   // - If set to a known profile name -> use that profile (validated)
   // - If set to an unknown name -> log error and fail fast (do NOT silently weaken sandbox)
@@ -58,13 +60,27 @@ object RunnerMain extends cask.MainRoutes {
   }
 
   private def profileConfig: Option[WorkspaceSandboxConfig] = {
-    val rawProfile = Option(System.getenv("WORKSPACE_SANDBOX_PROFILE")).map(_.trim)
+    val rawProfile = Option(System.getenv("WORKSPACE_SANDBOX_PROFILE")).map(_.trim).filter(_.nonEmpty)
+    val rawJson    = Option(System.getenv(WorkspaceSandboxConfig.ConfigEnvVar)).map(_.trim).filter(_.nonEmpty)
 
-    rawProfile match {
-      case None | Some("") =>
+    (rawJson, rawProfile) match {
+      case (Some(_), Some(_)) =>
+        val msg = s"Set ${WorkspaceSandboxConfig.ConfigEnvVar} or WORKSPACE_SANDBOX_PROFILE, not both"
+        logger.error(msg)
+        throw new IllegalArgumentException(msg)
+
+      case (Some(json), None) =>
+        WorkspaceSandboxConfig.fromJson(json) match {
+          case Right(cfg) => Some(cfg)
+          case Left(msg) =>
+            logger.error(msg)
+            throw new IllegalArgumentException(msg)
+        }
+
+      case (None, None) =>
         None // let WorkspaceAgentInterfaceImpl apply default Permissive
 
-      case Some(value) =>
+      case (None, Some(value)) =>
         WorkspaceSandboxConfig.fromProfileName(value) match {
           case Right(cfg) =>
             WorkspaceSandboxConfig.validate(cfg) match {
@@ -81,25 +97,98 @@ object RunnerMain extends cask.MainRoutes {
     }
   }
 
+  // The container's token (#3046): every WebSocket handshake must carry it. No token, no runner: an open port that
+  // anyone on the host (or a web page, through ws://localhost) could drive is never started.
+  private val token: String =
+    RunnerHandshake.tokenFrom(Option(System.getenv(RunnerHandshake.TokenEnvVar))) match {
+      case Right(t) => t
+      case Left(msg) =>
+        logger.error(msg)
+        throw new IllegalArgumentException(msg)
+    }
+
+  // How long the runner waits with no client connected before it exits (#3053), so a container whose client died
+  // does not run on with its port published and the host directory mounted
+  private val idleTimeout: Option[scala.concurrent.duration.FiniteDuration] =
+    IdleExit.timeoutFrom(Option(System.getenv(RunnerHandshake.IdleTimeoutEnvVar))) match {
+      case Right(t) => t
+      case Left(msg) =>
+        logger.error(msg)
+        throw new IllegalArgumentException(msg)
+    }
+  private val idleExit = new IdleExit(idleTimeout, monotonicMillis())
+  private val exiting  = new java.util.concurrent.atomic.AtomicBoolean(false)
+
   // Initialize workspace interface
   private val workspaceInterface = new WorkspaceAgentInterfaceImpl(workspacePath, isWindows, sandboxConfig)
 
+  // said once, at startup: whether execute commands are kernel-confined here (design §4.39)
+  Confiner.platform() match {
+    case Some(c) =>
+      c.protections() match {
+        case Right(p) =>
+          logger.info(s"Commands are confined by ${c.helper} (${p.describe}; seccomp when networkAllowed=false)")
+        case Left(reason) =>
+          logger.warn(
+            s"Commands are confined by ${c.helper}, which cannot report its protections here: $reason. A command " +
+              "it cannot confine is refused SANDBOX_UNAVAILABLE (design §4.39)"
+          )
+      }
+      if (!c.sharedTmp)
+        logger.warn(
+          "This JVM does not run with both -XX:+DisableAttachMechanism and -XX:+PerfDisableSharedMem, so commands " +
+            "are not granted /tmp: JVM tools that write there (sbt) fail confined. Start the runner with both flags " +
+            "and java.io.tmpdir outside /tmp (the image does) (design §4.39)"
+        )
+      // whether each command gets a cgroup of its own, so a daemon it starts cannot outlive it (#2008)
+      // and whether it can carry the sandbox's per-command limits (#3379): a warning when they are set and cannot be
+      val limits = CommandLimits.of(sandboxConfig.getOrElse(WorkspaceSandboxConfig.Permissive))
+      CommandCgroups.platform match {
+        case Right(cg) if cg.refusal(limits).isEmpty => logger.info(CommandCgroups.report(CommandCgroups.platform))
+        case _                                       => logger.warn(CommandCgroups.report(CommandCgroups.platform))
+      }
+    case None =>
+      logger.warn("Not on Linux: commands run unconfined; only the command policy applies (design §4.39)")
+      if (sandboxConfig.exists(_.hasCommandLimits))
+        logger.warn("Not on Linux: the sandbox's per-command limits are not applied (#3379)")
+  }
+
+  // said once, at startup: whether the container itself has egress (#870); the image's entry point sets
+  // LLM4S_EGRESS=blocked once it has taken it away
+  if (!sandboxConfig.getOrElse(WorkspaceSandboxConfig.Permissive).networkAllowed) {
+    if (Option(System.getenv("LLM4S_EGRESS")).contains("blocked"))
+      logger.info("The container has no egress: networkAllowed=false, and its firewall lets nothing out (#870)")
+    else
+      logger.warn(
+        "networkAllowed=false, but the container can still open connections out: only commands are kept off the " +
+          "network (seccomp, on Linux). Start the container with --cap-add NET_ADMIN -e LLM4S_NO_EGRESS=1 (as " +
+          "ContainerisedWorkspace does) to block its egress (#870)"
+      )
+  }
+
   // Track active connections and their last heartbeat
   private val connections = new ConcurrentHashMap[cask.WsChannelActor, AtomicLong]()
-  // Per-client process tracking (keyed by WebSocket channel to isolate clients)
-  private val clientProcesses =
-    new ConcurrentHashMap[cask.WsChannelActor, ConcurrentHashMap[String, RunningCommand]]()
+  // Processes are the workspace's ProcessRegistry's alone, each owned by its client's channel (per-client isolation)
+  // Per client, the cancellations of its commands not yet registered (waiting at the command gate): they never start.
+  private val clientEarlyCancels = new ConcurrentHashMap[cask.WsChannelActor, EarlyCancellations]()
+  private def earlyCancels(channel: cask.WsChannelActor): EarlyCancellations =
+    clientEarlyCancels.computeIfAbsent(channel, _ => new EarlyCancellations())
   private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 
   // Constants
   private val HeartbeatTimeoutMs            = 30000L // 30 seconds timeout
   private val HeartbeatCheckIntervalSeconds = 10L
+
+  // Heartbeat and idle times are measured on this clock, not the wall clock, so a clock change (an NTP step, a host
+  // resuming from sleep) neither times out live connections nor holds off a timeout, as the client's side does.
+  private def monotonicMillis(): Long = System.nanoTime() / 1000000L
   // Max captured output size per stream for final ExecuteCommandResponse payload
   private val MaxOutputSize = 1024L * 1024L // 1MB per stream
 
   private val commandExecutor = new WebSocketCommandExecutor(workspaceInterface, MaxOutputSize)(ec)
 
-  // Default host binding - 0.0.0.0 to be accessible from outside container
+  // 0.0.0.0 inside the container, so Docker can forward the published port to it. The client publishes that port on
+  // the host's loopback only (127.0.0.1:<hostPort>), and every handshake must carry the token (#3046).
   override def host: String = "0.0.0.0"
 
   /**
@@ -109,13 +198,15 @@ object RunnerMain extends cask.MainRoutes {
   def root(): String = "LLM4S WebSocket Runner service - connect via WebSocket at /ws"
 
   /**
-   * WebSocket endpoint for workspace agent communication.
+   * WebSocket endpoint for workspace agent communication. A handshake without the container's token, or with an
+   * `Origin` header (a browser's), is refused before any socket opens (#3046).
    */
   @cask.websocket("/ws")
-  def websocketHandler(): cask.WebsocketResult =
-    cask.WsHandler { channel =>
+  def websocketHandler(request: cask.Request): cask.WebsocketResult =
+    // each inbound message bounded by what a write of the largest file allowed can take (#3413)
+    RunnerAccess.guard(token, request)(BoundedWebSocket(maxInboundMessage) { channel =>
       logger.info(s"WebSocket connection opened")
-      connections.put(channel, new AtomicLong(System.currentTimeMillis()))
+      connections.put(channel, new AtomicLong(monotonicMillis()))
 
       cask.WsActor {
         case cask.Ws.Text(message) =>
@@ -123,40 +214,53 @@ object RunnerMain extends cask.MainRoutes {
 
         case cask.Ws.Close(code, reason) =>
           logger.info(s"WebSocket connection closed: code=$code, reason=$reason")
-          // Kill this client's processes only (per-client isolation)
-          Option(clientProcesses.remove(channel)).foreach { processes =>
-            processes.forEach { (_, running) =>
-              running.cancelled.set(true)
-              val terminateAttempt = Try {
-                val destroyedProcess = running.process.destroyForcibly()
-                if (!destroyedProcess.waitFor(5, TimeUnit.SECONDS)) {
-                  logger.warn("Process did not terminate within timeout after disconnect")
-                }
-              }
-              terminateAttempt.failed.foreach { ex =>
-                logger.error(s"Error destroying process on disconnect: ${ex.getMessage}", ex)
-              }
-            }
-          }
-          connections.remove(channel)
+          disconnect(channel, "disconnect")
+
+        case cask.Ws.ChannelClosed() =>
+          // closed without a Close frame (a message over the bound, a dropped socket): the same cleanup
+          disconnect(channel, "channel closed")
 
         case cask.Ws.Error(ex) =>
+          // an error may end the socket with no Close after it: the same cleanup, so nothing of this client runs on
           logger.error(s"WebSocket error: ${ex.getMessage}", ex)
-          connections.remove(channel)
+          disconnect(channel, "socket error")
       }
-    }
+    })
+
+  /**
+   * Ends a client's connection: its commands waiting at the gate never start (it is no longer connected, and its early
+   * cancellations go with it), and its running processes are killed through the registry - this client's only. A
+   * process that survives the kill stays tracked until it exits.
+   */
+  private def disconnect(channel: cask.WsChannelActor, why: String): Unit = {
+    // the connection first: from here on nothing of this client counts as connected
+    connections.remove(channel): Unit
+    clientEarlyCancels.remove(channel): Unit
+    pendingRequests.forget(channel)
+    logger.info(s"Killing the processes of a closed connection ($why)")
+    workspaceInterface.processes.killOwner(channel)
+  }
 
   private def handleWebSocketMessage(channel: cask.WsChannelActor, message: String): Unit = {
     logger.debug(s"Received WebSocket message: $message")
 
     // Update heartbeat timestamp for this connection
-    Option(connections.get(channel)).foreach(_.set(System.currentTimeMillis()))
+    Option(connections.get(channel)).foreach(_.set(monotonicMillis()))
 
     Try(read[WebSocketMessage](message)) match {
       case Success(msg) => handleMessage(channel, msg)
       case Failure(ex) =>
         logger.error(s"Failed to parse WebSocket message: ${ex.getMessage}", ex)
-        sendError(channel, "Invalid message format", "PARSE_ERROR")
+        // the command it was, when its JSON names one, is answered at once (#3063): a client newer than this runner
+        // would otherwise wait out its timeout, and for a file change not know whether it ran (it did not)
+        sendError(
+          channel,
+          s"The workspace runner (protocol ${WorkspaceProtocol.Version}" +
+            s"${WorkspaceAgentInterfaceImpl.RunnerVersion.fold("")(v => s", llm4s $v")}) could not read this " +
+            s"message, so did nothing with it: ${Option(ex.getMessage).getOrElse(ex.getClass.getSimpleName)}",
+          "PARSE_ERROR",
+          WorkspaceProtocol.commandIdOf(message)
+        )
     }
   }
 
@@ -169,8 +273,13 @@ object RunnerMain extends cask.MainRoutes {
         // Only kill THIS client's process. Cancellation is acknowledged as command completion (exit 143).
         commandExecutor.cancel(
           commandId,
-          Option(clientProcesses.get(channel)),
-          message => sendMessage(channel, message)
+          channel,
+          message => sendMessage(channel, message),
+          Some(earlyCancels(channel)),
+          () => {
+            Try(channel.send(cask.Ws.Close(1008, "too many cancellations"))): Unit
+            disconnect(channel, "too many cancellations of commands not yet started")
+          }
         )
 
       case HeartbeatMessage(timestamp) =>
@@ -182,115 +291,178 @@ object RunnerMain extends cask.MainRoutes {
         sendError(channel, s"Unexpected message type: ${message.getClass.getSimpleName}", "INVALID_MESSAGE_TYPE")
     }
 
-  private def handleCommand(channel: cask.WsChannelActor, command: WorkspaceAgentCommand): Unit =
-    Future {
-      logger.debug(s"Processing command: ${command.getClass.getSimpleName} with ID: ${command.commandId}")
-      command match {
-        case cmd: ExecuteCommandCommand =>
-          handleExecuteCommand(channel, cmd)
-        case cmd: ExploreFilesCommand =>
-          val result = scala.util
-            .Try(
-              workspaceInterface
-                .exploreFiles(cmd.path, cmd.recursive, cmd.excludePatterns, cmd.maxDepth, cmd.returnMetadata)
-                .copy(commandId = cmd.commandId)
-            )
-            .toEither
-            .left
-            .map(toErrorResponse(cmd.commandId))
-          result.fold(
-            err => sendMessage(channel, ResponseMessage(err)),
-            ok => sendMessage(channel, ResponseMessage(ok))
-          )
-        case cmd: ReadFileCommand =>
-          val result = scala.util
-            .Try(
-              workspaceInterface
-                .readFile(cmd.path, cmd.startLine, cmd.endLine)
-                .copy(commandId = cmd.commandId)
-            )
-            .toEither
-            .left
-            .map(toErrorResponse(cmd.commandId))
-          result.fold(
-            err => sendMessage(channel, ResponseMessage(err)),
-            ok => sendMessage(channel, ResponseMessage(ok))
-          )
-        case cmd: WriteFileCommand =>
-          val result = scala.util
-            .Try(
-              workspaceInterface
-                .writeFile(cmd.path, cmd.content, cmd.mode, cmd.createDirectories)
-                .copy(commandId = cmd.commandId)
-            )
-            .toEither
-            .left
-            .map(toErrorResponse(cmd.commandId))
-          result.fold(
-            err => sendMessage(channel, ResponseMessage(err)),
-            ok => sendMessage(channel, ResponseMessage(ok))
-          )
-        case cmd: ModifyFileCommand =>
-          val result = scala.util
-            .Try(
-              workspaceInterface
-                .modifyFile(cmd.path, cmd.operations)
-                .copy(commandId = cmd.commandId)
-            )
-            .toEither
-            .left
-            .map(toErrorResponse(cmd.commandId))
-          result.fold(
-            err => sendMessage(channel, ResponseMessage(err)),
-            ok => sendMessage(channel, ResponseMessage(ok))
-          )
-        case cmd: SearchFilesCommand =>
-          val result = scala.util
-            .Try(
-              workspaceInterface
-                .searchFiles(cmd.paths, cmd.query, cmd.`type`, cmd.recursive, cmd.excludePatterns, cmd.contextLines)
-                .copy(commandId = cmd.commandId)
-            )
-            .toEither
-            .left
-            .map(toErrorResponse(cmd.commandId))
-          result.fold(
-            err => sendMessage(channel, ResponseMessage(err)),
-            ok => sendMessage(channel, ResponseMessage(ok))
-          )
-        case cmd: GetWorkspaceInfoCommand =>
-          val result = Try(workspaceInterface.getWorkspaceInfo().copy(commandId = cmd.commandId)).toEither.left.map(
-            toErrorResponse(cmd.commandId)
-          )
-          result.fold(
-            err => sendMessage(channel, ResponseMessage(err)),
-            ok => sendMessage(channel, ResponseMessage(ok))
-          )
-      }
-    }(ec)
+  /**
+   * The largest inbound WebSocket message: a `writeFile` of the largest file this sandbox allows, JSON-escaped, and its
+   * fields (#3413).
+   */
+  private lazy val maxInboundMessage: Long = BoundedWebSocket.maxTextBytes(
+    math.min(
+      sandboxConfig.getOrElse(WorkspaceSandboxConfig.Permissive).limits.maxFileSize,
+      WorkspaceSandboxConfig.MaxFileSize
+    )
+  )
 
-  private def toErrorResponse(commandId: String)(e: Throwable): WorkspaceAgentErrorResponse =
-    e match {
-      case ex: WorkspaceAgentException => WorkspaceAgentErrorResponse(commandId, ex.error, ex.code, ex.details)
-      case ex: Exception =>
-        WorkspaceAgentErrorResponse(
-          commandId,
-          Option(ex.getMessage).getOrElse("Execution failed"),
-          "EXECUTION_FAILED",
-          Some(ex.getStackTrace.mkString("\n"))
+  /** Each connection's pending requests, bounded so a flood of them is not a thread apiece (#3413). */
+  private val pendingRequests = new PendingRequests(PendingRequests.PerConnection, PendingRequests.Total)
+
+  private def handleCommand(channel: cask.WsChannelActor, command: WorkspaceAgentCommand): Unit =
+    if (!pendingRequests.tryAcquire(channel))
+      sendMessage(
+        channel,
+        ResponseMessage(
+          WorkspaceAgentErrorResponse(
+            command.commandId,
+            s"Too many requests pending on this connection (at most ${PendingRequests.PerConnection}, and " +
+              s"${PendingRequests.Total} in all); this one was not run. Wait for some to finish (#3413)",
+            "WORKSPACE_BUSY",
+            None
+          )
+        )
+      )
+    else
+      Future(runCommand(channel, command))(ec).onComplete(_ => pendingRequests.release(channel))(ec)
+
+  private def runCommand(channel: cask.WsChannelActor, command: WorkspaceAgentCommand): Unit = {
+    logger.debug(s"Processing command: ${command.getClass.getSimpleName} with ID: ${command.commandId}")
+    command match {
+      case cmd: ExecuteCommandCommand =>
+        handleExecuteCommand(channel, cmd)
+      case cmd: ExploreFilesCommand =>
+        val result = scala.util
+          .Try(
+            workspaceInterface
+              .exploreFiles(cmd.path, cmd.recursive, cmd.excludePatterns, cmd.maxDepth, cmd.returnMetadata)
+              .copy(commandId = cmd.commandId)
+          )
+          .toEither
+          .left
+          .map(toErrorResponse(cmd.commandId))
+        result.fold(
+          err => sendMessage(channel, ResponseMessage(err)),
+          ok => sendMessage(channel, ResponseMessage(ok))
+        )
+      case cmd: ReadFileCommand =>
+        val result = scala.util
+          .Try(
+            workspaceInterface
+              .readFile(cmd.path, cmd.startLine, cmd.endLine)
+              .copy(commandId = cmd.commandId)
+          )
+          .toEither
+          .left
+          .map(toErrorResponse(cmd.commandId))
+        result.fold(
+          err => sendMessage(channel, ResponseMessage(err)),
+          ok => sendMessage(channel, ResponseMessage(ok))
+        )
+      case cmd: WriteFileCommand =>
+        val result = scala.util
+          .Try(
+            workspaceInterface
+              .writeFile(cmd.path, cmd.content, cmd.mode, cmd.createDirectories, cmd.expectedHash)
+              .copy(commandId = cmd.commandId)
+          )
+          .toEither
+          .left
+          .map(toErrorResponse(cmd.commandId))
+        result.fold(
+          err => sendMessage(channel, ResponseMessage(err)),
+          ok => sendMessage(channel, ResponseMessage(ok))
+        )
+      case cmd: ModifyFileCommand =>
+        val result = scala.util
+          .Try(
+            workspaceInterface
+              .modifyFile(cmd.path, cmd.operations)
+              .copy(commandId = cmd.commandId)
+          )
+          .toEither
+          .left
+          .map(toErrorResponse(cmd.commandId))
+        result.fold(
+          err => sendMessage(channel, ResponseMessage(err)),
+          ok => sendMessage(channel, ResponseMessage(ok))
+        )
+      case cmd: SearchFilesCommand =>
+        val result = scala.util
+          .Try(
+            workspaceInterface
+              .searchFiles(cmd.paths, cmd.query, cmd.`type`, cmd.recursive, cmd.excludePatterns, cmd.contextLines)
+              .copy(commandId = cmd.commandId)
+          )
+          .toEither
+          .left
+          .map(toErrorResponse(cmd.commandId))
+        result.fold(
+          err => sendMessage(channel, ResponseMessage(err)),
+          ok => sendMessage(channel, ResponseMessage(ok))
+        )
+      case cmd: FileSnapshotCommand =>
+        val result = Try(
+          workspaceInterface
+            .fileSnapshot(cmd.path, cmd.includeContent, cmd.followLinks)
+            .copy(commandId = cmd.commandId)
+        ).toEither.left
+          .map(toErrorResponse(cmd.commandId))
+        result.fold(
+          err => sendMessage(channel, ResponseMessage(err)),
+          ok => sendMessage(channel, ResponseMessage(ok))
+        )
+      case cmd: DeleteFileCommand =>
+        val result =
+          Try(workspaceInterface.deleteFile(cmd.path, cmd.expectedHash).copy(commandId = cmd.commandId)).toEither.left
+            .map(toErrorResponse(cmd.commandId))
+        result.fold(
+          err => sendMessage(channel, ResponseMessage(err)),
+          ok => sendMessage(channel, ResponseMessage(ok))
+        )
+      case cmd: GetWorkspaceInfoCommand =>
+        val result = Try(workspaceInterface.getWorkspaceInfo().copy(commandId = cmd.commandId)).toEither.left.map(
+          toErrorResponse(cmd.commandId)
+        )
+        result.fold(
+          err => sendMessage(channel, ResponseMessage(err)),
+          ok => sendMessage(channel, ResponseMessage(ok))
         )
     }
+  }
+
+  private def toErrorResponse(commandId: String)(e: Throwable): WorkspaceAgentErrorResponse = {
+    // an unexpected failure's stack trace is the operator's, in the runner's log: the response reaches the model (#3926)
+    if (!e.isInstanceOf[WorkspaceAgentException])
+      logger.error(s"Command $commandId failed unexpectedly: ${e.getMessage}", e)
+    WorkspaceAgentInterfaceImpl.errorResponse(commandId, e)
+  }
 
   /**
    * Handle ExecuteCommand with true streaming - sends StreamingOutputMessage chunks for stdout/stderr and a final
    * ExecuteCommandResponse. The command goes through the same checks and argv execution as the direct
    * `executeCommand` (`WorkspaceAgentInterfaceImpl.prepareCommand`), never through a shell (#1756).
    */
-  private def handleExecuteCommand(channel: cask.WsChannelActor, cmd: ExecuteCommandCommand): Unit = {
-    // Ensure client has a process map (per-client isolation)
-    val processes = clientProcesses.computeIfAbsent(channel, _ => new ConcurrentHashMap[String, RunningCommand]())
-    Future(commandExecutor.execute(cmd, processes, message => sendMessage(channel, message)))(ec)
-  }
+  private def handleExecuteCommand(channel: cask.WsChannelActor, cmd: ExecuteCommandCommand): Unit =
+    // a connection that has already gone gets no per-client state, and its command is dropped
+    if (!connections.containsKey(channel))
+      logger.warn(s"Dropped command ${cmd.commandId}: its connection has closed")
+    else {
+      val early = earlyCancels(channel)
+      if (!connections.containsKey(channel)) {
+        // `disconnect` ran between the check above and this state's creation: remove it (only if it is still this
+        // call's), so a closed channel keeps nothing, and drop the command
+        clientEarlyCancels.remove(channel, early): Unit
+        logger.warn(s"Dropped command ${cmd.commandId}: its connection closed")
+      } else
+        // the channel owns its processes in the registry; it counts as connected while its connection is open, which
+        // `disconnect` ends before it kills the channel's processes
+        Future(
+          commandExecutor.execute(
+            cmd,
+            channel,
+            message => sendMessage(channel, message),
+            () => connections.containsKey(channel),
+            early
+          )
+        )(ec)
+    }
 
   private def sendMessage(channel: cask.WsChannelActor, message: WebSocketMessage): Unit = {
     val attempt = Try(write(message)).toEither
@@ -311,7 +483,7 @@ object RunnerMain extends cask.MainRoutes {
   private def startHeartbeatMonitor(): Unit =
     heartbeatExecutor.scheduleAtFixedRate(
       () => {
-        val currentTime = System.currentTimeMillis()
+        val currentTime = monotonicMillis()
         val iterator    = connections.entrySet().iterator()
 
         while (iterator.hasNext) {
@@ -325,22 +497,14 @@ object RunnerMain extends cask.MainRoutes {
               logger.error(s"Error closing timed out connection: ${ex.getMessage}", ex)
             }
             // Also clean up processes for timed out connection
-            Option(clientProcesses.remove(channel)).foreach { processes =>
-              processes.forEach { (_, running) =>
-                running.cancelled.set(true)
-                val terminateAttempt = Try {
-                  val destroyedProcess = running.process.destroyForcibly()
-                  if (!destroyedProcess.waitFor(5, TimeUnit.SECONDS)) {
-                    logger.warn("Process did not terminate within timeout after heartbeat disconnect")
-                  }
-                }
-                terminateAttempt.failed.foreach { ex =>
-                  logger.error(s"Error destroying process on heartbeat timeout: ${ex.getMessage}", ex)
-                }
-              }
-            }
-            connections.remove(channel)
+            disconnect(channel, "heartbeat timeout")
           }
+        }
+
+        if (idleExit.observe(connections.size(), monotonicMillis()) && exiting.compareAndSet(false, true)) {
+          logger.warn(s"No client has been connected for ${idleTimeout.fold("ever")(_.toString)}: exiting (#3053)")
+          // on a thread of its own: exit runs the shutdown hook, which waits for this executor to finish
+          new Thread(() => System.exit(0), "llm4s-runner-idle-exit").start()
         }
       },
       HeartbeatCheckIntervalSeconds,
@@ -361,6 +525,7 @@ object RunnerMain extends cask.MainRoutes {
     logger.info(s"Using workspace path: $workspacePath")
     logger.info(s"Sandbox profile: ${sandboxConfig.map(_ => "configured").getOrElse("permissive (default)")}")
     logger.info(s"Heartbeat timeout: ${HeartbeatTimeoutMs}ms")
+    logger.info(s"Idle exit: ${idleTimeout.fold("never")(t => s"after $t with no client connected")}")
     logger.info(s"Max output size per stream: ${MaxOutputSize / 1024}KB")
   }
 
@@ -390,31 +555,13 @@ object RunnerMain extends cask.MainRoutes {
   def shutdown(): Unit = {
     logger.info("Shutting down WebSocket Runner service")
 
-    // Kill all remaining processes
-    clientProcesses.forEach { (_, processes) =>
-      processes.forEach { (_, running) =>
-        running.cancelled.set(true)
-        val terminateAttempt = Try {
-          val destroyedProcess = running.process.destroyForcibly()
-          if (!destroyedProcess.waitFor(5, TimeUnit.SECONDS)) {
-            logger.warn("Process did not terminate within timeout during shutdown")
-          }
-        }
-        terminateAttempt.failed.foreach { ex =>
-          logger.error(s"Error destroying process on shutdown: ${ex.getMessage}", ex)
-        }
-      }
-    }
-    clientProcesses.clear()
+    // Kill all remaining processes, through the registry: each stays tracked until it exits
+    workspaceInterface.processes.killAll()
+    workspaceInterface.deleteScratch()
+    clientEarlyCancels.clear()
 
-    Try {
-      heartbeatExecutor.shutdown()
-      if (!heartbeatExecutor.awaitTermination(5, TimeUnit.SECONDS)) heartbeatExecutor.shutdownNow()
-    }.recover { case _: InterruptedException => heartbeatExecutor.shutdownNow() }
-
-    Try {
-      executor.shutdown()
-      if (!executor.awaitTermination(5, TimeUnit.SECONDS)) executor.shutdownNow()
-    }.recover { case _: InterruptedException => executor.shutdownNow() }
+    // each waited for up to 5 seconds, then stopped; on an interrupted thread too, the interrupt kept (#4031)
+    PoolStop.stop(heartbeatExecutor, 5.seconds)
+    PoolStop.stop(executor, 5.seconds)
   }
 }

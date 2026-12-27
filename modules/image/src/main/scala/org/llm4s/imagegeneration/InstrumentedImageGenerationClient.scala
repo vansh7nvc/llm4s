@@ -1,8 +1,10 @@
 package org.llm4s.imagegeneration
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.error.{ CancelledError, LLMError }
 import org.llm4s.metrics.{ MetricsCollector, Outcome, ErrorKind }
 import org.llm4s.trace.{ Tracing, TraceEvent }
+import org.llm4s.types.ProviderModelTypes.ProviderId
 
 import java.nio.file.Path
 import scala.concurrent.{ ExecutionContext, Future }
@@ -13,19 +15,19 @@ import scala.concurrent.duration._
  * and trace event emission.
  *
  * Records:
- *  - `observeImageGeneration` for every generate/edit call (success or failure)
- *  - `recordImageGenerationCost` when pricing is available via [[ImagePricingRegistry]]
+ *  - the [[ImageMetrics]] of every generate/edit call (success or failure), through the collector's generic
+ *    `increment` and `observe`
+ *  - [[ImageMetrics.CostUsd]] when pricing is available via [[ImagePricingRegistry]]
  *  - `TraceEvent.ImageGenerationCompleted` for observability
  *
- * Note: Cost estimation uses the requested size, not the actual provider-billed
- * dimensions. For models like dall-e-3 that normalize sizes (e.g., mapping
- * non-standard requested sizes to their nearest supported size), the estimate
- * may differ from actual billing. When size is unknown (e.g., edit operations
- * without an explicit size), cost estimation is skipped.
+ * Cost is priced per returned image by [[ImagePricingRegistry.imageCost]]: from the token usage the provider
+ * reports, else by the quality and size the image reports (what was produced, not what was asked for). A call with
+ * any image the registry cannot price records no cost. An async call whose `Future` fails is recorded as an error,
+ * and the failure passed on.
  *
  * @param delegate   The underlying client to delegate actual generation to
  * @param config     Image generation configuration (provides model/provider info)
- * @param metrics    Metrics collector for Prometheus counters/histograms
+ * @param metrics    Metrics collector; any backend that exports generic metrics exports these
  * @param tracing    Tracing backend for structured event emission
  */
 class InstrumentedImageGenerationClient(
@@ -68,7 +70,7 @@ class InstrumentedImageGenerationClient(
     options: ImageEditOptions
   ): Either[LLMError, Seq[GeneratedImage]] = {
     val (result, duration) = timed(delegate.editImage(imagePath, prompt, maskPath, options))
-    recordMetricsAndTrace("edit", result, options.size, None, duration)
+    recordMetricsAndTrace("edit", result, options.size, editQuality(options), duration)
     result
   }
 
@@ -76,9 +78,8 @@ class InstrumentedImageGenerationClient(
     prompt: String,
     options: ImageGenerationOptions
   )(implicit ec: ExecutionContext): Future[Either[LLMError, GeneratedImage]] =
-    timedAsync(delegate.generateImageAsync(prompt, options)).map { case (result, duration) =>
+    timedAsync(delegate.generateImageAsync(prompt, options)) { (result, duration) =>
       recordMetricsAndTrace("generate", result.map(Seq(_)), Some(options.size), options.quality, duration)
-      result
     }
 
   override def generateImagesAsync(
@@ -86,9 +87,8 @@ class InstrumentedImageGenerationClient(
     count: Int,
     options: ImageGenerationOptions
   )(implicit ec: ExecutionContext): Future[Either[LLMError, Seq[GeneratedImage]]] =
-    timedAsync(delegate.generateImagesAsync(prompt, count, options)).map { case (result, duration) =>
+    timedAsync(delegate.generateImagesAsync(prompt, count, options)) { (result, duration) =>
       recordMetricsAndTrace("generate", result, Some(options.size), options.quality, duration)
-      result
     }
 
   override def editImageAsync(
@@ -97,9 +97,8 @@ class InstrumentedImageGenerationClient(
     maskPath: Option[Path],
     options: ImageEditOptions
   )(implicit ec: ExecutionContext): Future[Either[LLMError, Seq[GeneratedImage]]] =
-    timedAsync(delegate.editImageAsync(imagePath, prompt, maskPath, options)).map { case (result, duration) =>
-      recordMetricsAndTrace("edit", result, options.size, None, duration)
-      result
+    timedAsync(delegate.editImageAsync(imagePath, prompt, maskPath, options)) { (result, duration) =>
+      recordMetricsAndTrace("edit", result, options.size, editQuality(options), duration)
     }
 
   override def health(): Either[LLMError, ServiceStatus] =
@@ -112,10 +111,29 @@ class InstrumentedImageGenerationClient(
     (result, Duration.fromNanos(System.nanoTime() - startNanos))
   }
 
-  /** Runs a `Future`-producing `operation`, pairing its result with the elapsed wall time. */
-  private def timedAsync[A](operation: => Future[A])(implicit ec: ExecutionContext): Future[(A, FiniteDuration)] = {
+  private def editQuality(options: ImageEditOptions): Option[String] =
+    options.providerOptions.collect { case o: ProviderImageEditOptions.OpenAI => o.quality }.flatten
+
+  /**
+   * Runs a `Future`-producing `operation` and records its result with the elapsed wall time. A failed `Future`
+   * (or one the delegate threw instead of returning) is recorded as an error and passed on unchanged.
+   */
+  private def timedAsync[A](operation: => Future[Either[LLMError, A]])(
+    record: (Either[LLMError, A], FiniteDuration) => Unit
+  )(implicit ec: ExecutionContext): Future[Either[LLMError, A]] = {
     val startNanos = System.nanoTime()
-    operation.map(result => (result, Duration.fromNanos(System.nanoTime() - startNanos)))
+    def elapsed    = Duration.fromNanos(System.nanoTime() - startNanos)
+    Future
+      .fromTry(scala.util.Try(operation))
+      .flatten
+      .transform { outcome =>
+        outcome match {
+          case scala.util.Success(result) => record(result, elapsed)
+          case scala.util.Failure(t) =>
+            record(Left(ImageErrors.fromThrowable(t, "image.async")(ImageUnknownError.apply)), elapsed)
+        }
+        outcome
+      }
   }
 
   private def errorKindFromImageError(err: LLMError): ErrorKind = err match {
@@ -138,41 +156,39 @@ class InstrumentedImageGenerationClient(
     quality: Option[String],
     duration: FiniteDuration
   ): Unit = {
-    val qualityStr = quality.getOrElse("standard")
-    val sizeStr    = size.map(_.description).getOrElse("unknown")
     val model      = config.model
-    val imageCount = result.map(_.size).getOrElse(0)
+    val images     = result.getOrElse(Seq.empty)
+    val imageCount = images.size
+    // What the provider reports it produced, else what was asked for.
+    val qualityStr = images.headOption.flatMap(_.quality).orElse(quality).getOrElse("standard")
+    val sizeStr    = images.headOption.map(_.size).orElse(size).map(_.description).getOrElse("unknown")
 
     val outcome = result match {
       case Right(_)  => Outcome.Success
       case Left(err) => Outcome.Error(errorKindFromImageError(err))
     }
 
-    metrics.observeImageGeneration(providerName, model, operation, outcome, duration, imageCount)
+    ImageMetrics.observed(metrics, providerName, model, operation, outcome, duration, imageCount)
 
-    // Cost estimation uses the requested size, not the actual provider-billed dimensions.
-    // For models like dall-e-3 that normalize sizes, the estimate may differ from actual billing.
-    // When size is unknown (e.g., edit without explicit size), cost estimation is skipped.
+    // Each image priced by its reported usage, or its reported quality and size; all of them or no cost at all.
     val costUsd = result match {
       case Right(_) =>
-        size.flatMap { s =>
-          val cost = ImagePricingRegistry.estimateCost(model, quality, s, imageCount)
-          cost.foreach { c =>
-            // Record to both the image-specific cost counter (for a per-provider/model image
-            // breakdown) and the unified cost counter (so total spend across all operations,
-            // LLM and image, stays correct). This dual recording is intentional, not double
-            // counting within a single series.
-            metrics.recordImageGenerationCost(providerName, model, c, imageCount)
-            metrics.recordCost(providerName, model, c)
-          }
-          cost
+        val perImage = images.map(ImagePricingRegistry.imageCost(model, _, quality))
+        val cost     = Option.when(perImage.forall(_.isDefined))(perImage.flatten.sum)
+        cost.foreach { c =>
+          // Record to both the image-specific cost counter (for a per-provider/model image
+          // breakdown) and the unified cost counter (so total spend across all operations,
+          // LLM and image, stays correct). This dual recording is intentional, not double
+          // counting within a single series.
+          ImageMetrics.cost(metrics, providerName, model, c)
+          metrics.recordCost(providerName, model, c)
         }
+        cost
       case Left(_) => None
     }
 
     val event = TraceEvent.ImageGenerationCompleted(
-      model = model,
-      provider = providerName,
+      model = ModelName(model),
       operation = operation,
       imageCount = imageCount,
       size = sizeStr,
@@ -180,7 +196,8 @@ class InstrumentedImageGenerationClient(
       duration = duration,
       costUsd = costUsd,
       success = result.isRight,
-      errorMessage = result.left.toOption.map(_.message)
+      errorMessage = result.left.toOption.map(_.message),
+      provider = Some(ProviderId(providerName))
     )
     tracing.traceEvent(event)
   }

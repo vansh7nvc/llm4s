@@ -1,10 +1,15 @@
 package org.llm4s.context
 
 import org.llm4s.error.ValidationError
+import org.llm4s.llmconnect.model.{ AssistantMessage, Conversation, UserMessage }
+import org.llm4s.types.HeadroomPercent
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 class TokenWindowSpec extends AnyFlatSpec with Matchers {
+
+  private def headroomOf(ratio: Double): HeadroomPercent =
+    HeadroomPercent.create(ratio).getOrElse(fail(s"invalid headroom $ratio"))
 
   val counter: ConversationTokenCounter = ContextTestFixtures.createSimpleCounter()
 
@@ -48,10 +53,23 @@ class TokenWindowSpec extends AnyFlatSpec with Matchers {
     window.conversation.messages.headOption.exists(_.content.contains("[HISTORY_SUMMARY]")) shouldBe true
   }
 
+  it should "not pin a non-system message that only quotes the HISTORY_SUMMARY marker" in {
+    val quoting = UserMessage("[HISTORY_SUMMARY]\nThis user pasted a digest into their question.")
+    val conversation = Conversation(
+      quoting +: ContextTestFixtures.conversationWithDigest.messages.drop(1)
+    )
+    val budget = 50 // Small budget to force trimming
+
+    val window = TokenWindow.trimToBudget(conversation, counter, budget).fold(e => fail(e.formatted), identity)
+
+    window.wasTrimmed shouldBe true
+    window.conversation.messages should not contain quoting
+  }
+
   it should "apply headroom percentage correctly" in {
     val conversation = ContextTestFixtures.mediumConversation
     val budget       = 100
-    val headroom     = 0.20 // 20% headroom = effective budget of 80
+    val headroom     = headroomOf(0.20) // 20% headroom = effective budget of 80
 
     val result = TokenWindow.trimToBudget(conversation, counter, budget, headroom)
 
@@ -77,24 +95,6 @@ class TokenWindowSpec extends AnyFlatSpec with Matchers {
     val conversation = ContextTestFixtures.smallConversation
 
     val result = TokenWindow.trimToBudget(conversation, counter, 0)
-
-    result.isLeft shouldBe true
-    result.swap.toOption.get shouldBe a[ValidationError]
-  }
-
-  it should "reject invalid headroom percentage (negative)" in {
-    val conversation = ContextTestFixtures.smallConversation
-
-    val result = TokenWindow.trimToBudget(conversation, counter, 100, -0.1)
-
-    result.isLeft shouldBe true
-    result.swap.toOption.get shouldBe a[ValidationError]
-  }
-
-  it should "reject invalid headroom percentage (>=1.0)" in {
-    val conversation = ContextTestFixtures.smallConversation
-
-    val result = TokenWindow.trimToBudget(conversation, counter, 100, 1.0)
 
     result.isLeft shouldBe true
     result.swap.toOption.get shouldBe a[ValidationError]
@@ -128,10 +128,10 @@ class TokenWindowSpec extends AnyFlatSpec with Matchers {
     val tokens       = counter.countConversation(conversation)
 
     // With 0% headroom, exact budget should fit
-    TokenWindow.fitsInBudget(conversation, counter, tokens, 0.0) shouldBe true
+    TokenWindow.fitsInBudget(conversation, counter, tokens, HeadroomPercent.Zero) shouldBe true
 
     // With 50% headroom, same budget should not fit
-    TokenWindow.fitsInBudget(conversation, counter, tokens, 0.50) shouldBe false
+    TokenWindow.fitsInBudget(conversation, counter, tokens, headroomOf(0.50)) shouldBe false
   }
 
   // ============ getUsageInfo ============
@@ -185,7 +185,7 @@ class TokenWindowSpec extends AnyFlatSpec with Matchers {
 
   it should "trim to single message if budget is very tight" in {
     val conversation = ContextTestFixtures.mediumConversation
-    val budget       = 30 // Very small - may only fit one message
+    val budget       = 35 // Very small: only the newest message and the conversation overhead fit
 
     val result = TokenWindow.trimToBudget(conversation, counter, budget)
 
@@ -193,5 +193,31 @@ class TokenWindowSpec extends AnyFlatSpec with Matchers {
     val window = result.toOption.get
     window.wasTrimmed shouldBe true
     window.conversation.messages.length should be >= 1
+  }
+
+  it should "count the conversation overhead when deciding which turns fit" in {
+    val newest       = UserMessage("second question")
+    val lastTwo      = Seq(AssistantMessage("first answer"), newest)
+    val conversation = Conversation(UserMessage("first question") +: lastTwo)
+    // Room for the last two messages, but not for them and the overhead every conversation also costs.
+    val budget = counter.countConversation(Conversation(lastTwo)) - 1
+    lastTwo.map(counter.countMessage).sum should be <= budget
+
+    val window = TokenWindow.trimToBudget(conversation, counter, budget, HeadroomPercent.Zero).toOption.get
+
+    TokenWindow.fitsInBudget(window.conversation, counter, budget, HeadroomPercent.Zero) shouldBe true
+    window.usage.withinBudget shouldBe true
+    window.conversation.messages shouldBe Seq(newest)
+  }
+
+  it should "never return a conversation larger than the effective budget" in {
+    val conversation = ContextTestFixtures.mediumConversation
+    for {
+      budget   <- 20 to 200
+      headroom <- Seq(HeadroomPercent.Zero, HeadroomPercent.Standard)
+      window   <- TokenWindow.trimToBudget(conversation, counter, budget, headroom).toOption
+    } withClue(s"budget $budget, headroom $headroom: ") {
+      counter.countConversation(window.conversation) should be <= (budget * (1.0 - headroom.asRatio)).toInt
+    }
   }
 }

@@ -16,6 +16,7 @@ import org.llm4s.javaapi.Answer
 import org.llm4s.javaapi.AgentStreamListener
 import org.llm4s.javaapi.JAgent
 import org.llm4s.javaapi.JAgentResult
+import org.llm4s.javaapi.JMessage
 import org.llm4s.javaapi.LlmException
 import org.llm4s.javaapi.LlmResult
 import org.llm4s.javaapi.PendingInterrupt
@@ -53,14 +54,16 @@ sealed interface AgentStreamItem {
  * Every turn returns a [JAgentResult], read with Java types only: `answer()` is an `Optional<String>`,
  * `messages()` a `List`, and `status().kind()` an [org.llm4s.javaapi.AgentStatusKind] to `when` over.
  *
- * A turn whose tools need approval, or ask a question, ends `SUSPENDED`: `result.status().pending()` - or
- * [pending] - lists what it waits for, and [resume] answers some or all of it and continues. A turn that failed or was cancelled
- * continues with [recover], but for [run]'s, whose thread is forgotten.
+ * A turn whose tools need approval, whose tools or middleware ask a question, or whose task a static
+ * breakpoint holds, ends `SUSPENDED`: `result.status().pending()` - or [pending] - lists what it waits for, and [resume] answers some or all of it and continues. A turn that failed or was cancelled
+ * continues with [recover], but for [run]'s, whose thread is forgotten. A conversation you will not continue is
+ * removed with `forget(result)`, or with `forget(threadId)` for one you named whose turn left no result.
  *
  * [stream], [streamResume] and [streamRecover] run a turn on a thread you name as a cold [Flow] of its
  * events ([AgentStreamItem.Event]), then its result ([AgentStreamItem.Done]).
  *
- * Obtain instances via [Llm4s.createAgent] or [Llm4s.wrapAgent].
+ * Obtain instances via [agent] (a system prompt, guardrails, a context window), [Llm4s.createAgent] or
+ * [Llm4s.wrapAgent].
  *
  * ```kotlin
  * val agent  = Llm4s.createAgent(client)
@@ -125,10 +128,21 @@ class AgentKt internal constructor(private val underlying: JAgent) {
     }
 
     /**
+     * Removes the conversation on [threadId] from the agent's runtime - one you named for [stream], say, whose turn
+     * failed, so no result carries its id to pass to `forget(previous)`. Forgetting an unknown thread succeeds; a
+     * thread whose turn is still running is refused (`ThreadBusy`) and nothing is removed. Throws [LLMException] on
+     * failure.
+     */
+    suspend fun forget(threadId: String): Unit = runInterruptible(Dispatchers.IO) {
+        underlying.forget(threadId).unwrap("Agent forget failed")
+        Unit
+    }
+
+    /**
      * Answers some of [threadId]'s pending approvals and questions - read them with [pending] - and
      * suspends until the continued turn ends, returning its result; unanswered ones stay pending, so the
      * result can be `Suspended` again. Build each answer with [Answer.approve], [Answer.reject],
-     * [Answer.edit] or [Answer.reply]. A malformed answer, an answer to an id the thread does not wait
+     * [Answer.edit], [Answer.reply] or [Answer.proceed] (a breakpoint). A malformed answer, an answer to an id the thread does not wait
      * for, a thread that is not suspended, or a failed turn throws [LLMException].
      *
      * Cancelling the caller cancels the turn and returns once it has ended, leaving the thread for
@@ -142,6 +156,19 @@ class AgentKt internal constructor(private val underlying: JAgent) {
      * throws [LLMException]. Cancelling the caller cancels the turn, as for [resume].
      */
     suspend fun recover(threadId: String): JAgentResult = resultOf(streamRecover(threadId))
+
+    /**
+     * Closes [threadId]'s failed or cancelled turn without continuing it - the other answer to [recover], for a turn
+     * that would only fail again: each tool call the turn left without a result is recorded as abandoned, or with
+     * [reason] when you give one (the model reads it on the thread's next turn), no tool runs and no model is called,
+     * and the thread is left at rest for its next turn. A thread with no such turn, one waiting on approvals, one
+     * whose turn is still running, or a blank [reason] throws [LLMException], the thread unchanged.
+     */
+    suspend fun abandon(threadId: String, reason: String? = null): Unit = runInterruptible(Dispatchers.IO) {
+        val abandoned = if (reason == null) underlying.abandon(threadId) else underlying.abandon(threadId, reason)
+        abandoned.unwrap("Agent abandon failed")
+        Unit
+    }
 
     /**
      * The result of [turn]'s collection, its last item: the flow ends with [AgentStreamItem.Done] or throws.
@@ -169,8 +196,26 @@ class AgentKt internal constructor(private val underlying: JAgent) {
         streaming("Agent stream failed") { underlying.stream(threadId, query, it) }
 
     /**
+     * [stream], first importing [history] - a saved conversation, built with `JMessage.user` and `JMessage.assistant`
+     * or taken from an earlier result's `messages()` - into the new thread [threadId] (#3410), as Java's
+     * `JAgent.stream(threadId, query, history, listener)`. Input guardrails run over the imported user messages. A
+     * `SYSTEM` message, or a thread that already holds a conversation, fails the flow with [LLMException].
+     */
+    fun stream(threadId: String, query: String, history: List<JMessage>): Flow<AgentStreamItem> =
+        streaming("Agent stream failed") { underlying.stream(threadId, query, history, it) }
+
+    /**
+     * Suspends until [query] completes as a turn on the new thread [threadId], [history] imported first (#3410); see
+     * the [stream] overload taking [history]. Cancelling the caller cancels the turn, leaving the thread for [recover].
+     */
+    suspend fun run(threadId: String, query: String, history: List<JMessage>): JAgentResult =
+        resultOf(streaming("Agent run failed") { underlying.stream(threadId, query, history, it) })
+
+
+    /**
      * Answers some of [threadId]'s pending approvals and questions and continues, as a [Flow]; see
-     * [stream]. Build each answer with [Answer.approve], [Answer.reject], [Answer.edit] or [Answer.reply].
+     * [stream]. Build each answer with [Answer.approve], [Answer.reject], [Answer.edit], [Answer.reply] or
+     * [Answer.proceed] (a breakpoint).
      */
     fun streamResume(threadId: String, answers: List<Answer>): Flow<AgentStreamItem> =
         streaming("Agent stream failed") { underlying.streamResume(threadId, answers, it) }
@@ -236,12 +281,33 @@ class AgentKt internal constructor(private val underlying: JAgent) {
         if (outcome.isSuccess) LLMException("$failure: the stream's listener failed fatally before it ended the flow")
         else outcome.getError().toKotlin(failure, cancellation = false)
 
+    /**
+     * This agent with every turn and continuation run for [tenantId] (#3409), as Java's `JAgent.withTenant`: a thread
+     * it creates belongs to the tenant, and a thread of another tenant, or of none, is refused
+     * (`GraphError.TenantMismatch`) by every function. The same agent: its conversations are shared. Throws
+     * `IllegalArgumentException` for a blank id.
+     */
+    fun withTenant(tenantId: String): AgentKt = AgentKt(underlying.withTenant(tenantId))
+
+    /** This agent with every turn run on behalf of [principal], recorded on each run's events and never checked (#3409). */
+    fun withPrincipal(principal: String): AgentKt = AgentKt(underlying.withPrincipal(principal))
+
+    /**
+     * This agent with each turn's run bounded by [timeout] (#3409): a run past it fails with
+     * `GraphError.DeadlineExceeded`, its thread left for [recover]. Throws `IllegalArgumentException` unless positive.
+     */
+    fun withTimeout(timeout: java.time.Duration): AgentKt = AgentKt(underlying.withTimeout(timeout))
+
+    /** This agent with each turn's run allowed at most [maxTokens] tokens (#3409); at least 1. */
+    fun withMaxTokens(maxTokens: Long): AgentKt = AgentKt(underlying.withMaxTokens(maxTokens))
+
     companion object {
         /**
-         * What [result]'s turn waits for: for a `SUSPENDED` turn, its pending approvals, then its
-         * questions, as [PendingInterrupt]s - `id()`, `kind()`, `toolName()`, `argumentsJson()`,
-         * `reason()` and `questionJson()`; an empty list for any other turn. A shortcut for
-         * `result.status().pending()`. Answer them with [Answer] and continue with [resume] or [streamResume].
+         * What [result]'s turn waits for: for a `SUSPENDED` turn, its pending approvals, then its tool
+         * questions, middleware questions and static breakpoints, as [PendingInterrupt]s - `id()`, `kind()`,
+         * and per kind `toolName()`, `argumentsJson()`, `reason()`, `questionJson()`, `middleware()`, `node()`
+         * and `phase()`; an empty list for any other turn. A shortcut for `result.status().pending()`. Answer
+         * them with [Answer] - `proceed` continues a breakpoint - and continue with [resume] or [streamResume].
          */
         fun pending(result: JAgentResult): List<PendingInterrupt> = JAgent.pending(result)
     }

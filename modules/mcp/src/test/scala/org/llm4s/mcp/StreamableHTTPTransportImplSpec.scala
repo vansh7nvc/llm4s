@@ -1,7 +1,10 @@
 package org.llm4s.mcp
 
 import ch.qos.logback.classic.{ Level, Logger => LBLogger }
-import org.llm4s.http.{ HttpResponse, Llm4sHttpClient }
+import org.llm4s.http.{ HttpResponse, StubbedHttpCalls }
+import org.llm4s.llmconnect.auth.ApiKeyProvider
+import org.llm4s.types.ProviderModelTypes.ApiKey
+import org.llm4s.types.Result
 import org.scalamock.scalatest.MockFactory
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.Outcome
@@ -88,8 +91,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
   "StreamableHTTPTransportImpl initialization" should {
 
     "create transport with correct configuration" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       transport.name shouldBe testName
     }
@@ -98,13 +101,13 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
   "StreamableHTTPTransportImpl.sendRequest" should {
 
     "send POST request with correct base headers for initialize" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1", Some(ujson.Obj("protocolVersion" -> "2025-06-18")))
 
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(
           testUrl,
           Map(
@@ -121,15 +124,15 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "NOT include MCP-Protocol-Version header on initialize request" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1")
 
       // Stub to capture headers
       var capturedHeaders: Map[String, String] = Map.empty
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -145,8 +148,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "include MCP-Protocol-Version header on non-initialize requests" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       // Capture headers from both calls
       var callCount                              = 0
@@ -156,7 +159,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
       val request                                = createRequest("tools/list", "2")
       val responseJson                           = createResponse("2")
 
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -175,23 +178,24 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
       // First initialize
       transport.sendRequest(initRequest)
 
-      // Then send regular request
+      // The client records the version the handshake agreed (#3079): an older one than the client offered
+      transport.useProtocolVersion("2025-03-26")
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
 
-      // Verify protocol version header is present in second call
+      // Verify the agreed protocol version is in the second call
       (secondCallHeaders should contain).key("MCP-Protocol-Version")
-      secondCallHeaders("MCP-Protocol-Version") shouldBe "2025-06-18"
+      secondCallHeaders("MCP-Protocol-Version") shouldBe "2025-03-26"
     }
 
     "handle successful JSON response" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1", Some(ujson.Obj("serverInfo" -> ujson.Obj("name" -> "test"))))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, responseJson)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, responseJson)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
@@ -199,15 +203,15 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle successful SSE stream response" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request        = createRequest("initialize", "1")
       val responseJson   = createResponse("1", Some(ujson.Obj("serverInfo" -> ujson.Obj("name" -> "test"))))
       val sseResponse    = createSSEResponse(responseJson)
       val contentTypeSSE = Map("content-type" -> Seq("text/event-stream; charset=utf-8"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentTypeSSE)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentTypeSSE)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
@@ -215,8 +219,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "extract session ID from initialize response headers" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request       = createRequest("initialize", "1")
       val responseJson  = createResponse("1")
@@ -227,7 +231,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
       var callCount                              = 0
       var secondCallHeaders: Map[String, String] = Map.empty
 
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -254,14 +258,14 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle server without session management" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1")
       val headers      = Map.empty[String, Seq[String]] // No session header
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, responseJson, headers)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, responseJson, headers)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
@@ -271,7 +275,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
       val request2                             = createRequest("tools/list", "2")
       val responseJson2                        = createResponse("2")
 
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -290,11 +294,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
   "StreamableHTTPTransportImpl error handling" should {
 
     "handle HTTP 400 Bad Request error" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(400, "Bad Request: Invalid parameters")))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(400, "Bad Request: Invalid parameters")))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -305,11 +309,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle HTTP 401 Unauthorized error" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(401, "Unauthorized")))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(401, "Unauthorized")))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -317,11 +321,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle HTTP 403 Forbidden error" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(403, "Forbidden")))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(403, "Forbidden")))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -329,8 +333,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle HTTP 404 with active session as session expiration" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val initRequest      = createRequest("initialize", "1")
       val initResponseJson = createResponse("1")
@@ -338,7 +342,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       // Handle both calls
       var callCount = 0
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, _: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -361,11 +365,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle HTTP 405 Method Not Allowed error" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(405, "Method Not Allowed")))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(405, "Method Not Allowed")))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -376,11 +380,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle HTTP 500 Internal Server Error" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(500, "Internal Server Error: Database down")))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(500, "Internal Server Error: Database down")))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -391,11 +395,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle HTTP 503 Service Unavailable error" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(503, "Service Unavailable")))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(503, "Service Unavailable")))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -403,13 +407,13 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle JSON-RPC error responses" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request       = createRequest("initialize", "1")
       val errorResponse = createErrorResponse("1", -32600, "Invalid Request")
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, errorResponse)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, errorResponse)))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -418,11 +422,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle malformed JSON in response" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, "{invalid-json")))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, "{invalid-json")))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -430,11 +434,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle network exceptions" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .returns(Left(org.llm4s.error.TimeoutError("Connection timed out", testTimeout, "http.POST")))
 
@@ -444,11 +448,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle connection failures" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .returns(Left(org.llm4s.error.NetworkError("Connection refused", None, testUrl)))
 
@@ -461,8 +465,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
   "StreamableHTTPTransportImpl advanced SSE parsing" should {
 
     "handle SSE with multiple data lines (concatenation with newlines)" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
 
@@ -476,15 +480,15 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       val contentType = Map("content-type" -> Seq("text/event-stream"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
     }
 
     "handle SSE comments (lines starting with colon)" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1")
@@ -498,15 +502,15 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       val contentType = Map("content-type" -> Seq("text/event-stream"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
     }
 
     "handle SSE retry directives (ignored)" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1")
@@ -519,15 +523,15 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       val contentType = Map("content-type" -> Seq("text/event-stream"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
     }
 
     "handle SSE event type field" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1")
@@ -540,15 +544,15 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       val contentType = Map("content-type" -> Seq("text/event-stream"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
     }
 
     "handle SSE id field" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1")
@@ -561,15 +565,15 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       val contentType = Map("content-type" -> Seq("text/event-stream"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
     }
 
     "handle [DONE] sentinel in SSE data" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1")
@@ -583,15 +587,15 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       val contentType = Map("content-type" -> Seq("text/event-stream"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
     }
 
     "skip non-JSON-RPC data in SSE stream" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request      = createRequest("initialize", "1")
       val responseJson = createResponse("1")
@@ -607,7 +611,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       val contentType = Map("content-type" -> Seq("text/event-stream"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
 
       val result = transport.sendRequest(request)
       result.isRight shouldBe true
@@ -615,8 +619,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle empty SSE stream with no valid JSON-RPC response" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val request = createRequest("initialize", "1")
 
@@ -630,7 +634,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
 
       val contentType = Map("content-type" -> Seq("text/event-stream"))
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, sseResponse, contentType)))
 
       val result = transport.sendRequest(request)
       result.isLeft shouldBe true
@@ -641,8 +645,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
   "StreamableHTTPTransportImpl.sendNotification" should {
 
     "send notification with Content-Type header" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       var capturedHeaders: Map[String, String] = Map.empty
       val notification = JsonRpcNotification(
@@ -651,7 +655,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
         params = None
       )
 
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -669,11 +673,11 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "accept both JSON and an event stream on a notification, as the transport requires of every POST" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       var capturedHeaders: Map[String, String] = Map.empty
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -687,8 +691,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "include MCP-Protocol-Version in notification headers" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       var capturedHeaders: Map[String, String] = Map.empty
       val notification = JsonRpcNotification(
@@ -697,7 +701,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
         params = None
       )
 
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -706,6 +710,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
           }
         }
 
+      transport.useProtocolVersion("2025-06-18")
       val result = transport.sendNotification(notification)
       result.isRight shouldBe true
 
@@ -715,8 +720,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "include session ID in notification if present" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val initRequest      = createRequest("initialize", "1")
       val initResponseJson = createResponse("1")
@@ -729,7 +734,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
       // Handle both request and notification calls
       var callCount                                = 0
       var notificationHeaders: Map[String, String] = Map.empty
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -756,8 +761,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle notification errors" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val notification = JsonRpcNotification(
         jsonrpc = "2.0",
@@ -765,7 +770,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
         params = None
       )
 
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(500, "Server Error")))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(500, "Server Error")))
 
       val result = transport.sendNotification(notification)
       result.isLeft shouldBe true
@@ -776,19 +781,19 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
   "StreamableHTTPTransportImpl.close" should {
 
     "send DELETE request if session exists" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       // Initialize with session
       val initRequest      = createRequest("initialize", "1")
       val initResponseJson = createResponse("1")
       val headers          = Map("mcp-session-id" -> Seq("session-123"))
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, initResponseJson, headers)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, initResponseJson, headers)))
       transport.sendRequest(initRequest)
 
       // Expect DELETE on close - capture headers
       var capturedHeaders: Map[String, String] = Map.empty
-      (mockHttp.delete _)
+      (mockHttp.onDelete _)
         .when(*, *, *)
         .onCall { (_: String, headers: Map[String, String], _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -805,17 +810,17 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "clear session after close" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       // Initialize with session
       val initRequest      = createRequest("initialize", "1")
       val initResponseJson = createResponse("1")
       val headers          = Map("mcp-session-id" -> Seq("session-123"))
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, initResponseJson, headers)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, initResponseJson, headers)))
       transport.sendRequest(initRequest)
 
-      (mockHttp.delete _).when(*, *, *).returns(Right(httpResponse(200, "")))
+      (mockHttp.onDelete _).when(*, *, *).returns(Right(httpResponse(200, "")))
 
       transport.close()
 
@@ -824,7 +829,7 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
       val request2                             = createRequest("initialize", "2")
       val responseJson2                        = createResponse("2")
 
-      (mockHttp.post _)
+      (mockHttp.onPost _)
         .when(*, *, *, *)
         .onCall { (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
           Right {
@@ -840,26 +845,54 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
     }
 
     "handle 405 error during session termination gracefully" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       // Initialize with session
       val initRequest      = createRequest("initialize", "1")
       val initResponseJson = createResponse("1")
       val headers          = Map("mcp-session-id" -> Seq("session-123"))
-      (mockHttp.post _).when(*, *, *, *).returns(Right(httpResponse(200, initResponseJson, headers)))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, initResponseJson, headers)))
       transport.sendRequest(initRequest)
 
       // DELETE fails with 405
-      (mockHttp.delete _).when(*, *, *).returns(Left(org.llm4s.error.NetworkError("connection reset", None, testUrl)))
+      (mockHttp.onDelete _).when(*, *, *).returns(Left(org.llm4s.error.NetworkError("connection reset", None, testUrl)))
 
       // Should not throw
       noException should be thrownBy transport.close()
     }
 
+    "not throw, and still clear the session, when the API key provider throws (#4099)" in {
+      val mockHttp           = stub[StubbedHttpCalls]
+      @volatile var throwing = false
+      val provider = new ApiKeyProvider {
+        override def current(): Result[ApiKey] =
+          if (throwing) throw new RuntimeException("vault unavailable") else Right(ApiKey("k-4099"))
+      }
+      val transport = new StreamableHTTPTransportImpl(
+        testUrl,
+        testName,
+        testTimeout,
+        MCPHttpOptions().withApiKey(provider).withHttpClient(WholeBodyReplies(mockHttp))
+      )
+
+      // Initialize with session
+      val headers = Map("mcp-session-id" -> Seq("session-123"))
+      (mockHttp.onPost _).when(*, *, *, *).returns(Right(httpResponse(200, createResponse("1"), headers)))
+      transport.sendRequest(createRequest("initialize", "1"))
+
+      // The provider throws when close() builds the headers for the DELETE
+      throwing = true
+      noException should be thrownBy transport.close()
+
+      // The session was cleared, so a second close sends no DELETE
+      noException should be thrownBy transport.close()
+      (mockHttp.onDelete _).verify(*, *, *).never()
+    }
+
     "allow close without session" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       // Should not throw
       noException should be thrownBy transport.close()
@@ -869,8 +902,8 @@ class StreamableHTTPTransportImplSpec extends AnyWordSpec with Matchers with Moc
   "StreamableHTTPTransportImpl.generateId" should {
 
     "generate unique sequential IDs" in {
-      val mockHttp  = stub[Llm4sHttpClient]
-      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, mockHttp)
+      val mockHttp  = stub[StubbedHttpCalls]
+      val transport = new StreamableHTTPTransportImpl(testUrl, testName, testTimeout, WholeBodyReplies(mockHttp))
 
       val id1 = transport.generateId()
       val id2 = transport.generateId()

@@ -1,5 +1,7 @@
 package org.llm4s.toolapi
 
+import org.llm4s.llmconnect.model.ToolCallId
+import org.llm4s.toolapi.IdempotencyKey
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -21,36 +23,36 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
   implicit val emptyResultRW: ReadWriter[EmptyResult] = macroRW
 
   // Helper to create test tools — returns Result, never extracts
-  def createGreetingTool(): Result[ToolFunction[Map[String, Any], GreetingResult]] = {
+  def createGreetingTool(): Result[ToolFunction[GreetingResult]] = {
     val schema = Schema
       .`object`[Map[String, Any]]("Greeting parameters")
       .withProperty(Schema.property("name", Schema.string("Name to greet")))
 
-    ToolBuilder[Map[String, Any], GreetingResult](
+    ToolBuilder[GreetingResult](
       "greet",
       "Creates a greeting message",
       schema
     ).withHandler(extractor => extractor.getString("name").map(name => GreetingResult(s"Hello, $name!")))
-      .buildSafe()
+      .build()
   }
 
-  def createZeroParamTool(): Result[ToolFunction[Map[String, Any], EmptyResult]] = {
+  def createZeroParamTool(): Result[ToolFunction[EmptyResult]] = {
     val schema = Schema.`object`[Map[String, Any]]("No parameters required")
 
-    ToolBuilder[Map[String, Any], EmptyResult](
+    ToolBuilder[EmptyResult](
       "ping",
       "Returns success without parameters",
       schema
-    ).withHandler(_ => Right(EmptyResult(success = true))).buildSafe()
+    ).withHandler(_ => Right(EmptyResult(success = true))).build()
   }
 
-  // ============ ToolFunction.toOpenAITool ============
+  // ============ ToolFunction.toolDefinition ============
 
-  "ToolFunction.toOpenAITool" should "generate correct OpenAI format" in {
+  "ToolFunction.toolDefinition" should "generate correct OpenAI format" in {
     createGreetingTool().fold(
       e => fail(s"Tool creation failed: ${e.formatted}"),
       tool => {
-        val json = tool.toOpenAITool()
+        val json = tool.toolDefinition(strict = true)
         json("type").str shouldBe "function"
         json("function")("name").str shouldBe "greet"
         json("function")("description").str shouldBe "Creates a greeting message"
@@ -61,7 +63,7 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
 
   it should "set strict to true by default" in {
     createGreetingTool()
-      .map(_.toOpenAITool())
+      .map(_.toolDefinition(strict = true))
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         json => json("function")("strict").bool shouldBe true
@@ -70,7 +72,7 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
 
   it should "allow setting strict to false" in {
     createGreetingTool()
-      .map(_.toOpenAITool(strict = false))
+      .map(_.toolDefinition(strict = false))
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         json => json("function")("strict").bool shouldBe false
@@ -79,7 +81,7 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
 
   it should "include parameter schema" in {
     createGreetingTool()
-      .map(_.toOpenAITool())
+      .map(_.toolDefinition(strict = true))
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         json => {
@@ -108,12 +110,13 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
       .`object`[Map[String, Any]]("Params")
       .withProperty(Schema.property("value", Schema.number("A value")))
 
-    ToolBuilder[Map[String, Any], MathResult](
+    ToolBuilder[MathResult](
       "fail_tool",
       "Always fails",
       schema
-    ).withHandler(extractor => extractor.getDouble("value").flatMap(_ => Left("intentional failure")))
-      .buildSafe()
+    ).withHandler(extractor =>
+      extractor.getDouble("value").flatMap(_ => Left(ToolHandlerError.failed("intentional failure")))
+    ).build()
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         tool => {
@@ -121,7 +124,7 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
           result.isLeft shouldBe true
           val error = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
           error shouldBe a[ToolCallError.HandlerError]
-          error.getMessage should include("intentional failure")
+          error.message should include("intentional failure")
         }
       )
   }
@@ -134,7 +137,7 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
         result.isLeft shouldBe true
         val error = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
         error shouldBe a[ToolCallError.NullArguments]
-        error.getMessage should include("null arguments")
+        error.message should include("null arguments")
       }
     )
   }
@@ -161,89 +164,120 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
     )
   }
 
-  // ============ ToolFunction.executeEnhanced ============
+  // ============ One handler error type (#2815) ============
 
-  "ToolFunction.executeEnhanced" should "execute with enhanced error reporting" in {
-    val schema = Schema
-      .`object`[Map[String, Any]]("Params")
-      .withProperty(Schema.property("a", Schema.number("First number")))
-      .withProperty(Schema.property("b", Schema.number("Second number")))
-
-    ToolBuilder[Map[String, Any], MathResult](
+  private def adder(handler: SafeParameterExtractor => Either[ToolHandlerError, MathResult]) =
+    ToolBuilder[MathResult](
       "add",
       "Adds two numbers",
-      schema
-    ).withHandler(_ => Right(MathResult(0))) // Original handler not used
-      .buildSafe()
-      .fold(
-        e => fail(s"Tool creation failed: ${e.formatted}"),
-        tool => {
-          val result = tool.executeEnhanced(
-            ujson.Obj("a" -> 5, "b" -> 3),
-            extractor =>
-              for {
-                a <- extractor.getDoubleEnhanced("a").left.map(List(_))
-                b <- extractor.getDoubleEnhanced("b").left.map(List(_))
-              } yield MathResult(a + b)
-          )
-          result.isRight shouldBe true
-          result.map(json => json("result").num) shouldBe Right(8.0)
-        }
-      )
+      Schema
+        .`object`[Map[String, Any]]("Params")
+        .withProperty(Schema.property("a", Schema.number("First number")))
+        .withProperty(Schema.property("b", Schema.number("Second number")))
+    ).withHandler(handler).build().fold(e => fail(s"Tool creation failed: ${e.formatted}"), identity)
+
+  private def sum = adder { args =>
+    for {
+      a <- args.getDouble("a")
+      b <- args.getDouble("b")
+      _ <- Either.cond(a + b < 100, (), ToolHandlerError.failed("the sum must stay below 100"))
+    } yield MathResult(a + b)
   }
 
-  it should "return InvalidArguments for parameter errors" in {
-    val schema = Schema
-      .`object`[Map[String, Any]]("Params")
-      .withProperty(Schema.property("required_field", Schema.string("Required")))
-
-    ToolBuilder[Map[String, Any], GreetingResult](
-      "test_tool",
-      "Test tool",
-      schema
-    ).withHandler(_ => Right(GreetingResult("")))
-      .buildSafe()
-      .fold(
-        e => fail(s"Tool creation failed: ${e.formatted}"),
-        tool => {
-          val result = tool.executeEnhanced(
-            ujson.Obj(), // Missing required field
-            extractor => extractor.getStringEnhanced("required_field").left.map(List(_)).map(GreetingResult(_))
-          )
-          result.isLeft shouldBe true
-          val error = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
-          error shouldBe a[ToolCallError.InvalidArguments]
-          error.getMessage should include("missing")
-        }
-      )
+  "A handler" should "read its arguments and report its own failure in one for comprehension" in {
+    sum.execute(ujson.Obj("a" -> 5, "b" -> 3)).map(_("result").num) shouldBe Right(8.0)
   }
 
-  it should "handle null input for zero-parameter tools" in {
-    createZeroParamTool().fold(
-      e => fail(s"Tool creation failed: ${e.formatted}"),
-      tool => {
-        val result = tool.executeEnhanced(
-          ujson.Null,
-          _ => Right(EmptyResult(success = true))
-        )
-        result.isRight shouldBe true
-      }
+  it should "have a getter's error reported as InvalidArguments, with the parameter error itself" in {
+    sum.execute(ujson.Obj("a" -> 5)) shouldBe Left(
+      ToolCallError.InvalidArguments("add", List(ToolParameterError.MissingParameter("b", "number", List("a"))))
+    )
+    sum.execute(ujson.Obj("a" -> "five", "b" -> 3)) shouldBe Left(
+      ToolCallError.InvalidArguments("add", List(ToolParameterError.TypeMismatch("a", "number", "string")))
     )
   }
 
-  it should "return NullArguments for null input with required params" in {
-    createGreetingTool().fold(
-      e => fail(s"Tool creation failed: ${e.formatted}"),
-      tool => {
-        val result = tool.executeEnhanced(
-          ujson.Null,
-          extractor => extractor.getStringEnhanced("name").left.map(List(_)).map(GreetingResult(_))
-        )
-        result.isLeft shouldBe true
-        val error = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
-        error shouldBe a[ToolCallError.NullArguments]
-      }
+  it should "have its own message reported as HandlerError" in {
+    sum.execute(ujson.Obj("a" -> 60, "b" -> 60)) shouldBe
+      Left(ToolCallError.HandlerError("add", "the sum must stay below 100"))
+  }
+
+  it should "send the model the same JSON for its own failure as when the error was a String" in {
+    val error = sum.execute(ujson.Obj("a" -> 60, "b" -> 60)).left.toOption.get
+    ToolCallErrorJson.toJson(error).render() shouldBe
+      """{"isError":true,"toolName":"add","message":"failed with error: the sum must stay below 100","errorType":"handler_error"}"""
+  }
+
+  it should "need no declared type when it mixes a getter's error, a helper's message and its own failure" in {
+    def halve(n: Double): Either[String, Double] = Either.cond(n % 2 == 0, n / 2, s"$n is odd")
+    val known                                    = Map(2.0 -> "two")
+    def handler(args: SafeParameterExtractor) =
+      for {
+        a    <- args.getDouble("a")
+        half <- halve(a).left.map(ToolHandlerError.failed)
+        _    <- known.get(half).toRight(ToolHandlerError.failed(s"$half is not known"))
+      } yield MathResult(half)
+    val tool = adder(handler)
+
+    tool.execute(ujson.Obj("a" -> 4)).map(_("result").num) shouldBe Right(2.0)
+    tool.execute(ujson.Obj("a" -> 3)) shouldBe Left(ToolCallError.HandlerError("add", "3.0 is odd"))
+    tool.execute(ujson.Obj("a" -> 8)) shouldBe Left(ToolCallError.HandlerError("add", "4.0 is not known"))
+    tool.execute(ujson.Obj()) shouldBe Left(
+      ToolCallError.InvalidArguments("add", List(ToolParameterError.MissingParameter("a", "number", Nil)))
     )
+  }
+
+  "ToolHandlerError" should "have a message whichever case it is" in {
+    val errors: List[ToolHandlerError] =
+      List(ToolHandlerError.failed("no such city"), ToolParameterError.NullParameter("city", "string"))
+    errors.map(_.message) shouldBe
+      List("no such city", "parameter 'city' (type: string) is required but value was null")
+  }
+
+  it should "be a Failed that equals another of the same message and can replace it" in {
+    ToolHandlerError.failed("a") shouldBe ToolHandlerError.Failed("a")
+    ToolHandlerError.Failed("a").withMessage("b") shouldBe ToolHandlerError.Failed("b")
+  }
+
+  it should "have every error of validateRequired listed, one per parameter, in the JSON the model reads" in {
+    val checked = adder { args =>
+      args
+        .validateRequired("a" -> ToolParameterType.Number, "b" -> ToolParameterType.Number)
+        .map(_ => MathResult(0))
+    }
+    val error = checked.execute(ujson.Obj("a" -> "x")).left.toOption.get
+
+    error shouldBe ToolCallError.InvalidArguments(
+      "add",
+      List(
+        ToolParameterError.TypeMismatch("a", "number", "string"),
+        ToolParameterError.MissingParameter("b", "number", List("a"))
+      )
+    )
+    val json = ToolCallErrorJson.toJson(error)
+    json("errorType").str shouldBe "invalid_arguments"
+    json("parameterErrors").arr.map(e => e("parameterName").str -> e("kind").str).toSeq shouldBe
+      Seq("a" -> "type_mismatch", "b" -> "missing_parameter")
+  }
+
+  it should "be given the call it runs for, structured errors included" in {
+    val keyed = adder(args =>
+      args.call
+        .map(_.idempotencyKey)
+        .toRight(ToolHandlerError.failed("no call"))
+        .flatMap(_ => args.getDouble("a"))
+        .map(MathResult(_))
+    )
+    keyed.execute(ujson.Obj(), ToolCallInfo(ToolCallId("call-1"), IdempotencyKey("key-1"))) shouldBe Left(
+      ToolCallError.InvalidArguments("add", List(ToolParameterError.MissingParameter("a", "number", Nil)))
+    )
+    keyed.execute(ujson.Obj("a" -> 1)) shouldBe Left(ToolCallError.HandlerError("add", "no call"))
+  }
+
+  "ToolFunction" should "have no second way to execute that ignores its handler" in {
+    assertTypeError("""sum.executeEnhanced(ujson.Obj(), _ => Right(MathResult(0)))""")
+    assertTypeError("""SafeParameterExtractor.enhanced(ujson.Obj())""")
+    assertTypeError("""SafeParameterExtractor(ujson.Obj()).getStringEnhanced("x")""")
   }
 
   // ============ ToolBuilder ============
@@ -253,12 +287,12 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
       .`object`[Map[String, Any]]("Params")
       .withProperty(Schema.property("value", Schema.number("A value")))
 
-    ToolBuilder[Map[String, Any], MathResult](
+    ToolBuilder[MathResult](
       "double",
       "Doubles a number",
       schema
     ).withHandler(extractor => extractor.getDouble("value").map(v => MathResult(v * 2)))
-      .buildSafe()
+      .build()
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         tool => {
@@ -274,20 +308,20 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
   it should "return Left when building without handler" in {
     val schema = Schema.`object`[Map[String, Any]]("Params")
 
-    val builder = ToolBuilder[Map[String, Any], EmptyResult](
+    val builder = ToolBuilder[EmptyResult](
       "no_handler",
       "No handler defined",
       schema
     )
 
-    val result = builder.buildSafe()
+    val result = builder.build()
     result.isLeft shouldBe true
   }
 
   it should "allow replacing handler with withHandler" in {
     val schema = Schema.`object`[Map[String, Any]]("Params")
 
-    val builder1 = ToolBuilder[Map[String, Any], EmptyResult](
+    val builder1 = ToolBuilder[EmptyResult](
       "test",
       "Test",
       schema
@@ -296,7 +330,7 @@ class ToolFunctionSpec extends AnyFlatSpec with Matchers {
     val builder2 = builder1.withHandler(_ => Right(EmptyResult(success = true)))
 
     builder2
-      .buildSafe()
+      .build()
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         tool => {

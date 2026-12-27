@@ -14,33 +14,22 @@ import scala.concurrent.duration.*
  * and responses could be mismatched because there was no synchronization between
  * request IDs and responses.
  *
- * These tests use a real subprocess (bash script) that echoes JSON-RPC responses.
+ * These tests use a real subprocess (`StdioTestServer`, a JVM main, so they run on Windows too) that echoes
+ * JSON-RPC responses.
  */
 class StdioTransportConcurrencySpec extends AnyFlatSpec with Matchers {
-
-  // Skip tests on Windows since they require bash
-  private val isWindows: Boolean = System.getProperty("os.name").toLowerCase.contains("win")
 
   /**
    * Test that verifies concurrent requests get correctly matched responses.
    * This is the key test for issue #326.
    */
   "StdioTransportImpl" should "correctly route responses to concurrent requests" in {
-    assume(!isWindows, "Bash not available on Windows")
-    // Use cat with a simple transformation - this is a minimal echo server
-    // The script reads JSON, extracts id, and returns a response
-    val scriptCommand = Seq(
-      "bash",
-      "-c",
-      """while IFS= read -r line; do
-           id=$(echo "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
-           if [ -n "$id" ]; then
-             echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"echo\":\"response-$id\"}}"
-           fi
-         done"""
+    val scriptCommand = StdioTestServers.echo(
+      """{"jsonrpc":"2.0","id":"$id","result":{"echo":"response-$id"}}""",
+      "--ready"
     )
 
-    val transport = new StdioTransportImpl(scriptCommand, startupTimeout = 500.millis, name = "echo-server")
+    val transport = new StdioTransportImpl(scriptCommand, timeout = 30.seconds, name = "echo-server")
 
     // Warm up: send a single request to ensure the process is started before concurrent access
     // This prevents the race condition where multiple threads try to start the process simultaneously
@@ -112,19 +101,12 @@ class StdioTransportConcurrencySpec extends AnyFlatSpec with Matchers {
   }
 
   it should "handle rapid sequential requests correctly" in {
-    assume(!isWindows, "Bash not available on Windows")
-    val scriptCommand = Seq(
-      "bash",
-      "-c",
-      """while IFS= read -r line; do
-           id=$(echo "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
-           if [ -n "$id" ]; then
-             echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"seq\":\"$id\"}}"
-           fi
-         done"""
+    val scriptCommand = StdioTestServers.echo(
+      """{"jsonrpc":"2.0","id":"$id","result":{"seq":"$id"}}""",
+      "--ready"
     )
 
-    val transport   = new StdioTransportImpl(scriptCommand, startupTimeout = 500.millis, name = "sequential-server")
+    val transport   = new StdioTransportImpl(scriptCommand, timeout = 30.seconds, name = "sequential-server")
     val numRequests = 20
 
     // Send requests sequentially but rapidly
@@ -156,21 +138,13 @@ class StdioTransportConcurrencySpec extends AnyFlatSpec with Matchers {
   }
 
   it should "handle mixed concurrent and sequential requests" in {
-    assume(!isWindows, "Bash not available on Windows")
-    val scriptCommand = Seq(
-      "bash",
-      "-c",
-      """while IFS= read -r line; do
-           id=$(echo "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
-           if [ -n "$id" ]; then
-             # Add small random delay to simulate real server processing
-             sleep 0.0$((RANDOM % 3))
-             echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"mixed\":\"$id\"}}"
-           fi
-         done"""
+    val scriptCommand = StdioTestServers.echo(
+      """{"jsonrpc":"2.0","id":"$id","result":{"mixed":"$id"}}""",
+      "--ready",
+      "--delay=20"
     )
 
-    val transport = new StdioTransportImpl(scriptCommand, startupTimeout = 500.millis, name = "mixed-server")
+    val transport = new StdioTransportImpl(scriptCommand, timeout = 30.seconds, name = "mixed-server")
 
     // Warm up: send a single request to ensure the process is started before concurrent access
     val warmupRequest = JsonRpcRequest("2.0", "warmup", "test/warmup", None)
@@ -228,20 +202,12 @@ class StdioTransportConcurrencySpec extends AnyFlatSpec with Matchers {
   }
 
   it should "correctly handle notifications (which don't expect responses)" in {
-    assume(!isWindows, "Bash not available on Windows")
-    val scriptCommand = Seq(
-      "bash",
-      "-c",
-      """while IFS= read -r line; do
-           id=$(echo "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
-           if [ -n "$id" ]; then
-             echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"ok\":true}}"
-           fi
-           # Notifications (no id) are silently accepted
-         done"""
+    val scriptCommand = StdioTestServers.echo(
+      """{"jsonrpc":"2.0","id":"$id","result":{"ok":true}}""",
+      "--ready"
     )
 
-    val transport = new StdioTransportImpl(scriptCommand, startupTimeout = 500.millis, name = "notification-server")
+    val transport = new StdioTransportImpl(scriptCommand, timeout = 30.seconds, name = "notification-server")
 
     // Send a notification (no response expected)
     val notification = JsonRpcNotification(
@@ -266,5 +232,19 @@ class StdioTransportConcurrencySpec extends AnyFlatSpec with Matchers {
     requestResult.toOption.get.id shouldBe "after-notify"
 
     transport.close()
+  }
+
+  it should "not take a server request with a numeric id for the reply to the request with that id as a string (#3071)" in {
+    // The server first sends a request of its own, id 7 (a number), then its reply to the client's request "7".
+    val scriptCommand = StdioTestServers.echo(
+      "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"ok\":true}}",
+      "--ready"
+    )
+    val transport = new StdioTransportImpl(scriptCommand, timeout = 30.seconds, name = "numeric-id-server")
+    try {
+      val reply = transport.sendRequest(JsonRpcRequest("2.0", "7", "test/method", None))
+      reply.map(_.id) shouldBe Right("7")
+      reply.toOption.flatMap(_.result).map(_("ok").bool) shouldBe Some(true)
+    } finally transport.close()
   }
 }

@@ -27,6 +27,8 @@ import scala.util.chaining._
  *   # (docs/getting-started/configuration.md#embeddings-configuration)
  *   export EMBEDDING_MODEL=ollama/nomic-embed-text
  *   sbt "samples/runMain org.llm4s.samples.rag.RAGBuilderExample"
+ *
+ * @needs provider for its last part only: a configured provider and an embedding model (`EMBEDDING_MODEL`)
  */
 object RAGBuilderExample extends App {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -151,11 +153,11 @@ object RAGBuilderExample extends App {
       llmClient     <- llmResult
       service       <- Llm4sConfig.modelRegistryService()
       embeddingPair <- Llm4sConfig.embeddings()
-      (providerName, embeddingCfg) = embeddingPair
+      embeddingCfg = embeddingPair
       rag <- RAG.build(
         RAG
           .builder()
-          .withEmbeddings(providerName, embeddingCfg.model)
+          .withEmbeddings(embeddingCfg.providerId.asString, embeddingCfg.model.asString)
           .withTopK(3)
           .withLLM(llmClient),
         _ => Right(embeddingCfg)

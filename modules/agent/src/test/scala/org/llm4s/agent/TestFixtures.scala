@@ -1,9 +1,11 @@
 package org.llm4s.agent
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.error.LLMError
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
+import java.time.Instant
 
 /**
  * Deterministic fake LLM client that always returns the same completion.
@@ -25,16 +27,14 @@ final private[agent] class DeterministicFakeLLMClient(
   ): Result[Completion] =
     Right(response)
 
-  override def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions,
+  override def streamComplete(conversation: Conversation, options: CompletionOptions)(
     onChunk: StreamedChunk => Unit
   ): Result[Completion] =
     complete(conversation, options)
 
-  override def getContextWindow(): Int = 128000
+  override def contextWindow: Int = 128000
 
-  override def getReserveCompletion(): Int = 4096
+  override def reserveCompletion: Int = 4096
 }
 
 /**
@@ -65,16 +65,14 @@ final private[agent] class TwoTurnDeterministicFakeLLMClient(
     if (hasToolResult || hasAssistantMessage) Right(second) else Right(first)
   }
 
-  override def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions,
+  override def streamComplete(conversation: Conversation, options: CompletionOptions)(
     onChunk: StreamedChunk => Unit
   ): Result[Completion] =
     complete(conversation, options)
 
-  override def getContextWindow(): Int = 128000
+  override def contextWindow: Int = 128000
 
-  override def getReserveCompletion(): Int = 4096
+  override def reserveCompletion: Int = 4096
 }
 
 /**
@@ -96,16 +94,14 @@ final private[agent] class FailingLLMClient(error: LLMError) extends LLMClient {
   ): Result[Completion] =
     Left(error)
 
-  override def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions,
+  override def streamComplete(conversation: Conversation, options: CompletionOptions)(
     onChunk: StreamedChunk => Unit
   ): Result[Completion] =
     Left(error)
 
-  override def getContextWindow(): Int = 128000
+  override def contextWindow: Int = 128000
 
-  override def getReserveCompletion(): Int = 4096
+  override def reserveCompletion: Int = 4096
 }
 
 /**
@@ -131,16 +127,14 @@ final private[agent] class NTurnFakeLLMClient(responses: Completion*) extends LL
     else Right(responses(index % responses.size))
   }
 
-  override def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions,
+  override def streamComplete(conversation: Conversation, options: CompletionOptions)(
     onChunk: StreamedChunk => Unit
   ): Result[Completion] =
     complete(conversation, options)
 
-  override def getContextWindow(): Int = 128000
+  override def contextWindow: Int = 128000
 
-  override def getReserveCompletion(): Int = 4096
+  override def reserveCompletion: Int = 4096
 }
 
 /**
@@ -160,12 +154,11 @@ private[agent] object CompletionFixture {
     val message = AssistantMessage(text, Seq.empty)
     Completion(
       id = s"fixture-${System.nanoTime()}",
-      created = System.currentTimeMillis(),
-      content = text,
-      model = "test-model",
+      created = Instant.now(),
+      model = ModelName("test-model"),
       message = message,
-      toolCalls = Nil,
-      usage = Some(TokenUsage(promptTokens = 10, completionTokens = 20, totalTokens = 30))
+      usage = Some(TokenUsage(promptTokens = 10, completionTokens = 20, totalTokens = 30)),
+      finishReason = FinishReason.Stop
     )
   }
 
@@ -177,15 +170,13 @@ private[agent] object CompletionFixture {
    * @param callId Tool call identifier; defaults to `"call-1"`.
    */
   def withToolCall(name: String, args: ujson.Value, callId: String = "call-1"): Completion = {
-    val tc      = ToolCall(id = callId, name = name, arguments = args)
+    val tc      = ToolCall(id = ToolCallId(callId), name = name, arguments = args)
     val message = AssistantMessage("", Seq(tc))
     Completion(
       id = s"fixture-tc-${System.nanoTime()}",
-      created = System.currentTimeMillis(),
-      content = "",
-      model = "test-model",
+      created = Instant.now(),
+      model = ModelName("test-model"),
       message = message,
-      toolCalls = List(tc),
       usage = Some(TokenUsage(promptTokens = 15, completionTokens = 5, totalTokens = 20))
     )
   }
@@ -194,11 +185,9 @@ private[agent] object CompletionFixture {
   def withMessage(message: AssistantMessage): Completion =
     Completion(
       id = s"fixture-msg-${System.nanoTime()}",
-      created = System.currentTimeMillis(),
-      content = message.content,
-      model = "test-model",
+      created = Instant.now(),
+      model = ModelName("test-model"),
       message = message,
-      toolCalls = message.toolCalls.toList,
       usage = Some(TokenUsage(promptTokens = 10, completionTokens = 20, totalTokens = 30))
     )
 
@@ -215,12 +204,11 @@ private[agent] object CompletionFixture {
     val message = AssistantMessage(text, Seq.empty)
     Completion(
       id = s"fixture-usage-${System.nanoTime()}",
-      created = System.currentTimeMillis(),
-      content = text,
-      model = "test-model",
+      created = Instant.now(),
+      model = ModelName("test-model"),
       message = message,
-      toolCalls = Nil,
-      usage = Some(TokenUsage(promptTokens = prompt, completionTokens = completion, totalTokens = prompt + completion))
+      usage = Some(TokenUsage(promptTokens = prompt, completionTokens = completion, totalTokens = prompt + completion)),
+      finishReason = FinishReason.Stop
     )
   }
 }
@@ -254,15 +242,13 @@ final private[agent] class ScriptedLLMClient(responses: Result[Completion]*) ext
       .getOrElse(Left(org.llm4s.error.ValidationError("scripted", s"no response scripted for call $index")))
   }
 
-  override def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions,
+  override def streamComplete(conversation: Conversation, options: CompletionOptions)(
     onChunk: StreamedChunk => Unit
   ): Result[Completion] = complete(conversation, options)
 
-  override def getContextWindow(): Int = 128000
+  override def contextWindow: Int = 128000
 
-  override def getReserveCompletion(): Int = 4096
+  override def reserveCompletion: Int = 4096
 }
 
 private[agent] object ScriptedLLMClient {
@@ -310,6 +296,7 @@ object AgentResultFixture {
       AgentId.unsafe("assistant"),
       status,
       messages,
+      UsageSummary(),
       UsageSummary()
     )
 }
@@ -334,7 +321,8 @@ private[agent] object SpecTools {
 
   def tool(name: String)(run: (Text, ToolContext) => ToolOutcome): AgentTool[Text] = AgentTool(spec(name))(run)
 
-  def call(id: String, name: String, text: String = "x"): ToolCall = ToolCall(id, name, ujson.Obj("text" -> text))
+  def call(id: String, name: String, text: String = "x"): ToolCall =
+    ToolCall(ToolCallId(id), name, ujson.Obj("text" -> text))
 
   def calling(calls: ToolCall*): Completion = CompletionFixture.withMessage(AssistantMessage(None, calls))
 }

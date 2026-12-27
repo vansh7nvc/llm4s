@@ -1,14 +1,19 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.annotation.Experimental
+import org.llm4s.http.Llm4sHttpClient
+import org.llm4s.llmconnect.LlmClientOptions
 import org.llm4s.llmconnect.ProviderExchangeLogging
 import org.llm4s.llmconnect.config.CohereConfig
 import org.llm4s.llmconnect.model.ResponseFormat
 import org.llm4s.metrics.MetricsCollector
 import org.llm4s.model.ModelRegistryService
-import org.llm4s.types.{ Result, TryOps }
+import org.llm4s.types.Result
 
-import scala.util.Try
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 /**
  * Cohere client, over Cohere's OpenAI-compatibility API
@@ -30,12 +35,16 @@ import scala.util.Try
  * @param config          Cohere configuration: API key, model, base URL and context settings.
  * @param metrics         receives per-call latency and token-usage events.
  * @param exchangeLogging where raw request/response exchanges are recorded, if anywhere.
+ *
+ * The class is private to this module: it is an [[OpenAICompatibleClient]] with this vendor's settings and
+ * dialect, and the companion's factory returns it as one. Outside the module, build it with that factory, or
+ * let `LLMConnect.getClient` build it from a named section.
  */
-@Experimental
-class CohereClient(
+final private[provider] class CohereClient(
   config: CohereConfig,
   metrics: MetricsCollector = MetricsCollector.noop,
-  exchangeLogging: ProviderExchangeLogging = ProviderExchangeLogging.Disabled
+  exchangeLogging: ProviderExchangeLogging = ProviderExchangeLogging.Disabled,
+  httpClient: Llm4sHttpClient = Llm4sHttpClient.FromConfig
 )(using ModelRegistryService)
     extends OpenAICompatibleClient(
       OpenAICompatibleClient.Settings(
@@ -43,30 +52,35 @@ class CohereClient(
         displayName = "Cohere",
         model = config.model,
         baseUrl = CohereConfig.compatibilityBaseUrl(config.baseUrl),
-        apiKey = Some(config.apiKey),
+        credential = OpenAICompatibleClient.keyCredential(config.apiKey, config.apiKeyProvider),
         contextWindow = config.contextWindow,
         reserveCompletion = config.reserveCompletion,
-        timeouts = config.timeouts
+        timeouts = config.timeouts,
+        network = config.network
       ),
       CohereDialect,
       metrics,
-      exchangeLogging
+      exchangeLogging,
+      httpClient
     )
 
+@Experimental
 object CohereClient {
 
-  def apply(config: CohereConfig)(using ModelRegistryService): Result[CohereClient] =
-    Try(new CohereClient(config)).toResult
-
-  def apply(config: CohereConfig, metrics: MetricsCollector)(using ModelRegistryService): Result[CohereClient] =
-    Try(new CohereClient(config, metrics)).toResult
-
-  def apply(
-    config: CohereConfig,
-    metrics: MetricsCollector,
-    exchangeLogging: ProviderExchangeLogging
-  )(using ModelRegistryService): Result[CohereClient] =
-    Try(new CohereClient(config, metrics, exchangeLogging)).toResult
+  /**
+   * The Cohere client for `config`, an [[OpenAICompatibleClient]], or why one cannot be built: a blank `apiKey` with no `ApiKeyProvider` is a
+   * `Left(ConfigurationError)`, and nothing is thrown.
+   *
+   * @param config  the provider's configuration.
+   * @param options the metrics collector, exchange logging and HTTP client of the client; none of them by default.
+   *                `options.httpClient`, when set, carries every request and stays the caller's to close.
+   */
+  def apply(config: CohereConfig, options: LlmClientOptions = LlmClientOptions())(using
+    ModelRegistryService
+  ): Result[OpenAICompatibleClient] =
+    OpenAICompatibleClient.keyed("Cohere", config.apiKey, config.apiKeyProvider)(options)(
+      new CohereClient(config, _, _, _)
+    )
 }
 
 /**
@@ -83,6 +97,18 @@ object CohereClient {
  * accepts only `reasoning_effort` `none` or `high`, and only for reasoning models.
  */
 private[llm4s] object CohereDialect extends OpenAICompatibleDialect:
+
+  /**
+   * `GET <root>/v1/models/<model>`, Cohere's native "Get a Model" request, where `<root>` is the API root the
+   * Compatibility base URL sits under (https://docs.cohere.com/reference/get-model, read 2026-11-24). The
+   * Compatibility API itself documents chat completions and embeddings only, so it has no such request; the native
+   * one takes the same bearer key, answers 401 to a wrong one and 404 to a model it does not have.
+   */
+  override def validationUrl(baseUrl: BaseUrl, model: ModelName): Option[String] =
+    Option.when(baseUrl.asUrl.endsWith(CohereConfig.COMPATIBILITY_PATH)) {
+      val root = baseUrl.asUrl.stripSuffix(CohereConfig.COMPATIBILITY_PATH)
+      s"$root/v1/models/${URLEncoder.encode(model.asString, StandardCharsets.UTF_8).replace("+", "%20")}"
+    }
 
   override val systemRole: String = "developer"
 

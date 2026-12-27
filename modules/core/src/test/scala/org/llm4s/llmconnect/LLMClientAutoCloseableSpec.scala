@@ -1,11 +1,13 @@
 package org.llm4s.llmconnect
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import scala.util.{ Success, Failure, Using }
+import java.time.Instant
 
 /**
  * Tests that [[LLMClient]] is `AutoCloseable` and works idiomatically
@@ -15,9 +17,8 @@ class LLMClientAutoCloseableSpec extends AnyFlatSpec with Matchers {
 
   private val stubCompletion = Completion(
     id = "test-1",
-    created = 0L,
-    content = "ok",
-    model = "test",
+    created = Instant.EPOCH,
+    model = ModelName("test"),
     message = AssistantMessage("ok")
   )
 
@@ -30,15 +31,13 @@ class LLMClientAutoCloseableSpec extends AnyFlatSpec with Matchers {
       options: CompletionOptions
     ): Result[Completion] = Right(stubCompletion)
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = Right(stubCompletion)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
-    override def close(): Unit               = closeCount += 1
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
+    override def close(): Unit          = closeCount += 1
   }
 
   "LLMClient" should "be an instance of AutoCloseable" in {

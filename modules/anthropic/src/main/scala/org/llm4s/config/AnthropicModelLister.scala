@@ -1,12 +1,12 @@
 package org.llm4s.config
 
 import org.llm4s.annotation.Stable
-import org.llm4s.config.ProvidersConfigModel.{ BaseUrl, NamedProviderConfig, ProviderId }
-import org.llm4s.error.ValidationError
+import org.llm4s.types.ProviderModelTypes.{ ApiKey, BaseUrl, ModelName, ProviderId }
+import org.llm4s.error.{ ConfigurationError, ValidationError }
 import org.llm4s.http.HttpResponse.*
 import org.llm4s.http.Llm4sHttpClient
 import org.llm4s.llmconnect.config.AnthropicConfig
-import org.llm4s.types.ProviderModelTypes.{ ApiKey, ModelName }
+import org.llm4s.llmconnect.provider.AnthropicProvider
 import org.llm4s.types.Result
 import org.llm4s.util.BoundedJson
 
@@ -30,8 +30,19 @@ object AnthropicModelLister extends ProviderModelLister:
   def listModels(config: NamedProviderConfig, httpClient: Llm4sHttpClient): Result[List[DiscoveredModel]] =
     for
       anthropic <- config.requireProvider(ProviderId("anthropic"))
-      apiKey    <- anthropic.requireApiKey
-      baseUrl = anthropic.baseUrlOrDefault(AnthropicConfig.DEFAULT_BASE_URL)
+      _ <- Either.cond(
+        anthropic.auth.isEmpty,
+        (),
+        ConfigurationError(
+          "model listing is not supported with workload identity auth for anthropic (the Anthropic SDK performs " +
+            "the federation exchange only inside a client); " +
+            "list models from a section that sets an apiKey"
+        )
+      )
+      apiKey <- anthropic.requireApiKey
+      configured = anthropic.baseUrlOrDefault(AnthropicConfig.DEFAULT_BASE_URL)
+      // Drop every trailing "/", so that appending "/v1/models" never produces "//".
+      baseUrl = BaseUrl(configured.asUrl.reverse.dropWhile(_ == '/').reverse)
       models <- listAnthropicModels(baseUrl, apiKey, httpClient)
     yield models
 
@@ -53,8 +64,8 @@ object AnthropicModelLister extends ProviderModelLister:
           params = Map("limit" -> DefaultLimit) ++ afterId.map("after_id" -> _),
           timeout = 10.seconds
         )
-        .mapServiceError("anthropic", "Failed to discover models")
-      okResponse <- response.ensureSuccess("anthropic")
+        .mapServiceError(AnthropicProvider.id, "Failed to discover models")
+      okResponse <- response.ensureSuccess(AnthropicProvider.id)
       json       <- readBody(okResponse.body)
       page       <- parseAnthropicPage(json)
       all = acc ++ page.models

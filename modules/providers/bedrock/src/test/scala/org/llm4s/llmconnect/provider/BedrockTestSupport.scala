@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ModelName }
+
+import org.llm4s.security.Secret
 import com.sun.net.httpserver.HttpExchange
 import org.llm4s.llmconnect.config.{ BedrockConfig, BedrockCredentials }
 import org.llm4s.testkit.LocalProviderTestServer
@@ -17,14 +20,32 @@ private[provider] object BedrockTestSupport {
 
   val Model = "amazon.titan-text-express-v1"
 
+  /** A tool to offer, so that a request over a tool history may carry toolUse and toolResult blocks (#3128). */
+  val AnyTool: org.llm4s.toolapi.ToolFunction[?] = org.llm4s.toolapi
+    .ToolBuilder[String](
+      "get_weather",
+      "Returns current weather for a location",
+      org.llm4s.toolapi.Schema
+        .`object`[Map[String, Any]]("Weather params")
+        .withProperty(org.llm4s.toolapi.Schema.property("location", org.llm4s.toolapi.Schema.string("City name")))
+    )
+    .withHandler(_ => Right("sunny"))
+    .build()
+    .toOption
+    .get
+
+  /** Options that offer [[AnyTool]]: Converse refuses tool blocks in a request without a toolConfig. */
+  val WithTool: org.llm4s.llmconnect.model.CompletionOptions =
+    org.llm4s.llmconnect.model.CompletionOptions().withTools(Seq(AnyTool))
+
   def config(endpointUrl: String, model: String = Model): BedrockConfig =
     BedrockConfig(
       region = "us-east-1",
-      model = model,
+      model = ModelName(model),
       contextWindow = 32000,
       reserveCompletion = 4096,
-      credentials = Some(BedrockCredentials("test-key-id", "test-secret-key")),
-      endpointUrl = Some(endpointUrl)
+      credentials = Some(BedrockCredentials(Secret("test-key-id"), Secret("test-secret-key"))),
+      endpointUrl = Some(BaseUrl(endpointUrl))
     )
 
   def converseResponse(text: String): String =

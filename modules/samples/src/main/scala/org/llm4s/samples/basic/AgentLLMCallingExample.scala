@@ -1,6 +1,6 @@
 package org.llm4s.samples.basic
 
-import org.llm4s.core.safety.Safety
+import org.llm4s.error.Safety
 import org.llm4s.agent.{ Agent, AgentResult }
 import org.llm4s.config.LangfuseConfigLoader
 import org.llm4s.llmconnect.config.LangfuseConfig
@@ -25,7 +25,7 @@ import scala.util.Try
  * 4. Performance metrics and comparison
  *
  * To enable Langfuse tracing, set these environment variables:
- * - LANGFUSE_URL: Your Langfuse instance URL (default: https://cloud.langfuse.com/api/public/ingestion)
+ * - LANGFUSE_URL: Your Langfuse instance URL (default: https://cloud.langfuse.com)
  * - LANGFUSE_PUBLIC_KEY: Your Langfuse public key
  * - LANGFUSE_SECRET_KEY: Your Langfuse secret key
  * - LANGFUSE_ENV: Environment name (default: production)
@@ -107,14 +107,14 @@ object AgentLLMCallingExample {
           agentExecutionResult <- {
             val calcToolResult = CalculatorTool.toolSafe
             calcToolResult.flatMap { calcTool =>
-              val tools        = Seq(calcTool)
-              val toolRegistry = new ToolRegistry(tools)
+              val tools = Seq(calcTool)
 
               logger.info("🔧 Available Tools:")
               tools.foreach(tool => logger.info("• {}: {}", tool.name, tool.description))
               val query = "Calculate 15 to the power of 3, and then calculate the square root of that result."
 
               for {
+                toolRegistry <- ToolRegistry.of(tools)
                 agent <- Agent
                   .builder("calculator-agent", llmClient)
                   .withTools(toolRegistry)
@@ -123,9 +123,6 @@ object AgentLLMCallingExample {
                     "You have access to a calculator tool. Use it to perform mathematical calculations. IMPORTANT: Make only ONE tool call at a time, wait for the result, then make the next tool call if needed."
                   )
                   .build()
-
-                // Trace agent initialization
-                _ = TracingUtil.traceAgentInitialization(tracing, query, tools)
 
                 _ = logger.info("🔄 Running calculator agent...")
                 _ = logger.info("Query: {}", query)

@@ -1,5 +1,7 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ProviderId }
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.llmconnect.config.OpenAICompatibleConfig
 import org.llm4s.llmconnect.model._
 import org.llm4s.model.ModelRegistryService
@@ -26,7 +28,7 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
     model: String = "anthropic/claude-sonnet"
   ) =
     new OpenAICompatibleClient(
-      OpenAICompatibleClient.settings(OpenAICompatibleConfig(model = model, baseUrl = baseUrl)),
+      OpenAICompatibleClient.settings(OpenAICompatibleConfig(model = ModelName(model), baseUrl = BaseUrl(baseUrl))),
       dialect
     )
 
@@ -71,14 +73,15 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
   private val finalReply = openAICompletion("Sunny.", "anthropic/claude-sonnet")
 
   private val history = Seq(UserMessage("Hello"), AssistantMessage("Hi."), UserMessage("Weather in Paris?"))
-  private val answer  = ToolMessage("sunny", "call-1")
+  private val answer  = ToolMessage("sunny", ToolCallId("call-1"))
 
-  private val withDetails = AssistantMessage(None, Seq(ToolCall("call-1", "get_weather", ujson.Obj("city" -> "Paris"))))
-    .withThinking(
-      ThinkingBlock.Text("Thinking.") +: details.arr.toSeq.map(item =>
-        ThinkingBlock.Opaque("openrouter", item.render())
+  private val withDetails =
+    AssistantMessage(None, Seq(ToolCall(ToolCallId("call-1"), "get_weather", ujson.Obj("city" -> "Paris"))))
+      .withThinking(
+        ThinkingBlock.Text("Thinking.") +: details.arr.toSeq.map(item =>
+          ThinkingBlock.Opaque(ProviderId("openrouter"), item.render())
+        )
       )
-    )
 
   /** Serves `replies` in order, recording each request body. */
   private def withReplies(replies: String*)(test: (String, () => Seq[ujson.Value]) => Any): Unit = {
@@ -98,7 +101,7 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
     withReplies(toolCallReply) { (baseUrl, _) =>
       val message = client(baseUrl).complete(Conversation(history), CompletionOptions()).value.message
       message.thinking shouldBe ThinkingBlock.Text("The user wants Paris weather.") +:
-        details.arr.toSeq.map(item => ThinkingBlock.Opaque("openrouter", item.render()))
+        details.arr.toSeq.map(item => ThinkingBlock.Opaque(ProviderId("openrouter"), item.render()))
       message.thinkingText shouldBe Some("The user wants Paris weather.")
       message.hasSealedThinking shouldBe true
       message.thinkingBinding shouldBe defined
@@ -143,7 +146,7 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
     withReplies(routed, finalReply) { (baseUrl, seen) =>
       val c     = client(baseUrl, model = "openrouter/auto")
       val first = c.complete(Conversation(history), CompletionOptions()).value
-      first.model shouldBe "openai/o3"
+      first.model shouldBe ModelName("openai/o3")
       first.message.hasSealedThinking shouldBe true
       c.complete(Conversation(history :+ first.message :+ answer), CompletionOptions()).isRight shouldBe true
 
@@ -171,7 +174,9 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
     withReplies(toolCallReply) { (baseUrl, _) =>
       val first = client(baseUrl).complete(Conversation(history), CompletionOptions()).value
       val otherModel = new OpenAICompatibleClient(
-        OpenAICompatibleClient.settings(OpenAICompatibleConfig(model = "google/gemini-2.5-pro", baseUrl = baseUrl)),
+        OpenAICompatibleClient.settings(
+          OpenAICompatibleConfig(model = ModelName("google/gemini-2.5-pro"), baseUrl = BaseUrl(baseUrl))
+        ),
         OpenRouterDialect
       )
       val turn = assistantTurn(
@@ -230,7 +235,7 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
 
     withReplies(sse, finalReply) { (baseUrl, seen) =>
       val c        = client(baseUrl)
-      val streamed = c.streamComplete(Conversation(history), CompletionOptions(), _ => ()).value
+      val streamed = c.streamComplete(Conversation(history), CompletionOptions())(_ => ()).value
       val joinedText = ujson.Obj(
         "type"      -> "reasoning.text",
         "text"      -> "Paris weather.",
@@ -243,8 +248,8 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
 
       streamed.message.thinking shouldBe Seq(
         ThinkingBlock.Text("Paris weather."),
-        ThinkingBlock.Opaque("openrouter", joinedText.render()),
-        ThinkingBlock.Opaque("openrouter", encrypted.render())
+        ThinkingBlock.Opaque(ProviderId("openrouter"), joinedText.render()),
+        ThinkingBlock.Opaque(ProviderId("openrouter"), encrypted.render())
       )
       streamed.message.thinkingBinding shouldBe defined
 
@@ -258,8 +263,8 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
     // reported, and the items are replayed while the configured model is unchanged
     withReplies(sse.replace("\"anthropic/claude-sonnet\"", "\"openai/o3\"")) { (baseUrl, _) =>
       val c        = client(baseUrl, model = "openrouter/auto")
-      val streamed = c.streamComplete(Conversation(history), CompletionOptions(), _ => ()).value
-      streamed.model shouldBe "openai/o3"
+      val streamed = c.streamComplete(Conversation(history), CompletionOptions())(_ => ()).value
+      streamed.model shouldBe ModelName("openai/o3")
       val turn =
         assistantTurn(c.createRequestBody(Conversation(history :+ streamed.message :+ answer), CompletionOptions()))
       turn("reasoning_details").arr should have size 2
@@ -281,9 +286,9 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
       )
     )
     blocks shouldBe Seq(
-      ThinkingBlock.Opaque("openrouter", """{"type":"reasoning.text","text":"a","index":0}"""),
-      ThinkingBlock.Opaque("openrouter", """{"type":"reasoning.summary","summary":"st","index":0}"""),
-      ThinkingBlock.Opaque("openrouter", """{"type":"reasoning.encrypted","data":"x"}""")
+      ThinkingBlock.Opaque(ProviderId("openrouter"), """{"type":"reasoning.text","text":"a","index":0}"""),
+      ThinkingBlock.Opaque(ProviderId("openrouter"), """{"type":"reasoning.summary","summary":"st","index":0}"""),
+      ThinkingBlock.Opaque(ProviderId("openrouter"), """{"type":"reasoning.encrypted","data":"x"}""")
     )
   }
 
@@ -306,8 +311,9 @@ class OpenRouterReasoningDetailsSpec extends AnyFlatSpec with Matchers with Eith
   }
 
   "OpenRouter" should "ignore opaque blocks another provider produced" in {
-    val foreign = withDetails.withThinking(Seq(ThinkingBlock.Text("Thinking."), ThinkingBlock.Opaque("other", "{}")))
-    val turn    = encoded(OpenRouterDialect, foreign)
+    val foreign =
+      withDetails.withThinking(Seq(ThinkingBlock.Text("Thinking."), ThinkingBlock.Opaque(ProviderId("other"), "{}")))
+    val turn = encoded(OpenRouterDialect, foreign)
     turn.obj.keySet should not contain "reasoning_details"
     turn("reasoning").str shouldBe "Thinking."
   }

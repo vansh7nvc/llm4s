@@ -9,6 +9,7 @@ import org.llm4s.samples.util.AgentResults
 import org.llm4s.toolapi.ToolFunction
 import org.slf4j.LoggerFactory
 
+import scala.concurrent.duration.*
 import scala.util.Try
 
 /**
@@ -26,10 +27,22 @@ import scala.util.Try
  * ## Output:
  * - Console logs showing agent execution
  * - Trace files: playwright-agent-query-*.md with detailed tool usage
+ *
+ * @needs service Node.js and network access, for `npx` to fetch and start `@playwright/mcp`, and a configured
+ *   provider
  */
 
 object PlaywrightExample {
   private val logger = LoggerFactory.getLogger(getClass)
+
+  // A pinned package, so what npx runs is the version you reviewed. The server starts with the allowlisted
+  // environment only (PATH, HOME, ...): none of this application's API keys reach it (#3070). Pass `env` for a
+  // variable it needs.
+  private val playwrightServer = MCPServerConfig.stdio(
+    name = "playwright-mcp-server",
+    command = Seq("npx", "@playwright/mcp@0.0.86"),
+    timeout = 60.seconds
+  )
 
   private def logNoToolsError(): Unit =
     logger.error("""
@@ -40,14 +53,14 @@ object PlaywrightExample {
         |  3. Node.js or npx not properly installed
         |""".stripMargin)
 
-  private def logToolsInfo(tools: Seq[ToolFunction[?, ?]]): Unit = {
+  private def logToolsInfo(tools: Seq[ToolFunction[?]]): Unit = {
     logger.info("📦 Available Playwright tools ({} total):", tools.size)
     tools.zipWithIndex.foreach { case (tool, index) =>
       logger.info("   {}. {}: {}", index + 1, tool.name, tool.description)
     }
   }
 
-  private def checkForTools(mcpRegistry: MCPToolRegistry): Either[String, Seq[ToolFunction[?, ?]]] = {
+  private def checkForTools(mcpRegistry: MCPToolRegistry): Either[String, Seq[ToolFunction[?]]] = {
     val allTools = mcpRegistry.getAllTools
     val result   = Either.cond(allTools.nonEmpty, allTools, "No tools available from Playwright MCP server")
     result.bimap(_ => logNoToolsError(), tools => logToolsInfo(tools))
@@ -69,7 +82,7 @@ object PlaywrightExample {
 
     val result = for {
       client <- validatePrerequisites()
-      mcpRegistry = MCPToolRegistry()
+      mcpRegistry = new MCPToolRegistry(Seq(playwrightServer))
       _ <- checkForTools(mcpRegistry)
       _ <- runQueries(client, mcpRegistry)
       _ <- closeMCPClient(mcpRegistry)

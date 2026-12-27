@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import com.anthropic.core.ObjectMappers
 import org.llm4s.llmconnect.config.AnthropicConfig
 import org.llm4s.toolapi.{ Schema, ToolBuilder, ToolFunction }
@@ -30,9 +33,9 @@ class AnthropicClientSanitizationTest extends AnyFlatSpec with Matchers {
 
   private val client = new AnthropicClient(
     AnthropicConfig(
-      apiKey = "test-api-key",
-      model = "claude-3-haiku-20240307",
-      baseUrl = "https://api.anthropic.com",
+      apiKey = Secret("test-api-key"),
+      model = ModelName("claude-3-haiku-20240307"),
+      baseUrl = BaseUrl("https://api.anthropic.com"),
       contextWindow = 32768,
       reserveCompletion = 8192
     )
@@ -46,19 +49,19 @@ class AnthropicClientSanitizationTest extends AnyFlatSpec with Matchers {
     name: String,
     description: String,
     schema: org.llm4s.toolapi.ObjectSchema[Map[String, Any]]
-  ): Result[ToolFunction[Map[String, Any], String]] =
-    ToolBuilder[Map[String, Any], String](name, description, schema)
+  ): Result[ToolFunction[String]] =
+    ToolBuilder[String](name, description, schema)
       .withHandler(_ => Right("result"))
-      .buildSafe()
+      .build()
 
   /**
    * Convert via the real client method and return the input-schema as JSON string
    *  using the same Jackson mapper the client uses internally.
    */
-  private def schemaJsonOf(toolResult: Result[ToolFunction[Map[String, Any], String]]): String =
+  private def schemaJsonOf(toolResult: Result[ToolFunction[String]]): String =
     toolResult match {
       case Right(tool) =>
-        val sdkTool = client.convertToolToAnthropicTool(tool)
+        val sdkTool = client.convertToolToAnthropicTool(tool).fold(e => fail(e.message), identity)
         ObjectMappers.jsonMapper().writeValueAsString(sdkTool.inputSchema())
       case Left(err) => fail(s"makeTool failed: ${err.message}")
     }
@@ -135,7 +138,7 @@ class AnthropicClientSanitizationTest extends AnyFlatSpec with Matchers {
 
     makeTool("my_tool", "My description", schema) match {
       case Right(tool) =>
-        val sdkTool = client.convertToolToAnthropicTool(tool)
+        val sdkTool = client.convertToolToAnthropicTool(tool).fold(e => fail(e.message), identity)
         sdkTool.name() shouldBe "my_tool"
         sdkTool.description() shouldBe java.util.Optional.of("My description")
       case Left(err) => fail(s"makeTool failed: ${err.message}")

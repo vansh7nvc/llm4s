@@ -1,5 +1,7 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.graph.GraphTestSupport.*
 import org.llm4s.error.ValidationError
 import org.llm4s.types.Result
@@ -13,7 +15,7 @@ import scala.concurrent.duration.*
 import scala.concurrent.{ Await, ExecutionContext, Future }
 import scala.jdk.CollectionConverters.*
 
-class EventDispatchSpec extends AnyFlatSpec with Matchers with EitherValues {
+class EventDispatchSpec extends AnyFlatSpec with TestTimeLimit with Matchers with EitherValues {
 
   private val thread = ThreadId("dispatch")
 
@@ -57,17 +59,45 @@ class EventDispatchSpec extends AnyFlatSpec with Matchers with EitherValues {
    * handed to the dispatcher's queue rather than replayed.
    */
   final private class Watched(val underlying: InMemoryCheckpointer = InMemoryCheckpointer()) extends Checkpointer {
-    private val reads                              = new AtomicInteger()
-    val switching                                  = new CountDownLatch(1)
-    def commit(threadId: ThreadId, commit: Commit) = underlying.commit(threadId, commit)
-    def latest(threadId: ThreadId)                 = underlying.latest(threadId)
+    private val reads                                                          = new AtomicInteger()
+    val switching                                                              = new CountDownLatch(1)
+    def commit(threadId: ThreadId, commit: Commit)                             = underlying.commit(threadId, commit)
+    def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+    def renew(
+      threadId: ThreadId,
+      token: org.llm4s.agent.graph.FencingToken,
+      ttl: scala.concurrent.duration.FiniteDuration
+    ) =
+      underlying.renew(threadId, token, ttl)
+    def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+    def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+    def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
     def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int): Result[Vector[EventRecord]] = {
       if reads.incrementAndGet() == 2 then switching.countDown()
       underlying.eventsAfter(threadId, afterSeq, limit)
     }
     def compactEvents(threadId: ThreadId, beforeSeq: Long) = underlying.compactEvents(threadId, beforeSeq)
-    def deleteThread(threadId: ThreadId)                   = underlying.deleteThread(threadId)
-    def awaitSwitch(): Unit                                = switching.await(5, TimeUnit.SECONDS) shouldBe true
+    def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+      underlying.deleteThread(threadId, token, fence)
+    def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+    def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+    def incompleteThreads(
+      tenantId: Option[org.llm4s.agent.graph.TenantId],
+      after: Option[org.llm4s.agent.graph.ThreadCursor],
+      limit: Int
+    ) = underlying.incompleteThreads(tenantId, after, limit)
+    def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+      underlying.latestOfRuns(threadId, runIds)
+    def sweep(
+      policy: org.llm4s.agent.graph.SweepPolicy,
+      after: Option[org.llm4s.agent.graph.ThreadId],
+      guard: org.llm4s.agent.graph.SweepGuard
+    ) =
+      underlying.sweep(policy, after, guard)
+    def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+    def checkpoint(threadId: ThreadId, checkpointId: String)            = underlying.checkpoint(threadId, checkpointId)
+    def prune(threadId: ThreadId, policy: RetentionPolicy)              = underlying.prune(threadId, policy)
+    def awaitSwitch(): Unit = switching.await(5, TimeUnit.SECONDS) shouldBe true
   }
 
   /** A chain of `steps` nodes n0 -> n1 -> ..., each running `body(index, context)` once. */
@@ -162,11 +192,11 @@ class EventDispatchSpec extends AnyFlatSpec with Matchers with EitherValues {
       .subscribe(thread, capacity = 4) { event =>
         collector.listener(event)
         event match {
-          case StreamEvent.Live(_, _, _, _, _, _, payload) if payload("kind").str == "burst" =>
+          case StreamEvent.Live(live) if live.payload("kind").str == "burst" =>
             if blocked.compareAndSet(false, true) then burstDone.await(10, TimeUnit.SECONDS): Unit
-          case StreamEvent.Live(_, _, _, _, _, _, payload) =>
-            lastTick.set(payload("i").num.toInt)
-            tickSignal.put(payload("i").num.toInt)
+          case StreamEvent.Live(live) =>
+            lastTick.set(live.payload("i").num.toInt)
+            tickSignal.put(live.payload("i").num.toInt)
           case _: StreamEvent.LiveGap => sawGap.set(true)
           case _                      => ()
         }
@@ -194,7 +224,7 @@ class EventDispatchSpec extends AnyFlatSpec with Matchers with EitherValues {
 
     val received = collector.untilRunEnds()
     received.collect { case d: StreamEvent.Disconnected => d } shouldBe empty
-    val lives = received.collect { case l: StreamEvent.Live => l.payload }
+    val lives = received.collect { case StreamEvent.Live(l) => l.payload }
     val burst = lives.filter(_("kind").str == "burst").map(_("i").num.toInt)
     val ticks = lives.count(_("kind").str == "tick")
     val gaps  = received.collect { case StreamEvent.LiveGap(d) => d }
@@ -205,7 +235,7 @@ class EventDispatchSpec extends AnyFlatSpec with Matchers with EitherValues {
     (burst.size + ticks + gaps.sum) shouldBe (50 + ticksSent.get)
     // the gap marker precedes the next accepted event
     received.indexWhere(_.isInstanceOf[StreamEvent.LiveGap]) should be > received.indexWhere {
-      case StreamEvent.Live(_, _, _, _, _, _, p) => p("kind").str == "burst"; case _ => false
+      case StreamEvent.Live(live) => live.payload("kind").str == "burst"; case _ => false
     }
   }
 
@@ -279,8 +309,8 @@ class EventDispatchSpec extends AnyFlatSpec with Matchers with EitherValues {
       case other                  => fail(s"expected RunStarted, got $other")
     }
     received.drop(3) match {
-      case Vector(StreamEvent.Live(_, _, _, _, _, _, payload), gap, disconnected) =>
-        payload("i").num.toInt shouldBe 1
+      case Vector(StreamEvent.Live(live), gap, disconnected) =>
+        live.payload("i").num.toInt shouldBe 1
         gap shouldBe StreamEvent.LiveGap(2) // 1 delivered + 2 reported = 3 sent
         disconnected shouldBe StreamEvent.Disconnected(3L, DisconnectReason.Lagging)
       case other => fail(s"expected the first live event, a gap and the disconnect, got $other")
@@ -358,10 +388,31 @@ class EventDispatchSpec extends AnyFlatSpec with Matchers with EitherValues {
     release.countDown()
 
     val received = collector.untilRunEnds()
-    received.collect { case StreamEvent.Live(_, _, _, _, _, _, p) => p("i").num.toInt } shouldBe Vector(1, 2, 3)
+    received.collect { case StreamEvent.Live(live) => live.payload("i").num.toInt } shouldBe Vector(1, 2, 3)
     received.collect { case StreamEvent.Durable(r) => r.event }.collect { case RunEvent.Custom(_, _, p) =>
       p("i").num.toInt
     } shouldBe Vector(1, 2, 3)
+  }
+
+  it should "deliver no progress a node sends after its run has released the thread, though it kept its context (#1737)" in {
+    val store   = InMemoryCheckpointer()
+    val runtime = GraphRuntime(store)
+    val kept    = new java.util.concurrent.atomic.AtomicReference[RunContext]()
+    val graph = chain(1) { (_, context) =>
+      kept.compareAndSet(null, context): Unit
+      context.progress("during", 1, ujson.Null)
+    }
+    runtime.start(thread, graph, "first").awaited.value.completed
+    // joins while the thread is idle: the hub has no hand-over mark for it
+    val collector = Collector()
+    val sub       = runtime.subscribe(thread, afterSeq = 0L)(collector.listener).value
+    // the first run's node, outliving its run, sends progress before the next run's claim
+    kept.get.progress("late", 1, ujson.Null)
+    runtime.start(thread, graph, "second").awaited.value.completed
+    val received = collector.untilRunEnds(runs = 2)
+    received.collect { case StreamEvent.Live(l) => l.name } shouldBe Vector("during")
+    durableSeqs(received) shouldBe (1L to store.eventsAfter(thread, 0L, 1000).value.size.toLong).toVector
+    sub.cancel()
   }
 
   it should "disconnect a listener that throws, without delivering anything after" in {
@@ -421,12 +472,40 @@ class EventDispatchSpec extends AnyFlatSpec with Matchers with EitherValues {
   it should "end with ReplayFailed when the store cannot replay" in {
     val error = ValidationError("store", "unreadable")
     val failing = new Checkpointer {
-      private val store                              = InMemoryCheckpointer()
-      def commit(threadId: ThreadId, commit: Commit) = store.commit(threadId, commit)
-      def latest(threadId: ThreadId)                 = store.latest(threadId)
+      private val store                                                          = InMemoryCheckpointer()
+      def commit(threadId: ThreadId, commit: Commit)                             = store.commit(threadId, commit)
+      def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = store.claim(threadId, request)
+      def renew(
+        threadId: ThreadId,
+        token: org.llm4s.agent.graph.FencingToken,
+        ttl: scala.concurrent.duration.FiniteDuration
+      ) =
+        store.renew(threadId, token, ttl)
+      def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = store.release(threadId, token)
+      def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = store.effect(threadId, key)
+      def latest(threadId: ThreadId)                                             = store.latest(threadId)
       def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int): Result[Vector[EventRecord]] = Left(error)
       def compactEvents(threadId: ThreadId, beforeSeq: Long) = store.compactEvents(threadId, beforeSeq)
-      def deleteThread(threadId: ThreadId)                   = store.deleteThread(threadId)
+      def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+        store.deleteThread(threadId, token, fence)
+      def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = store.children(parent, after, limit)
+      def threads(query: org.llm4s.agent.graph.ThreadQuery)               = store.threads(query)
+      def incompleteThreads(
+        tenantId: Option[org.llm4s.agent.graph.TenantId],
+        after: Option[org.llm4s.agent.graph.ThreadCursor],
+        limit: Int
+      ) = store.incompleteThreads(tenantId, after, limit)
+      def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+        store.latestOfRuns(threadId, runIds)
+      def sweep(
+        policy: org.llm4s.agent.graph.SweepPolicy,
+        after: Option[org.llm4s.agent.graph.ThreadId],
+        guard: org.llm4s.agent.graph.SweepGuard
+      ) =
+        store.sweep(policy, after, guard)
+      def history(threadId: ThreadId, before: Option[String], limit: Int) = store.history(threadId, before, limit)
+      def checkpoint(threadId: ThreadId, checkpointId: String)            = store.checkpoint(threadId, checkpointId)
+      def prune(threadId: ThreadId, policy: RetentionPolicy)              = store.prune(threadId, policy)
     }
     val runtime   = GraphRuntime(failing)
     val collector = Collector()

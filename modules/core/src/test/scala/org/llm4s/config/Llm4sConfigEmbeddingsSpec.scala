@@ -3,9 +3,6 @@ package org.llm4s.config
 // scalafix:off DisableSyntax.NoConfigFactory
 import com.typesafe.config.ConfigFactory
 // scalafix:on DisableSyntax.NoConfigFactory
-import org.llm4s.llmconnect.config.LocalEmbeddingModels
-import org.llm4s.llmconnect.config.EmbeddingProviderConfig
-import pureconfig.ConfigSource
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -34,19 +31,18 @@ class Llm4sConfigEmbeddingsSpec extends AnyWordSpec with Matchers {
   "Llm4sConfig.embeddings" should {
     "load embeddings config via llm4s.*" in {
       val props = Map(
-        "llm4s.embeddings.provider"                 -> "fixtureembedding",
+        "llm4s.embeddings.model"                    -> "fixtureembedding/fixture-embed-large",
         "llm4s.embeddings.fixtureembedding.baseUrl" -> "https://embeddings.example.test",
-        "llm4s.embeddings.fixtureembedding.model"   -> "fixture-embed-large",
         "llm4s.embeddings.fixtureembedding.apiKey"  -> "vk-test"
       )
       withProps(props) {
-        val (provider, cfg): (String, EmbeddingProviderConfig) =
+        val cfg =
           Llm4sConfig.embeddings().fold(err => fail(err.toString), identity)
 
-        provider shouldBe "fixtureembedding"
-        cfg.baseUrl shouldBe "https://embeddings.example.test"
-        cfg.model shouldBe "fixture-embed-large"
-        cfg.apiKey shouldBe "vk-test"
+        cfg.providerId.asString shouldBe "fixtureembedding"
+        cfg.baseUrl.asUrl shouldBe "https://embeddings.example.test"
+        cfg.model.asString shouldBe "fixture-embed-large"
+        cfg.apiKey.map(_.reveal) shouldBe Some("vk-test")
       }
     }
 
@@ -59,28 +55,23 @@ class Llm4sConfigEmbeddingsSpec extends AnyWordSpec with Matchers {
         // No explicit baseUrl - should use default
       )
       withProps(props) {
-        val (provider, cfg): (String, EmbeddingProviderConfig) =
+        val cfg =
           Llm4sConfig.embeddings().fold(err => fail(err.toString), identity)
 
-        provider shouldBe "fixtureembedding"
-        cfg.model shouldBe "fixture-embed-small"
-        cfg.baseUrl shouldBe "https://fixtureembedding.invalid/v1" // Default base URL
-        cfg.apiKey shouldBe "vk-test"
+        cfg.providerId.asString shouldBe "fixtureembedding"
+        cfg.model.asString shouldBe "fixture-embed-small"
+        cfg.baseUrl.asUrl shouldBe "https://fixtureembedding.invalid/v1" // Default base URL
+        cfg.apiKey.map(_.reveal) shouldBe Some("vk-test")
       }
     }
 
-    "prefer unified model format over legacy provider" in {
-      val props = Map(
-        "llm4s.embeddings.model"                   -> "fixtureembedding/fixture-embed-large", // Takes precedence
-        "llm4s.embeddings.provider"                -> "openai",                               // Should be ignored
-        "llm4s.embeddings.fixtureembedding.apiKey" -> "vk-test"
-      )
-      withProps(props) {
-        val (provider, cfg): (String, EmbeddingProviderConfig) =
-          Llm4sConfig.embeddings().fold(err => fail(err.toString), identity)
+    "fail, naming EMBEDDING_MODEL, when only the removed llm4s.embeddings.provider is set" in {
+      withProps(Map("llm4s.embeddings.provider" -> "fixtureembedding")) {
+        val message = Llm4sConfig.embeddings().left.toOption.getOrElse(fail("Expected a failure")).message
 
-        provider shouldBe "fixtureembedding" // Unified format wins
-        cfg.model shouldBe "fixture-embed-large"
+        message should include("llm4s.embeddings.provider ('fixtureembedding') is no longer read")
+        message should include("EMBEDDING_MODEL (llm4s.embeddings.model)")
+        message should include("fixtureembedding/<model>")
       }
     }
 
@@ -107,32 +98,15 @@ class Llm4sConfigEmbeddingsSpec extends AnyWordSpec with Matchers {
     }
   }
 
-  "Llm4sConfig.localEmbeddingModels" should {
-    "load local model names via llm4s.*" in {
-      val props = Map(
-        "llm4s.embeddings.localModels.imageModel" -> "custom-image-model",
-        "llm4s.embeddings.localModels.audioModel" -> "custom-audio-model",
-        "llm4s.embeddings.localModels.videoModel" -> "custom-video-model",
-      )
-      withProps(props) {
-        val localModels: LocalEmbeddingModels =
-          Llm4sConfig.localEmbeddingModels().fold(err => fail(err.toString), identity)
-
-        localModels.imageModel shouldBe "custom-image-model"
-        localModels.audioModel shouldBe "custom-audio-model"
-        localModels.videoModel shouldBe "custom-video-model"
+  "core's reference.conf" should {
+    "bind none of the embeddings sample's settings, which moved to modules/samples (#2265)" in {
+      val embeddings = ConfigFactory
+        .parseResources(getClass.getClassLoader, "reference.conf")
+        .resolve()
+        .getConfig("llm4s.embeddings")
+      Seq("inputPath", "inputPaths", "query", "chunking", "ui", "experimentalStubs", "localModels").foreach { key =>
+        withClue(key)(embeddings.hasPath(key) shouldBe false)
       }
-    }
-
-    "have defaults declared in reference.conf" in {
-      val referenceConf = ConfigFactory.parseResources("reference.conf")
-      val source        = ConfigSource.fromConfig(referenceConf)
-      val localModels: LocalEmbeddingModels =
-        org.llm4s.config.EmbeddingsConfigLoader.loadLocalModels(source).fold(err => fail(err.toString), identity)
-
-      localModels.imageModel shouldBe "openclip-vit-b32"
-      localModels.audioModel shouldBe "wav2vec2-base"
-      localModels.videoModel shouldBe "timesformer-base"
     }
   }
 }

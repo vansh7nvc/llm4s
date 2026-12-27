@@ -1,8 +1,11 @@
 package org.llm4s.llmconnect.provider
 
-import org.llm4s.llmconnect.config.{ DeepSeekConfig, OpenAICompatibleConfig }
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
+import org.llm4s.llmconnect.config.{ DeepSeekConfig, OpenAICompatibleConfig, ProviderTimeouts }
 import org.llm4s.llmconnect.model.{ Completion, TokenUsage }
-import org.llm4s.llmconnect.{ ProviderExchange, ProviderExchangeLogging, ProviderExchangeSink }
+import org.llm4s.llmconnect.{ LlmClientOptions, ProviderExchange, ProviderExchangeLogging, ProviderExchangeSink }
 import org.llm4s.llmconnect.model.{ CompletionOptions, Conversation, UserMessage }
 import org.llm4s.model.ModelRegistryService
 import org.llm4s.testkit.LocalProviderTestServer._
@@ -13,6 +16,8 @@ import org.scalatest.matchers.should.Matchers
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
+import scala.util.Using
 
 /**
  * Token usage on a streamed completion (#1132).
@@ -27,7 +32,9 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
   private given ModelRegistryService = org.llm4s.model.ModelRegistryTestSupport.defaultService()
 
   private val client = new OpenAICompatibleClient(
-    OpenAICompatibleClient.settings(OpenAICompatibleConfig("gpt-4o-mini", "http://localhost:1/v1", None)),
+    OpenAICompatibleClient.settings(
+      OpenAICompatibleConfig(ModelName("gpt-4o-mini"), BaseUrl("http://localhost:1/v1"), None)
+    ),
     OpenAICompatibleDialect.Standard
   )
 
@@ -54,7 +61,7 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
 
     completion.content shouldBe "Hello"
     completion.usage shouldBe Some(TokenUsage(10, 5, 15))
-    completion.estimatedCost shouldBe CostEstimator.estimate("gpt-4o-mini", TokenUsage(10, 5, 15))
+    completion.estimatedCost shouldBe CostEstimator.estimate(ModelName("gpt-4o-mini"), TokenUsage(10, 5, 15))
   }
 
   it should "report usage sent on an event of its own, with no choices" in {
@@ -88,8 +95,23 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
     completion.usage shouldBe None
   }
 
+  it should "read the standard reasoning tokens on the generic dialect and take them out of completion_tokens" in {
+    // a Groq gpt-oss usage block (2026-11): completion 64 holds the 46 reasoning tokens
+    val usage =
+      ""","usage":{"prompt_tokens":81,"completion_tokens":64,"total_tokens":145,""" +
+        """"completion_tokens_details":{"reasoning_tokens":46}}"""
+
+    client
+      .consumeStream(200, stream(delta("ok", "\"stop\"", usage)), new StringBuilder, _ => ())
+      .value
+      .usage shouldBe Some(TokenUsage(81, 18, 145, Some(46)))
+  }
+
   it should "carry the dialect's reasoning tokens" in {
-    val deepSeek = new DeepSeekClient(DeepSeekConfig("k", "deepseek-reasoner", "http://localhost:1", 128000, 8192))
+    val deepSeek =
+      new DeepSeekClient(
+        DeepSeekConfig(Secret("k"), ModelName("deepseek-reasoner"), BaseUrl("http://localhost:1"), 128000, 8192)
+      )
     val usage =
       ""","usage":{"prompt_tokens":4,"completion_tokens":9,"total_tokens":13,""" +
         """"completion_tokens_details":{"reasoning_tokens":6}}"""
@@ -97,7 +119,7 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
     deepSeek
       .consumeStream(200, stream(delta("ok", "\"stop\"", usage)), new StringBuilder, _ => ())
       .value
-      .usage shouldBe Some(TokenUsage(4, 9, 13, Some(6)))
+      .usage shouldBe Some(TokenUsage(4, 3, 13, Some(6)))
   }
 
   it should "reach the caller of streamComplete, with one exchange recorded" in {
@@ -107,14 +129,34 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
 
     withServer("/chat/completions")(exchange => sendSseResponse(exchange, openAISseBody(Seq("a", "b")))) { baseUrl =>
       val c = OpenAICompatibleClient(
-        OpenAICompatibleConfig("m", baseUrl, None),
-        exchangeLogging = ProviderExchangeLogging.enabled(sink)
+        OpenAICompatibleConfig(ModelName("m"), BaseUrl(baseUrl), None),
+        LlmClientOptions(exchangeLogging = ProviderExchangeLogging.Enabled(sink))
       ).value
-      c.streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions(), _ => ()).value.usage shouldBe Some(
+      c.streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions())(_ => ()).value.usage shouldBe Some(
         TokenUsage(10, 5, 15)
       )
     }
     recorded should have size 1
+  }
+
+  it should "return usage sent between finish_reason and [DONE] at once when the server holds the stream open" in {
+    val body =
+      Seq(
+        s"data: ${delta("hi", "\"stop\"")}",
+        """data: {"id":"s","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}""",
+        "data: [DONE]"
+      ).mkString("", "\n\n", "\n\n")
+    withServer("/chat/completions")(streamThenHold(_, body)) { baseUrl =>
+      val config = OpenAICompatibleConfig(ModelName("m"), BaseUrl(baseUrl), None)
+        .withTimeouts(ProviderTimeouts.default.withStream(1.second))
+      val completion = Using
+        .resource(OpenAICompatibleClient(config).value)(
+          _.streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions())(_ => ())
+        )
+        .value
+      completion.content shouldBe "hi"
+      completion.usage shouldBe Some(TokenUsage(3, 2, 5))
+    }
   }
 
   // ==========================================================================
@@ -130,10 +172,10 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
       sendSseResponse(exchange, sse)
     } { baseUrl =>
       val c = new OpenAICompatibleClient(
-        OpenAICompatibleClient.settings(OpenAICompatibleConfig("gpt-4o-mini", baseUrl, None)),
+        OpenAICompatibleClient.settings(OpenAICompatibleConfig(ModelName("gpt-4o-mini"), BaseUrl(baseUrl), None)),
         dialect
       )
-      completion = Some(c.streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions(), _ => ()).value)
+      completion = Some(c.streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions())(_ => ()).value)
     }
     (sent, completion.get)
   }
@@ -164,7 +206,7 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
 
   "a non-streaming request" should "never carry stream_options" in {
     val c = new OpenAICompatibleClient(
-      OpenAICompatibleClient.settings(OpenAICompatibleConfig("m", "http://localhost:1/v1", None)),
+      OpenAICompatibleClient.settings(OpenAICompatibleConfig(ModelName("m"), BaseUrl("http://localhost:1/v1"), None)),
       OpenAICompatibleDialect.Standard
     )
     c.createRequestBody(Conversation(Seq(UserMessage("hi"))), CompletionOptions())
@@ -189,7 +231,7 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
   }
 
   it should "follow the generic provider's streamUsage setting, on by default" in {
-    OpenAICompatibleConfig.fromValues("m", "http://localhost:1/v1").value.streamUsage shouldBe true
+    OpenAICompatibleConfig.fromValues(ModelName("m"), BaseUrl("http://localhost:1/v1")).value.streamUsage shouldBe true
     OpenAICompatibleDialect.standard(streamUsage = false).streamUsageOption shouldBe false
 
     var sent: ujson.Value = ujson.Null
@@ -197,9 +239,9 @@ class OpenAICompatibleStreamedUsageSpec extends AnyFlatSpec with Matchers with E
       sent = ujson.read(new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8))
       sendSseResponse(exchange, openAISseBody(Seq("a")))
     } { baseUrl =>
-      val config = OpenAICompatibleConfig.fromValues("m", baseUrl, streamUsage = false).value
+      val config = OpenAICompatibleConfig.fromValues(ModelName("m"), BaseUrl(baseUrl), streamUsage = false).value
       OpenAICompatibleClient(config).value
-        .streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions(), _ => ())
+        .streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions())(_ => ())
         .value
     }
     sent.obj.contains("stream_options") shouldBe false

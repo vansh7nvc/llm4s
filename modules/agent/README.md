@@ -30,7 +30,8 @@ val result = for {
   given ModelRegistryService = registryService
   client      <- LLMConnect.getClient(providerCfg)
   weatherTool <- WeatherTool.toolSafe
-  agent       <- Agent.builder("weather", client).withTools(new ToolRegistry(Seq(weatherTool))).build()
+  registry <- ToolRegistry.of(Seq(weatherTool))
+  agent       <- Agent.builder("weather", client).withTools(registry).build()
   r           <- agent.run("What's the weather like in Paris?")
 } yield r.answer.getOrElse(s"Run ended: ${r.status}")
 
@@ -41,12 +42,17 @@ result.fold(err => println(s"Error: ${err.formatted}"), println)
 
 | Package | Contains |
 |---|---|
-| `org.llm4s.agent` | `Agent`, `AgentBuilder` (`Agent.builder(id, client)`), `AgentResult`, `AgentStatus` (`Completed`, `Blocked`, `StepLimitReached`, `Suspended`), `AgentRun` (a started, cancellable turn), `Handoff` for multi-agent handoffs |
+| `org.llm4s.agent` | `Agent`, `AgentBuilder` (`Agent.builder(id, client)`), `AgentResult`, `AgentStatus` (`Completed`, `Blocked`, `StepLimitReached`, `TokenLimitReached`, `Suspended`), `AgentRun` (a started, cancellable turn), `Handoff` for multi-agent handoffs |
 | `org.llm4s.agent.graph` | `GraphBuilder`, `CompiledGraph`, `GraphRuntime`, `RunConfig`, `ThreadId`, `Checkpointer`/`InMemoryCheckpointer` - the graph runtime agents run on, with checkpointed, resumable threads |
-| `org.llm4s.agent.graph.middleware` | `AgentMiddleware`, `GuardrailMiddleware` (attach guardrails with `withMiddleware`), `ApprovalMiddleware`, `ContextWindowMiddleware` |
+| `org.llm4s.agent.graph.middleware` | `AgentMiddleware`, `GuardrailMiddleware` (attach guardrails with `withInputGuardrails` / `withOutputGuardrails`, or this middleware to choose their position), `ApprovalMiddleware`, `ContextWindowMiddleware` |
 | `org.llm4s.agent.guardrails` | `Guardrail`, `InputGuardrail`, `OutputGuardrail`, `CompositeGuardrail`, `LLMGuardrail`; built-in guardrails in `guardrails.builtin` (`LengthCheck`, `ProfanityFilter`, `JSONValidator`, `PIIDetector`, `PIIMasker`, `SecretLeakGuardrail`, `PromptInjectionDetector`, and others) and RAG guardrails in `guardrails.rag` |
 | `org.llm4s.agent.events` | `AgentEvents` - the run events (`TextDelta`, `ToolCallStarted`, `ToolExecuted`, `HandedOff`, ...) received with `agent.stream(threadId, query)(listener)` |
 | `org.llm4s.assistant` | `AssistantAgent`, `SessionManager`, `SessionState` - an interactive console assistant built on `Agent` |
+
+Only a small core is `@Stable` at 1.0: `Agent`, `AgentBuilder`, `AgentResult`, `AgentStatus`, `AgentRun`, `Handoff`,
+the run ids, `RunConfig` and its settings, the guardrail traits and four validators. The rest - the graph runtime,
+checkpointers, events and streaming, middleware, human review, delegation - is `@Experimental`; see
+[API Stability](../../docs/reference/api-stability.md#tiers-in-the-code).
 
 ## Learn more
 

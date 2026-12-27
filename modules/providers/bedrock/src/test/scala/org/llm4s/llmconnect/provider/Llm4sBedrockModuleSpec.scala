@@ -1,7 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.security.Secret
 import org.llm4s.config.BedrockConfigKeys.*
-import org.llm4s.config.ProvidersConfigModel.NamedProviderConfig
+import org.llm4s.config.NamedProviderConfig
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.config.{ BedrockConfig, BedrockCredentials }
 import org.llm4s.llmconnect.provider.BedrockTestSupport.*
@@ -71,6 +72,10 @@ class Llm4sBedrockModuleSpec extends AnyWordSpec with Matchers with ProviderModu
       assertRefusesForeignConfig(BedrockProvider)
     }
 
+    "declare that its SDK ignores a supplied HTTP client (#2341)" in {
+      BedrockProvider.features.customHttpClient shouldBe false
+    }
+
     "bind no vendor API key, so its credential round trip is vacuous but must still pass" in {
       BedrockProvider.configSpec.apiKeyEnv shouldBe empty
       assertCredentialBindings(BedrockProvider, extraFields = """region = "us-east-1"""")
@@ -111,7 +116,7 @@ class Llm4sBedrockModuleSpec extends AnyWordSpec with Matchers with ProviderModu
       val config = load(
         """region = "us-east-1", accessKeyId = "AKIDEXAMPLE", secretAccessKey = "secret", sessionToken = "tok""""
       ).toOption.value.asInstanceOf[BedrockConfig]
-      config.credentials shouldBe Some(BedrockCredentials("AKIDEXAMPLE", "secret", Some("tok")))
+      config.credentials shouldBe Some(BedrockCredentials(Secret("AKIDEXAMPLE"), Secret("secret"), Some(Secret("tok"))))
     }
 
     "carry the endpoint override from baseUrl and the profile" in {
@@ -139,8 +144,12 @@ class Llm4sBedrockModuleSpec extends AnyWordSpec with Matchers with ProviderModu
 
   "a client built by the bedrock descriptor" should {
 
-    "actually stream, not silently fall back to complete()" in {
-      withServer("/")(sendEventStream(_, textStream("Hi", "!")))(url => assertStreams(clientAt(url)))
+    "report how each reply ended, on complete and on a stream alike, and really stream (RFC 0009)" in {
+      assertModelCallContract(BedrockContractFixtures.replies)(clientAt)
+    }
+
+    "say that validate() checks nothing: it has no validation request (#2830)" in {
+      assertValidationUnsupported(clientAt("http://localhost:1"))
     }
 
     "return CancelledError when a call is interrupted" in {
@@ -151,6 +160,23 @@ class Llm4sBedrockModuleSpec extends AnyWordSpec with Matchers with ProviderModu
       withServer("/")(streamFramesThenHold(_, Seq(textDelta("first")))) { url =>
         assertCancelsStreamWhenInterrupted(clientAt(url))
       }
+    }
+
+    "send the content parts Converse takes and refuse the rest before sending" in {
+      import org.llm4s.testkit.ContentPartCase.*
+      // the contract's URLs are https, which Converse cannot fetch; s3:// is in BedrockContentPartsSpec
+      // a provider's 400 or 413 - a vendor limit llm4s leaves to it - is a typed error with its message
+      assertProviderRejectionIsTyped { (exchange, status, message) =>
+        exchange.getResponseHeaders.add("x-amzn-ErrorType", "ValidationException")
+        sendJsonResponse(exchange, status, ujson.Obj("message" -> message).render())
+      }(clientAt)
+      assertContentParts("bedrock", sendJsonResponse(_, 200, converseResponse("ok")))(
+        UserImageInline,
+        UserPdfInline,
+        UserTextDocumentInline,
+        ToolImageInline,
+        ToolPdfInline
+      )(clientAt)
     }
 
     "complete a request" in {

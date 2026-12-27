@@ -28,7 +28,6 @@ import org.llm4s.error.ProcessingError
 import org.llm4s.error.ValidationError
 import org.llm4s.javaapi.AgentStream
 import org.llm4s.javaapi.Answer
-import org.llm4s.javaapi.JLlmClient
 import org.llm4s.javaapi.StreamEvents
 import org.llm4s.agent.events.AgentEvents
 import org.llm4s.toolapi.ToolRegistry
@@ -51,6 +50,7 @@ import scala.util.Either
 import scala.util.Left
 import scala.util.Right
 import java.time.Clock
+import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -87,17 +87,17 @@ class AgentKtStreamTest {
             onChunk: Function1<StreamedChunk, BoxedUnit>,
         ): Either<LLMError, Completion> = onStream { onChunk.apply(it) }
 
-        override fun getContextWindow(): Int = 4096
-        override fun getReserveCompletion(): Int = 256
+        override fun contextWindow(): Int = 4096
+        override fun reserveCompletion(): Int = 256
     }
 
     private fun completion(text: String): Either<LLMError, Completion> =
         Right(
             Completion.apply(
-                "id", 0L, text, "m", AssistantMessage.apply(text),
-                scala.jdk.javaapi.CollectionConverters.asScala(listOf<ToolCall>()).toList(),
+                "id", Instant.EPOCH, "m", AssistantMessage.apply(text),
                 Option.empty(), Option.empty(),
                 scala.jdk.javaapi.CollectionConverters.asScala(listOf<Citation>()).toList(),
+                Completion.`apply$default$8`(), Completion.`apply$default$9`(), Completion.`apply$default$10`(),
             ),
         )
 
@@ -141,10 +141,10 @@ class AgentKtStreamTest {
                 } else {
                     Right(
                         Completion.apply(
-                            "id", 0L, "recovered", "m", AssistantMessage.apply("recovered"),
-                            scala.jdk.javaapi.CollectionConverters.asScala(listOf<ToolCall>()).toList(),
+                            "id", Instant.EPOCH, "m", AssistantMessage.apply("recovered"),
                             Option.empty(), Option.empty(),
                             scala.jdk.javaapi.CollectionConverters.asScala(listOf<Citation>()).toList(),
+                            Completion.`apply$default$8`(), Completion.`apply$default$9`(), Completion.`apply$default$10`(),
                         ),
                     )
                 }
@@ -178,7 +178,7 @@ class AgentKtStreamTest {
     @Test
     fun `an agent created with streaming streams text deltas, one without does not`() = runBlocking {
         val model = Scripted({ onChunk -> onChunk(StreamedChunk.apply("c", Option.apply("he"), Option.empty(), Option.empty(), Option.empty())); completion("hello") })
-        val client = LLMClientKt(JLlmClient(model))
+        val client = LLMClientKt(org.llm4s.javaapi.Llm4s.wrapClient(model))
         suspend fun deltas(agent: AgentKt, threadId: String): List<String> =
             agent.stream(threadId, "hi").toList().mapNotNull { item ->
                 (item as? AgentStreamItem.Event)?.let { StreamEvents.decode(AgentEvents.TextDelta(), it.event).orElse(null)?.text() }

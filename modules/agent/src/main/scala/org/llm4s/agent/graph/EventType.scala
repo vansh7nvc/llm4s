@@ -1,5 +1,6 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.annotation.Experimental
 import org.slf4j.LoggerFactory
 import upickle.default.ReadWriter
 
@@ -19,8 +20,13 @@ import scala.util.Try
  * }}}
  *
  * `unapply` is `None` for another name or version, for a kernel event, and for a payload that does
- * not decode (logged at DEBUG), so a listener never throws on an event it does not know.
+ * not decode (logged at DEBUG), so a listener never throws on an event it does not know. A JSON `null` does not
+ * decode either, unless `A` has a value for it, as `Option` does.
+ *
+ * To take any JSON, use `ujson.Value`, not one of its cases such as `ujson.Obj`: upickle reads any JSON as one of
+ * those, a `null` too, without checking, and a listener would throw on it.
  */
+@Experimental
 final class EventType[A] private (val name: String, val version: Int, codec: ReadWriter[A]):
 
   def encode(value: A): ujson.Value = upickle.default.writeJs(value)(using codec)
@@ -31,7 +37,10 @@ final class EventType[A] private (val name: String, val version: Int, codec: Rea
         EventType.logger.debug(s"Event '$name' v$version did not decode: ${e.getMessage}")
         None
       ,
-      Some(_)
+      // upickle reads a JSON null as a null, of most types
+      value =>
+        if value == null then EventType.logger.debug(s"Event '$name' v$version did not decode: its payload is null")
+        Option(value)
     )
 
   /** A durable event: committed with the task, delivered after the commit, replayed later. */
@@ -45,11 +54,12 @@ final class EventType[A] private (val name: String, val version: Int, codec: Rea
       record.event match
         case RunEvent.Custom(n, v, payload) if n == name && v == version => decode(payload)
         case _                                                           => None
-    case StreamEvent.Live(_, _, _, _, n, v, payload) if n == name && v == version => decode(payload)
-    case _                                                                        => None
+    case StreamEvent.Live(live) if live.name == name && live.version == version => decode(live.payload)
+    case _                                                                      => None
 
   override def toString: String = s"EventType($name, v$version)"
 
+@Experimental
 object EventType:
   private val logger    = LoggerFactory.getLogger(classOf[EventType[?]])
   private val ValidName = "[a-z0-9_.]{1,64}".r

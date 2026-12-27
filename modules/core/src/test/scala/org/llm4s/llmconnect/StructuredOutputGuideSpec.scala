@@ -64,9 +64,9 @@ class StructuredOutputGuideSpec extends AnyWordSpec with Matchers with EitherVal
         Conversation(Seq(UserMessage(text))),
         CompletionOptions().withResponseFormat(format)
       )
-      // No fence or prose recovery on this path: the reply has to be bare JSON.
+      json = JsonReply.extract(completion.content) // strips a code fence or prose, as completeStructured does
       invoice <- scala.util
-        .Try(upickle.default.read[Invoice](completion.content))
+        .Try(upickle.default.read[Invoice](json))
         .toEither
         .left
         .map(e => ValidationError("invoice", e.getMessage))
@@ -127,6 +127,18 @@ class StructuredOutputGuideSpec extends AnyWordSpec with Matchers with EitherVal
       extractInvoice(new SimpleMock(prose), "x").value shouldBe expected
     }
 
+    "find the JSON in a prose-wrapped reply through JsonReply, as completeStructured does (section 3)" in {
+      val reply =
+        "Sure! Here it is: {\"vendor\":\"Acme Supplies Ltd\",\"amount\":1250.0,\"currency\":\"GBP\"} Anything else?"
+
+      JsonReply.extract(reply) shouldBe invoiceJson
+      JsonReply.parse(reply).value shouldBe ujson.read(invoiceJson)
+      val noJson = JsonReply.parse("I'm sorry, I can't help with that.").left.value
+      noJson shouldBe a[ValidationError]
+      noJson.asInstanceOf[ValidationError].field shouldBe "output"
+      extractInvoice(new SimpleMock(reply), "x").value shouldBe Invoice("Acme Supplies Ltd", 1250.0, "GBP")
+    }
+
     "send the schema as a JsonSchema format, with every property required (section 4)" in {
       val client = new RecordingMock(invoiceJson)
       extractInvoice(client, "x").isRight shouldBe true
@@ -157,7 +169,7 @@ class StructuredOutputGuideSpec extends AnyWordSpec with Matchers with EitherVal
         .isRight shouldBe true
 
       val seen = client.lastOptions.value
-      seen.temperature shouldBe 0.0
+      seen.temperature shouldBe Some(0.0)
       seen.maxTokens shouldBe Some(256)
       seen.responseFormat shouldBe Some(ResponseFormat.JsonSchema(invoiceSchema.toJsonSchema(strict = true)))
 
@@ -174,8 +186,19 @@ class StructuredOutputGuideSpec extends AnyWordSpec with Matchers with EitherVal
       js.strict shouldBe false
       js.schema("required").arr.map(_.str).toSet shouldBe Set("vendor", "amount", "currency")
 
-      // ... and on that path a fenced reply is not recovered.
-      withCustomFormat(new SimpleMock("```json\n" + invoiceJson + "\n```"), "x").isLeft shouldBe true
+      // ... and on that path a fenced or prose-wrapped reply is recovered too.
+      val expected = Invoice("Acme Supplies Ltd", 1250.0, "GBP")
+      withCustomFormat(new SimpleMock("```json\n" + invoiceJson + "\n```"), "x").value shouldBe expected
+      withCustomFormat(
+        new SimpleMock(s"Here is the invoice: $invoiceJson. Anything else?"),
+        "x"
+      ).value shouldBe expected
+    }
+
+    "still report a reply with no JSON in it on that path (section 6)" in {
+      val error = withCustomFormat(new SimpleMock("I'm sorry, I can't help with that."), "x").left.value
+      error shouldBe a[ValidationError]
+      error.asInstanceOf[ValidationError].field shouldBe "invoice"
     }
   }
 
@@ -224,8 +247,8 @@ class StructuredOutputGuideSpec extends AnyWordSpec with Matchers with EitherVal
     "not be retried by the reliability rule, because a ValidationError is not recoverable (section 7)" in {
       val error = extractInvoice(new SimpleMock("nope"), "x").left.value
 
-      error shouldBe a[org.llm4s.error.NonRecoverableError]
-      org.llm4s.reliability.RetryPolicy.isTransient(error) shouldBe false
+      error.isRetryable shouldBe false
+      org.llm4s.reliability.RetryPolicy.exponentialBackoff().isRetryable(error) shouldBe false
     }
 
     "succeed on a second try when the first reply was unusable (section 7)" in {

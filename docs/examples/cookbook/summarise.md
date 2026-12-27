@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Summarise a long document
+description: "Summarise a document longer than the context window in Scala: cut it into parts, summarise each, then summarise the summaries (map-reduce)."
+search_title: "Summarise long documents with an LLM in Scala"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 3
+type: recipe
 ---
 
 # Summarise a long document
@@ -21,7 +24,8 @@ part is summarised on its own (map), and the part summaries, in document order, 
 ## The program
 
 The whole program, [`SummariseRecipe.scala`](https://github.com/llm4s/llm4s/blob/main/modules/samples/src/main/scala/org/llm4s/samples/cookbook/SummariseRecipe.scala). `script` is the stand-in for a model that answers without a
-network or a key; `demo` runs the recipe and returns what to print.
+network or a key; `demo` runs the recipe and returns what to print. `traverse` is cats-core's, which `llm4s-core` does
+not bring: declare `"org.typelevel" %% "cats-core"` in a build without `llm4s-agent`.
 
 ```scala
 package org.llm4s.samples.cookbook
@@ -100,7 +104,7 @@ sbt "samples/runMain org.llm4s.samples.cookbook.SummariseRecipe"          # scri
 sbt "samples/runMain org.llm4s.samples.cookbook.SummariseRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 

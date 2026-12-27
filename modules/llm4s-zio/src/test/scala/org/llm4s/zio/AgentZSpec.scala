@@ -1,5 +1,6 @@
 package org.llm4s.zio
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.agent.AgentStatus
 import org.llm4s.agent.testkit.Fixtures
 import org.llm4s.error.SimpleError
@@ -7,34 +8,35 @@ import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.{ AssistantMessage, Completion, CompletionOptions, Conversation, StreamedChunk }
 import org.llm4s.types.Result
 import zio.ZIO
+import zio.durationInt
 import zio.test.*
+import java.time.Instant
 
 object AgentZSpec extends ZIOSpecDefault {
 
   private def completion(text: String) = Completion(
     id = "test-id",
-    created = 0L,
-    content = text,
-    model = "test-model",
-    message = AssistantMessage(contentOpt = Some(text))
+    created = Instant.EPOCH,
+    model = ModelName("test-model"),
+    message = AssistantMessage(text = Some(text))
   )
 
   private def successClient(text: String): LLMClient = new LLMClient {
     def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
       Right(completion(text))
-    def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+    def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
       Right(completion(text))
-    def getContextWindow(): Int     = 4096
-    def getReserveCompletion(): Int = 256
+    def contextWindow: Int     = 4096
+    def reserveCompletion: Int = 256
   }
 
   private val failingClient: LLMClient = new LLMClient {
     def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
       Left(SimpleError("agent-fail"))
-    def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+    def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
       Left(SimpleError("agent-fail"))
-    def getContextWindow(): Int     = 4096
-    def getReserveCompletion(): Int = 256
+    def contextWindow: Int     = 4096
+    def reserveCompletion: Int = 256
   }
 
   val spec = suite("AgentZ")(
@@ -78,10 +80,10 @@ object AgentZSpec extends ZIOSpecDefault {
       val client: LLMClient = new LLMClient {
         def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
           if (calls.getAndIncrement() == 0) Right(completion("4")) else Left(SimpleError("agent-fail"))
-        def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+        def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
           complete(c, o)
-        def getContextWindow(): Int     = 4096
-        def getReserveCompletion(): Int = 256
+        def contextWindow: Int     = 4096
+        def reserveCompletion: Int = 256
       }
       val agent = AgentZ(Fixtures.agentOf(client)())
       for {
@@ -89,5 +91,5 @@ object AgentZSpec extends ZIOSpecDefault {
         err <- agent.continueConversation(s1, "Follow-up").flip
       } yield assertTrue(Fixtures.causeOf(err) == SimpleError("agent-fail"))
     }
-  )
+  ) @@ TestAspect.timeout(120.seconds)
 }

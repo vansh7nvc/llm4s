@@ -1,5 +1,6 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.agent.Agent
 import org.llm4s.error.ProcessingError
 import org.llm4s.llmconnect.LLMClient
@@ -14,6 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import java.time.Instant
 
 /**
  * A stream or a late subscription to a run that ends without a terminal durable event still ends -
@@ -27,14 +29,12 @@ class RunScopeEndSpec extends AnyFlatSpec with Matchers with Eventually:
 
   private object Answering extends LLMClient:
     override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
-      Right(Completion("answer", 0L, "hi", "test-model", AssistantMessage("hi")))
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+      Right(Completion("answer", Instant.EPOCH, ModelName("test-model"), AssistantMessage("hi")))
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
 
   /**
    * A store that refuses (`Left`) or throws on the first `failing` commits carrying a `RunCompleted`,
@@ -48,12 +48,40 @@ class RunScopeEndSpec extends AnyFlatSpec with Matchers with Eventually:
         underlying.commit(threadId, commit)
       else if throws then throw new IllegalStateException("store down")
       else Left(ProcessingError("store", "store down"))
-    def latest(threadId: ThreadId): Result[Option[StoredCheckpoint]] = underlying.latest(threadId)
+    def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+    def renew(
+      threadId: ThreadId,
+      token: org.llm4s.agent.graph.FencingToken,
+      ttl: scala.concurrent.duration.FiniteDuration
+    ) =
+      underlying.renew(threadId, token, ttl)
+    def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+    def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+    def latest(threadId: ThreadId): Result[Option[StoredCheckpoint]]           = underlying.latest(threadId)
     def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int): Result[Vector[EventRecord]] =
       underlying.eventsAfter(threadId, afterSeq, limit)
     def compactEvents(threadId: ThreadId, beforeSeq: Long): Result[Unit] =
       underlying.compactEvents(threadId, beforeSeq)
-    def deleteThread(threadId: ThreadId): Result[Unit] = underlying.deleteThread(threadId)
+    def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]): Result[Unit] =
+      underlying.deleteThread(threadId, token, fence)
+    def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+    def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+    def incompleteThreads(
+      tenantId: Option[org.llm4s.agent.graph.TenantId],
+      after: Option[org.llm4s.agent.graph.ThreadCursor],
+      limit: Int
+    ) = underlying.incompleteThreads(tenantId, after, limit)
+    def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+      underlying.latestOfRuns(threadId, runIds)
+    def sweep(
+      policy: org.llm4s.agent.graph.SweepPolicy,
+      after: Option[org.llm4s.agent.graph.ThreadId],
+      guard: org.llm4s.agent.graph.SweepGuard
+    ) =
+      underlying.sweep(policy, after, guard)
+    def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+    def checkpoint(threadId: ThreadId, checkpointId: String)            = underlying.checkpoint(threadId, checkpointId)
+    def prune(threadId: ThreadId, policy: RetentionPolicy)              = underlying.prune(threadId, policy)
 
   private def agentOn(runtime: GraphRuntime): Agent =
     Agent.builder("assistant", Answering).withRuntime(runtime).build().fold(e => fail(e.message), identity)
@@ -89,7 +117,7 @@ class RunScopeEndSpec extends AnyFlatSpec with Matchers with Eventually:
         // await drained the stream's scope: it has ended, and left the live set, already
         runtime.liveSubscriptions(threadId) shouldBe 0
         durable(events).map(_.event).exists(RunScopeEndSpec.terminal) shouldBe false
-        durable(events).headOption.map(_.event) shouldBe Some(RunEvent.RunStarted(None, None))
+        durable(events).headOption.map(_.event) shouldBe Some(RunEvent.RunStarted(RunStartedDetails(None, None)))
         durable(events) shouldBe stored(store, threadId, run.runId)
       }
 
@@ -106,7 +134,7 @@ class RunScopeEndSpec extends AnyFlatSpec with Matchers with Eventually:
         run.await().isLeft shouldBe true
         runtime.liveSubscriptions(threadId) shouldBe 0
         durable(events) shouldBe stored(store, threadId, run.runId)
-        durable(events).headOption.map(_.event) shouldBe Some(RunEvent.RunStarted(None, None))
+        durable(events).headOption.map(_.event) shouldBe Some(RunEvent.RunStarted(RunStartedDetails(None, None)))
       }
 
     s"AgentRun.await, when the store $how the run's terminal commit" should

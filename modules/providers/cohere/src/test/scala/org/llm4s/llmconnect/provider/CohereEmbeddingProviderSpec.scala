@@ -1,11 +1,22 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ModelName, ProviderId }
+import org.llm4s.llmconnect.spi.EmbeddingBuildContext
+import org.llm4s.security.Secret
 import org.llm4s.error.{ CancelledError, NetworkError, RateLimitError }
-import org.llm4s.http.{ HttpResponse, Llm4sHttpClient, MockHttpClient, MultipartPart }
+import org.llm4s.http.{
+  HttpBody,
+  HttpMethod,
+  HttpRequest,
+  HttpResponse,
+  Llm4sHttpClient,
+  MockHttpClient,
+  StreamingHttpResponse
+}
 import org.llm4s.llmconnect.config.{ EmbeddingModelConfig, EmbeddingProviderConfig }
-import org.llm4s.llmconnect.model.{ EmbeddingError, EmbeddingRequest, EmbeddingUsage }
+import org.llm4s.llmconnect.model.{ EmbeddingRequest, EmbeddingUsage }
+import org.llm4s.error.EmbeddingError
 import org.llm4s.testkit.LocalProviderTestServer
-import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -25,11 +36,16 @@ import org.llm4s.testutil.EchoedCredentials
  */
 class CohereEmbeddingProviderSpec extends AnyFlatSpec with Matchers {
 
-  private val modelCfg  = EmbeddingModelConfig("embed-english-v3.0", 1024)
+  private val modelCfg  = EmbeddingModelConfig(ModelName("embed-english-v3.0"), 1024)
   private val secretKey = "cohere-SECRET-key-123"
 
   private def cfg(base: String = "http://cohere-test") =
-    EmbeddingProviderConfig(baseUrl = base, model = "embed-english-v3.0", apiKey = secretKey)
+    EmbeddingProviderConfig(
+      providerId = ProviderId("cohere"),
+      baseUrl = BaseUrl(base),
+      model = ModelName("embed-english-v3.0"),
+      apiKey = Some(Secret(secretKey))
+    )
 
   /** A v2 response: `embeddings` keyed by type, with the billed input tokens in `meta` when given. */
   private def body(vectors: Seq[Seq[Double]], billed: Option[Int] = None): String = {
@@ -50,35 +66,27 @@ class CohereEmbeddingProviderSpec extends AnyFlatSpec with Matchers {
     val bodies: mutable.Buffer[String] = mutable.Buffer.empty
     def textsOf(i: Int): Seq[String]   = read(bodies(i))("texts").arr.map(_.str).toSeq
 
-    private def fail[A]: Result[A] = Left(NetworkError("not a post", None, "http://cohere-test"))
-    def post(u: String, h: Map[String, String], b: String, t: FiniteDuration): Result[HttpResponse] = {
-      bodies += b
-      Right(respond(bodies.size - 1, textsOf(bodies.size - 1)))
-    }
-    def get(u: String, h: Map[String, String], p: Map[String, String], t: FiniteDuration)          = fail
-    def postBytes(u: String, h: Map[String, String], d: Array[Byte], t: FiniteDuration)            = fail
-    def postMultipart(u: String, h: Map[String, String], p: Seq[MultipartPart], t: FiniteDuration) = fail
-    def put(u: String, h: Map[String, String], b: String, t: FiniteDuration)                       = fail
-    def delete(u: String, h: Map[String, String], t: FiniteDuration)                               = fail
-    def postRaw(u: String, h: Map[String, String], b: String, t: FiniteDuration)                   = fail
-    def postStream(u: String, h: Map[String, String], b: String, t: FiniteDuration)                = fail
+    def send(request: HttpRequest): Result[StreamingHttpResponse] =
+      postedText(request).map { b =>
+        bodies += b
+        respond(bodies.size - 1, textsOf(bodies.size - 1)).toStreaming
+      }
   }
 
   /** Answers the nth POST with `script(n)`, which may also throw. Everything else fails. */
   private class ScriptedPost(script: Int => Result[HttpResponse]) extends Llm4sHttpClient {
     val calls = new java.util.concurrent.atomic.AtomicInteger(0)
 
-    private def fail[A]: Result[A] = Left(NetworkError("not a post", None, "http://cohere-test"))
-    def post(u: String, h: Map[String, String], b: String, t: FiniteDuration): Result[HttpResponse] =
-      script(calls.getAndIncrement())
-    def get(u: String, h: Map[String, String], p: Map[String, String], t: FiniteDuration)          = fail
-    def postBytes(u: String, h: Map[String, String], d: Array[Byte], t: FiniteDuration)            = fail
-    def postMultipart(u: String, h: Map[String, String], p: Seq[MultipartPart], t: FiniteDuration) = fail
-    def put(u: String, h: Map[String, String], b: String, t: FiniteDuration)                       = fail
-    def delete(u: String, h: Map[String, String], t: FiniteDuration)                               = fail
-    def postRaw(u: String, h: Map[String, String], b: String, t: FiniteDuration)                   = fail
-    def postStream(u: String, h: Map[String, String], b: String, t: FiniteDuration)                = fail
+    def send(request: HttpRequest): Result[StreamingHttpResponse] =
+      postedText(request).flatMap(_ => script(calls.getAndIncrement())).map(_.toStreaming)
   }
+
+  /** The text a POST sends; any other request fails. */
+  private def postedText(request: HttpRequest): Result[String] =
+    (request.method, request.body) match {
+      case (HttpMethod.Post, HttpBody.Text(text)) => Right(text)
+      case _                                      => Left(NetworkError("not a post", None, "http://cohere-test"))
+    }
 
   /** One distinguishable vector per text: `[n]` for the text "tn", so order is checkable. */
   private def vectorsFor(texts: Seq[String]): Seq[Seq[Double]] = texts.map(t => Seq(t.drop(1).toDouble))
@@ -118,7 +126,7 @@ class CohereEmbeddingProviderSpec extends AnyFlatSpec with Matchers {
     val named = new MockHttpClient(ok(Seq(Seq(1.0))))
     CohereEmbeddingProvider
       .forTest(cfg(), named)
-      .embed(EmbeddingRequest(Seq("a"), EmbeddingModelConfig("embed-english-v3.0-search_query", 1024)))
+      .embed(EmbeddingRequest(Seq("a"), EmbeddingModelConfig(ModelName("embed-english-v3.0-search_query"), 1024)))
     // the model name is passed through untouched, and says nothing about the type
     read(named.lastBody.get)("model").str shouldBe "embed-english-v3.0-search_query"
     read(named.lastBody.get)("input_type").str shouldBe "search_document"
@@ -314,8 +322,22 @@ class CohereEmbeddingProviderSpec extends AnyFlatSpec with Matchers {
     embed(new MockHttpClient(limited), Seq("a")).left.toOption.get match {
       case e: RateLimitError =>
         e.retryAfter shouldBe Some(30.seconds)
-        e.provider shouldBe "cohere"
+        e.provider shouldBe ProviderId("cohere")
       case other => fail(s"expected a RateLimitError, got $other")
+    }
+  }
+
+  it should "carry no delay, and not throw, when Retry-After is longer than a FiniteDuration holds (#4041)" in {
+    // 9223372036 seconds is the longest a FiniteDuration holds; one more, and `.seconds` threw out of embed
+    embed(new MockHttpClient(HttpResponse(429, "slow down", Map("retry-after" -> Seq("9223372036")))), Seq("a")) match {
+      case Left(e: RateLimitError) => e.retryAfter shouldBe Some(9223372036L.seconds)
+      case other                   => fail(s"expected a RateLimitError, got $other")
+    }
+    Seq("9223372037", "99999999999", Long.MaxValue.toString).foreach { v =>
+      embed(new MockHttpClient(HttpResponse(429, "slow down", Map("retry-after" -> Seq(v)))), Seq("a")) match {
+        case Left(e: RateLimitError) => withClue(v)(e.retryAfter shouldBe None)
+        case other                   => fail(s"expected a RateLimitError, got $other")
+      }
     }
   }
 
@@ -338,12 +360,9 @@ class CohereEmbeddingProviderSpec extends AnyFlatSpec with Matchers {
     authErr.message should startWith("Authentication failed")
     (authErr.message should not).include(secretKey)
 
-    val failing = new RecordingHttp((_, _) => HttpResponse(200, "", Map.empty)) {
-      override def post(u: String, h: Map[String, String], b: String, t: FiniteDuration): Result[HttpResponse] =
-        Left(NetworkError("connect timed out", None, "http://cohere-test/v2/embed"))
-    }
-    val err = embed(failing, Seq("a")).left.toOption.get
-    err.message should startWith("HTTP request failed")
+    val failing = new ScriptedPost(_ => Left(NetworkError("connect timed out", None, "http://cohere-test/v2/embed")))
+    val err     = embed(failing, Seq("a")).left.toOption.get
+    err shouldBe a[NetworkError]
     (err.toString should not).include(secretKey)
     (err.message should not).include(secretKey)
   }
@@ -397,15 +416,14 @@ class CohereEmbeddingProviderSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "return a transport error when nothing listens" in {
+  it should "return the HTTP client's NetworkError when nothing listens, so it reads as a network failure (#1781)" in {
     val err = CohereEmbeddingProvider
       .fromConfig(cfg("http://localhost:1"))
       .embed(EmbeddingRequest(Seq("hi"), modelCfg))
       .left
       .toOption
       .get
-    err.code shouldBe None
-    err.message should startWith("HTTP request failed")
+    err shouldBe a[NetworkError]
     (err.message should not).include(secretKey)
   }
 
@@ -444,12 +462,17 @@ class CohereEmbeddingProviderSpec extends AnyFlatSpec with Matchers {
     http.calls.get shouldBe 2 // the first batch answered, the second was cancelled, the third was never sent
   }
 
-  it should "still report a failed request that was not a cancellation as one" in {
+  it should "still report a failed request that was not a cancellation as one: a network failure or timeout as itself" in {
     Thread.interrupted(): Unit
-    val http = new ScriptedPost(_ => Left(NetworkError("connection reset", None, "http://cohere-test")))
+    val reset = NetworkError("connection reset", None, "http://cohere-test")
+    embed(new ScriptedPost(_ => Left(reset)), Seq("t1")).left.toOption.get shouldBe reset
+    val late = org.llm4s.error.TimeoutError("POST cohere: request timed out", 1.second, "http.POST")
+    embed(new ScriptedPost(_ => Left(late)), Seq("t1")).left.toOption.get shouldBe late
 
-    val err = embed(http, Seq("t1")).left.toOption.get
-
+    val err = embed(
+      new ScriptedPost(_ => Left(org.llm4s.error.ValidationError("request", "bad URL"))),
+      Seq("t1")
+    ).left.toOption.get
     err shouldBe a[EmbeddingError]
     err.message should startWith("HTTP request failed")
   }
@@ -458,14 +481,14 @@ class CohereEmbeddingProviderSpec extends AnyFlatSpec with Matchers {
     CohereEmbeddingProvider.id shouldBe ProviderId("cohere")
     CohereEmbeddingProvider.configSpec.defaultBaseUrl shouldBe Some("https://api.cohere.com")
     CohereEmbeddingProvider.configSpec.requiresApiKey shouldBe true
-    CohereEmbeddingProvider.dimensionsOf("embed-v4.0") shouldBe Some(1536)
-    CohereEmbeddingProvider.dimensionsOf("embed-english-light-v3.0") shouldBe Some(384)
-    CohereEmbeddingProvider.dimensionsOf("not-a-model") shouldBe None
+    CohereEmbeddingProvider.dimensionsOf(ModelName("embed-v4.0")) shouldBe Some(1536)
+    CohereEmbeddingProvider.dimensionsOf(ModelName("embed-english-light-v3.0")) shouldBe Some(384)
+    CohereEmbeddingProvider.dimensionsOf(ModelName("not-a-model")) shouldBe None
     CohereEmbeddingProvider.modelDimensions.values.foreach(_ should be > 0)
   }
 
   it should "build a provider for the SPI" in {
-    CohereEmbeddingProvider.build(cfg()).isRight shouldBe true
+    CohereEmbeddingProvider.build(cfg(), EmbeddingBuildContext()).isRight shouldBe true
   }
 
   "an error body" should "be redacted before it reaches the error or the log, whatever the status (#1674)" in {

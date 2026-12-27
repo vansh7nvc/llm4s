@@ -10,11 +10,13 @@ import org.springframework.boot.autoconfigure.condition.{
   ConditionalOnProperty
 }
 import org.springframework.context.annotation.{ Bean, Configuration }
+import org.springframework.core.env.ConfigurableEnvironment
 
 import java.util.concurrent.ExecutorService
 
 @AutoConfiguration(after = Array(classOf[Llm4sAutoConfiguration]))
 @Configuration
+// Spring Boot 3's HealthIndicator; on Spring Boot 4, LlmBoot4ActuatorAutoConfiguration registers the indicator.
 @ConditionalOnClass(name = Array("org.springframework.boot.actuate.health.HealthIndicator"))
 @ConditionalOnBean(Array(classOf[JLlmClient]))
 // The same switch as Llm4sAutoConfiguration: llm4s.enabled=false turns the whole starter off. Without
@@ -28,10 +30,8 @@ class LlmActuatorAutoConfiguration {
   def llmHealthIndicator(
     client: JLlmClient,
     properties: Llm4sProperties,
-    @Qualifier(Llm4sExecutors.BeanName) executor: ExecutorService
-  ): LlmHealthIndicator = {
-    require(properties.health.probeTimeout.toNanos > 0, "llm4s.health.probe-timeout must be positive")
-    require(!properties.health.probeTtl.isNegative, "llm4s.health.probe-ttl must not be negative")
-    new LlmHealthIndicator(client, HealthSettings.from(properties), executor)
-  }
+    @Qualifier(Llm4sExecutors.BeanName) executor: ExecutorService,
+    environment: ConfigurableEnvironment
+  ): LlmHealthIndicator =
+    new LlmHealthIndicator(client, HealthSettings.checked(properties, environment), executor)
 }

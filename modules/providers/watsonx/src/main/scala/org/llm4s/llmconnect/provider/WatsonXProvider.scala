@@ -1,9 +1,16 @@
 package org.llm4s.llmconnect.provider
 
-import org.llm4s.config.ProvidersConfigModel.NamedProviderConfig
+import org.llm4s.config.NamedProviderConfig
 import org.llm4s.llmconnect.config.{ ContextWindowResolver, ProviderConfig, WatsonXConfig }
-import org.llm4s.llmconnect.spi.{ ProviderConfigKey, ProviderConfigSpec, ProviderDescriptor }
-import org.llm4s.llmconnect.{ LLMClient, LlmClientOptions }
+import org.llm4s.llmconnect.spi.{
+  ProviderBuildContext,
+  ProviderConfigContext,
+  ProviderConfigKey,
+  ProviderConfigSpec,
+  ProviderDescriptor,
+  ProviderFeatures
+}
+import org.llm4s.llmconnect.LLMClient
 import org.llm4s.model.ModelRegistryService
 import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
@@ -11,12 +18,10 @@ import org.llm4s.types.Result
 /**
  * Registration for IBM watsonx.ai.
  *
- * '''Beta - built on deprecated endpoints.''' IBM's February 2026 release notes
- * (https://www.ibm.com/docs/en/software-hub/5.3.x?topic=new-watsonxai) deprecate the watsonx.ai
- * "Infer text" and "Infer text event stream" endpoints (`/ml/v1/text/generation` and
- * `/generation_stream`) this module uses; IBM points to the chat API. This module has never been run
- * against the live service (no watsonx account), its API is not frozen, and tools are unsupported
- * because of the endpoint. Migration to the chat API: https://github.com/llm4s/llm4s/issues/1314.
+ * '''Beta - never run against the live service.''' The client calls the watsonx.ai chat API
+ * (`/ml/v1/text/chat` and `/ml/v1/text/chat_stream`), with tool calling; its request and response
+ * shapes are cross-checked against IBM's own open-source clients but have not been checked against a
+ * real account (https://github.com/llm4s/llm4s/issues/1314). The module's API is not frozen.
  *
  * A section names the model and the `projectId` (or `spaceId`) inference runs in, and takes the
  * IBM Cloud API key as `apiKey` - or from `llm4s.credentials.watsonx.apiKey`, which
@@ -25,12 +30,16 @@ import org.llm4s.types.Result
  * {{{
  * watsonx-main {
  *   provider  = "watsonx"
- *   model     = "ibm/granite-13b-instruct-v2"
+ *   model     = "ibm/granite-4-h-small"
  *   projectId = ${?WATSONX_PROJECT_ID}
  * }
  * }}}
  */
 object WatsonXProvider extends ProviderDescriptor:
+
+  /** Sends its requests through `LlmClientOptions.httpClient` when one is supplied (#2341). */
+  override def features: ProviderFeatures = ProviderFeatures.default.withCustomHttpClient(true)
+
   val id: ProviderId = ProviderId("watsonx")
 
   /** The key naming the watsonx project. */
@@ -67,14 +76,13 @@ object WatsonXProvider extends ProviderDescriptor:
     )
   )
 
-  def buildConfig(providerName: String, section: NamedProviderConfig)(using
-    ContextWindowResolver
-  ): Result[ProviderConfig] =
+  def buildConfig(section: NamedProviderConfig, context: ProviderConfigContext): Result[ProviderConfig] =
+    given ContextWindowResolver = context.contextWindows
     for
-      apiKey  <- ProviderDescriptor.requireApiKey(providerName, section)
-      baseUrl <- ProviderDescriptor.resolveBaseUrl(providerName, section, configSpec)
+      apiKey  <- ProviderDescriptor.requireApiKey(context.providerName, section)
+      baseUrl <- ProviderDescriptor.resolveBaseUrl(context.providerName, section, configSpec)
       config <- WatsonXConfig.fromValues(
-        modelName = section.model.asString,
+        modelName = section.model,
         apiKey = apiKey,
         projectId = section.extra(ProjectIdKey),
         spaceId = section.extra(SpaceIdKey),
@@ -84,9 +92,8 @@ object WatsonXProvider extends ProviderDescriptor:
       )
     yield config
 
-  def buildClient(config: ProviderConfig, options: LlmClientOptions)(using
-    ModelRegistryService
-  ): Result[LLMClient] =
+  def build(config: ProviderConfig, context: ProviderBuildContext): Result[LLMClient] =
+    given ModelRegistryService = context.modelRegistry
     ProviderDescriptor
       .expectConfig[WatsonXConfig](id, config)
-      .flatMap(WatsonXClient(_, options.metrics, options.exchangeLogging))
+      .flatMap(WatsonXClient(_, context.options))

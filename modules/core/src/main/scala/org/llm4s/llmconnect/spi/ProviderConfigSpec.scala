@@ -1,5 +1,6 @@
 package org.llm4s.llmconnect.spi
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
 import org.llm4s.annotation.Stable
 
 /**
@@ -7,9 +8,8 @@ import org.llm4s.annotation.Stable
  * `NamedProviderConfig` do not cover.
  *
  * Declaring the key is what makes it part of the section. The section validator
- * checks required keys, fills in defaults and resolves deprecated aliases before
- * the descriptor sees the section, and the descriptor reads the result from
- * `NamedProviderConfig.extras`. A key in a section that no descriptor declares
+ * checks required keys and fills in defaults before the descriptor sees the section,
+ * and the descriptor reads the result from `NamedProviderConfig.extras`. A key in a section that no descriptor declares
  * is reported as unknown and not passed on.
  *
  * Values are strings, as they are in HOCON; a descriptor that needs a number or a
@@ -26,26 +26,35 @@ import org.llm4s.annotation.Stable
  *                          Named sections read no variable by themselves, so the missing-key
  *                          message shows the binding that reads it - `key = ${?VAR}` - rather
  *                          than telling the user to set a variable nothing would read.
- * @param deprecatedAliases older names for this key. A section that sets an alias instead of
- *                          `name` still works, with a deprecation warning per alias used; one
- *                          that sets `name` and an alias, or two aliases, to different values is
- *                          an error. An alias may be any key the section could otherwise carry
- *                          as an extra - which is how a provider renames one (Vertex AI's
- *                          `endpoint` became `project`) - or one of the built-in fields in
- *                          [[ProviderConfigSpec.BuiltinAliasKeys]]. `provider`, `model` and
- *                          `headers` cannot be aliases, and a spec naming one fails validation.
  */
 @Stable
-final case class ProviderConfigKey(
+final case class ProviderConfigKey private (
   name: String,
   description: String,
-  required: Boolean = false,
-  default: Option[String] = None,
-  env: Option[String] = None,
-  deprecatedAliases: Seq[String] = Seq.empty
-)
+  required: Boolean,
+  default: Option[String],
+  env: Option[String]
+) {
+  def withName(name: String): ProviderConfigKey               = copy(name = name)
+  def withDescription(description: String): ProviderConfigKey = copy(description = description)
+  def withRequired(required: Boolean): ProviderConfigKey      = copy(required = required)
+  def withDefault(default: String): ProviderConfigKey         = copy(default = Some(default))
+  def withDefault(default: Option[String]): ProviderConfigKey = copy(default = default)
+  def withEnv(env: String): ProviderConfigKey                 = copy(env = Some(env))
+  def withEnv(env: Option[String]): ProviderConfigKey         = copy(env = env)
+}
 
 object ProviderConfigKey:
+
+  /** Creates a [[ProviderConfigKey]]. Named arguments are the supported way to construct one. */
+  def apply(
+    name: String,
+    description: String,
+    required: Boolean = false,
+    default: Option[String] = None,
+    env: Option[String] = None
+  ): ProviderConfigKey =
+    new ProviderConfigKey(name, description, required, default, env)
 
   /** A key the section must set. */
   def required(name: String, description: String): ProviderConfigKey =
@@ -106,6 +115,17 @@ object ProviderConfigKey:
  *                             the module's `reference.conf`, and the module's round-trip spec
  *                             proves the two agree. Empty when the module binds no variable; the
  *                             error then names `llm4s.credentials.<id>.apiKey` itself.
+ * @param authExtras           the keys this provider reads from a section's `auth` block besides the
+ *                             identity token (`identityTokenFile` / `identityToken`, which core reads
+ *                             itself). Non-empty means the provider supports workload-identity
+ *                             authentication, and a section with an `auth` block then needs no
+ *                             `apiKey`; required and default keys are validated as for `extras`.
+ * @param keylessWhen          the provider-specific key, and the values of it, that select an authentication
+ *                             needing no API key - Azure OpenAI's `authentication = "entra-id"` (#2274).
+ *                             A section that sets that value is validated without an `apiKey`, does not
+ *                             take the vendor's shared key, and may not set one of its own. The key must be
+ *                             one of `extras`; the value is compared ignoring case and surrounding blanks.
+ *                             `None`, the default, when every section of the provider needs a key.
  *
  * == The API key ==
  * A section's key is its own `apiKey` when it sets one, and otherwise the vendor's shared
@@ -117,24 +137,42 @@ object ProviderConfigKey:
 final case class ProviderConfigSpec private (
   requiresApiKey: Boolean,
   requiresBaseUrl: Boolean,
-  defaultBaseUrl: Option[String],
+  defaultBaseUrl: Option[BaseUrl],
   baseUrlExample: String,
   baseUrlEnv: Option[String],
   extras: Seq[ProviderConfigKey],
-  apiKeyEnv: Seq[String]
+  apiKeyEnv: Seq[String],
+  authExtras: Seq[ProviderConfigKey],
+  keylessWhen: Option[KeylessSetting]
 ):
   def withRequiresApiKey(requiresApiKey: Boolean): ProviderConfigSpec   = copy(requiresApiKey = requiresApiKey)
   def withRequiresBaseUrl(requiresBaseUrl: Boolean): ProviderConfigSpec = copy(requiresBaseUrl = requiresBaseUrl)
-  def withDefaultBaseUrl(defaultBaseUrl: String): ProviderConfigSpec    = copy(defaultBaseUrl = Some(defaultBaseUrl))
-  def withDefaultBaseUrl(defaultBaseUrl: Option[String]): ProviderConfigSpec = copy(defaultBaseUrl = defaultBaseUrl)
-  def withBaseUrlExample(baseUrlExample: String): ProviderConfigSpec         = copy(baseUrlExample = baseUrlExample)
-  def withBaseUrlEnv(baseUrlEnv: String): ProviderConfigSpec                 = copy(baseUrlEnv = Some(baseUrlEnv))
-  def withBaseUrlEnv(baseUrlEnv: Option[String]): ProviderConfigSpec         = copy(baseUrlEnv = baseUrlEnv)
-  def withExtras(extras: Seq[ProviderConfigKey]): ProviderConfigSpec         = copy(extras = extras)
-  def withApiKeyEnv(apiKeyEnv: Seq[String]): ProviderConfigSpec              = copy(apiKeyEnv = apiKeyEnv)
+  def withDefaultBaseUrl(defaultBaseUrl: BaseUrl): ProviderConfigSpec   = copy(defaultBaseUrl = Some(defaultBaseUrl))
+  def withDefaultBaseUrl(defaultBaseUrl: Option[BaseUrl]): ProviderConfigSpec = copy(defaultBaseUrl = defaultBaseUrl)
+  def withBaseUrlExample(baseUrlExample: String): ProviderConfigSpec          = copy(baseUrlExample = baseUrlExample)
+  def withBaseUrlEnv(baseUrlEnv: String): ProviderConfigSpec                  = copy(baseUrlEnv = Some(baseUrlEnv))
+  def withBaseUrlEnv(baseUrlEnv: Option[String]): ProviderConfigSpec          = copy(baseUrlEnv = baseUrlEnv)
+  def withExtras(extras: Seq[ProviderConfigKey]): ProviderConfigSpec          = copy(extras = extras)
+  def withApiKeyEnv(apiKeyEnv: Seq[String]): ProviderConfigSpec               = copy(apiKeyEnv = apiKeyEnv)
+  def withAuthExtras(authExtras: Seq[ProviderConfigKey]): ProviderConfigSpec  = copy(authExtras = authExtras)
+  def withKeylessWhen(keylessWhen: KeylessSetting): ProviderConfigSpec        = copy(keylessWhen = Some(keylessWhen))
+  def withKeylessWhen(key: String, value: String, others: String*): ProviderConfigSpec =
+    copy(keylessWhen = Some(KeylessSetting(key, value, others*)))
+  def withKeylessWhen(keylessWhen: Option[KeylessSetting]): ProviderConfigSpec =
+    copy(keylessWhen = keylessWhen)
 
   /** The declared provider-specific key called `name`, if any. */
   def extra(name: String): Option[ProviderConfigKey] = extras.find(_.name == name)
+
+  /** Whether a section for this provider may carry an `auth` block. */
+  private[llm4s] def supportsAuth: Boolean = authExtras.nonEmpty
+
+  /**
+   * Whether a section whose provider-specific keys are `extras` authenticates without an API key, by
+   * [[keylessWhen]]; the key's value as the section wrote it, before defaults.
+   */
+  private[llm4s] def isKeyless(extras: Map[String, String]): Boolean =
+    keylessWhen.exists(_.selectedBy(extras))
 
 object ProviderConfigSpec:
 
@@ -142,11 +180,13 @@ object ProviderConfigSpec:
   def apply(
     requiresApiKey: Boolean = false,
     requiresBaseUrl: Boolean = false,
-    defaultBaseUrl: Option[String] = None,
+    defaultBaseUrl: Option[BaseUrl] = None,
     baseUrlExample: String = "e.g. https://api.example.com/",
     baseUrlEnv: Option[String] = None,
     extras: Seq[ProviderConfigKey] = Seq.empty,
-    apiKeyEnv: Seq[String] = Seq.empty
+    apiKeyEnv: Seq[String] = Seq.empty,
+    authExtras: Seq[ProviderConfigKey] = Seq.empty,
+    keylessWhen: Option[KeylessSetting] = None
   ): ProviderConfigSpec =
     new ProviderConfigSpec(
       requiresApiKey,
@@ -155,7 +195,9 @@ object ProviderConfigSpec:
       baseUrlExample,
       baseUrlEnv,
       extras,
-      apiKeyEnv
+      apiKeyEnv,
+      authExtras,
+      keylessWhen
     )
 
   /**
@@ -166,14 +208,8 @@ object ProviderConfigSpec:
    * generic `openai-compatible` provider's `contextWindow` - is a [[ProviderConfigKey]] its
    * provider declares, not a built-in, and is unknown to every provider that does not declare it.
    */
-  val BuiltinKeys: Set[String] = Set("provider", "model", "baseUrl", "apiKey", "headers", "timeouts")
-
-  /**
-   * The built-in fields that can be a deprecated alias (`ProviderConfigKey.deprecatedAliases`):
-   * those with a string form. `provider` and `model` select and drive every provider, and
-   * `headers` is a map, so none of them can stand in for a provider-specific key.
-   */
-  val BuiltinAliasKeys: Set[String] = Set("baseUrl", "apiKey")
+  val BuiltinKeys: Set[String] =
+    Set("provider", "model", "baseUrl", "apiKey", "apiKeyFile", "headers", "timeouts", "auth", "http")
 
   /**
    * The common shape: an API key, and a base URL that defaults to the
@@ -182,5 +218,29 @@ object ProviderConfigSpec:
    * @param apiKeyEnv the variables the module binds to `llm4s.credentials.<id>.apiKey`; see
    *                  [[ProviderConfigSpec.apiKeyEnv]].
    */
-  def apiKeyAndDefaultBaseUrl(defaultBaseUrl: String, apiKeyEnv: Seq[String] = Seq.empty): ProviderConfigSpec =
+  def apiKeyAndDefaultBaseUrl(defaultBaseUrl: BaseUrl, apiKeyEnv: Seq[String] = Seq.empty): ProviderConfigSpec =
     ProviderConfigSpec(requiresApiKey = true, defaultBaseUrl = Some(defaultBaseUrl), apiKeyEnv = apiKeyEnv)
+
+/**
+ * The provider-specific setting that selects an authentication needing no API key (#2274): a key the provider
+ * declares in [[ProviderConfigSpec.extras]] and the values of it that do, such as Azure OpenAI's
+ * `authentication = "entra-id"`. A value is compared ignoring case and surrounding blanks.
+ *
+ * @param key    the declared key's name, e.g. `"authentication"`
+ * @param values the values of `key` that need no API key; never empty
+ */
+@Stable
+final case class KeylessSetting private (key: String, values: Seq[String]):
+
+  /** Whether a section whose provider-specific keys are `extras` sets one of [[values]]. */
+  private[llm4s] def selectedBy(extras: Map[String, String]): Boolean =
+    extras.get(key).exists(set => values.exists(_.trim.equalsIgnoreCase(set.trim)))
+
+  /** The setting as a section writes it, e.g. `authentication = "entra-id"`; several values are joined with "or". */
+  def describe: String = s"$key = ${values.map(value => s"\"$value\"").mkString(" or ")}"
+
+object KeylessSetting:
+
+  /** The setting `key`, keyless when it is `value` or one of `others`. */
+  def apply(key: String, value: String, others: String*): KeylessSetting =
+    new KeylessSetting(key, (value +: others).distinct)

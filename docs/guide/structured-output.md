@@ -1,8 +1,13 @@
 ---
 layout: page
 title: Structured Output
-parent: User Guide
-nav_order: 6
+description: "Get a typed value instead of free text with completeStructured: describe the type, set options and handle replies that do not comply."
+search_title: "Structured output from LLMs in Scala with LLM4S"
+parent: Calling Models
+nav_order: 106
+grand_parent: User Guide
+type: guide
+module: llm4s-core
 ---
 
 # Structured Output with completeStructured
@@ -61,7 +66,8 @@ sbt "samples/runMain org.llm4s.samples.basic.StructuredOutputExample"
 ```
 
 Use it for extraction, classification, routing and any step whose output a program, not a person, reads.
-Streaming is not part of it: `completeStructured` makes one non-streaming `complete` call.
+`completeStructured` makes one non-streaming `complete` call; to show the value while the model writes it, see
+[Streaming structured output](#10-streaming-structured-output).
 
 ## 2. Describing the type
 
@@ -81,11 +87,27 @@ schema and the case class in step by hand, and test the pair on a sample reply.
 
 The schema is a closed object: `additionalProperties` is `false` unless you pass `true` to `ObjectSchema`.
 
+`llm4s-schema-derivation` removes the need to keep the two in step: `client.completeStructuredOf[A](conversation)`
+derives the schema from `A` (`derives SchemaOf`); see [Derived Schemas](derived-schemas).
+
+### Sum types
+
+When the answer is one of several shapes ("refund this amount", "escalate to this team" or "reply with this
+text"), make `A` an enum or sealed trait whose cases have fields, deriving `SchemaOf` and `ReadWriter`, and call
+`completeStructuredOf[A]`. The derived schema is a JSON Schema `anyOf` of one object per case, each tagged with
+the discriminator uPickle writes (`"$type"`, or the trait's `@upickle.implicits.key`), so the reply reads back into
+the right case. Because OpenAI's strict mode refuses an `anyOf` at the root, the request asks for
+`{"value": <the case>}` and the reply is unwrapped before it is read; the caller only sees `A`. The request is a
+`ResponseFormat.JsonSchema` that core's `ObjectSchema` could not express, sent the same way to every provider
+(section 8). [Derived Schemas: Sum types](derived-schemas#sum-types) has the example, compiled, and the exact
+shape of the schema.
+
 ## 3. Fenced and prose-wrapped replies
 
 Models often wrap JSON in a markdown fence or write a sentence around it. Before parsing, the reply is
 normalised: a surrounding code fence is stripped, and if the rest is still not JSON, the first balanced
-`{...}` or `[...]` that parses as JSON is taken from it. Both of these give the same `Invoice`:
+`{...}` that parses as JSON is taken from it. An array in the text before it, such as the citation `[1]`, is passed
+over. Both of these give the same `Invoice`:
 
 ````text
 ```json
@@ -100,8 +122,23 @@ The recovery is bounded: it tries at most 16 places where a `{` or `[` starts, s
 that are not JSON is not searched forever. If it finds nothing, the trimmed text goes on to the parser, which
 reports the failure.
 
-That function, `LLMClient.extractJson`, is internal to llm4s (`private[llmconnect]`). You cannot call it, and
-code that calls `complete` and parses the reply itself gets no recovery (section 6).
+The routine is public: `org.llm4s.llmconnect.JsonReply`. `JsonReply.extract(reply)` returns the JSON text it
+finds (or the trimmed reply, when there is none), and `JsonReply.parse(reply)` reads that text as a `ujson.Value`,
+returning a `ValidationError` when the reply holds no JSON. They don't know that you expect an object, so they take the
+first `{...}` or `[...]`, a citation included:
+
+```scala
+import org.llm4s.llmconnect.JsonReply
+
+val reply = "Sure! Here it is: {\"vendor\":\"Acme Supplies Ltd\",\"amount\":1250.0,\"currency\":\"GBP\"} Anything else?"
+
+JsonReply.extract(reply) // {"vendor":"Acme Supplies Ltd","amount":1250.0,"currency":"GBP"}
+JsonReply.parse(reply)   // Right(the ujson value)
+```
+
+Code that calls `complete` and parses the reply itself gets the same recovery by reading it through `JsonReply`
+(section 6). An agent finds the JSON in its answer the same way; see
+[Agents: A union as the answer](agents/#a-union-as-the-answer).
 
 ## 4. What is sent, and why every property is required
 
@@ -160,7 +197,7 @@ reply yourself:
 
 ```scala
 import org.llm4s.error.ValidationError
-import org.llm4s.llmconnect.LLMClient
+import org.llm4s.llmconnect.{ JsonReply, LLMClient }
 import org.llm4s.llmconnect.model.{ CompletionOptions, Conversation, ResponseFormat, UserMessage }
 import org.llm4s.types.Result
 
@@ -172,8 +209,8 @@ def withCustomFormat(client: LLMClient, text: String): Result[Invoice] = {
   )
   for {
     completion <- client.complete(Conversation(Seq(UserMessage(text))), CompletionOptions().withResponseFormat(format))
-    // No fence or prose recovery on this path: the reply has to be bare JSON.
-    invoice <- scala.util.Try(upickle.default.read[Invoice](completion.content)).toEither.left.map(e =>
+    json = JsonReply.extract(completion.content) // strips a code fence or prose, as completeStructured does
+    invoice <- scala.util.Try(upickle.default.read[Invoice](json)).toEither.left.map(e =>
       ValidationError("invoice", e.getMessage)
     )
   } yield invoice
@@ -191,7 +228,7 @@ A reply that cannot become an `A` is a `ValidationError` whose `field` is `"stru
 |---|---|
 | text with no JSON in it | `Response is not valid JSON` |
 | the JSON value `null` | `Response does not match expected schema: got JSON null` |
-| JSON of the wrong shape (an array for an object, a missing field, a wrong type) | `Response does not match expected schema` |
+| JSON of the wrong shape (an array for an object, a missing field, a wrong type) | `Response does not match expected schema`, then the JSON path (`$['amount']`) and the reader's reason |
 
 The reply is deserialised, not validated against the schema. A missing field or a wrong type fails because
 the uPickle reader for `A` fails on it, but a constraint the reader does not check is not checked at all: an
@@ -228,7 +265,7 @@ def retryOnce(client: LLMClient, text: String): Result[Invoice] =
   }
 ```
 
-`ValidationError`s are not marked recoverable on their own, so decide per call site whether a retry is
+A `ValidationError` is not retryable, so decide per call site whether a retry is
 reasonable. A model that refuses, or answers in prose again, will fail again.
 
 ## 8. What each provider does with the schema
@@ -240,16 +277,20 @@ taken from its code:
 |---|---|---|
 | OpenAI, Azure OpenAI | `response_format` of type `json_schema`, with your `name` and `strict` | Yes: the provider constrains generation to the schema |
 | Requesty | The same OpenAI `json_schema` shape, with your `name` and `strict` | Depends on the routed model: Requesty is a multi-provider router, so enforcement is up to the backend model or fallback it selects |
-| openai-compatible: generic, DeepSeek, Z.ai, OpenRouter, Mistral | The same OpenAI `json_schema` shape, with your `name` and `strict` | The server decides: a server that ignores `response_format` returns unconstrained text |
+| Z.ai | `response_format` of type `json_object`, with the schema in the system message as an instruction, reported `Adjusted` | **No**: Z.ai documents no `json_schema`; the model is asked, nothing enforces it |
+| openai-compatible: generic, DeepSeek, OpenRouter, Mistral, xAI | The same OpenAI `json_schema` shape, with your `name` and `strict` | The server decides: a server that ignores `response_format` returns unconstrained text |
 | Cohere (through its OpenAI-compatibility API) | `response_format` of type `json_object` carrying the `schema`; `name` and `strict` are not sent | Cohere's own mechanism |
-| Gemini, Vertex AI | `responseMimeType: application/json` and `responseSchema` set to the schema | Yes, by Gemini |
+| Gemini, Vertex AI | `responseMimeType: application/json`, and the schema as `responseSchema` where Google's `Schema` message can hold it, else as `responseJsonSchema` | Yes, by Gemini, for the keywords Google lists: in `responseJsonSchema`, `exclusiveMinimum`, `multipleOf`, `uniqueItems`, `const`, `pattern` and `minLength` are sent but not enforced |
 | Ollama | The schema as the top-level `format` field of `/api/chat` | Yes, on Ollama 0.5 or later; an older server rejects or ignores it. `name` and `strict` are ignored |
-| Anthropic | **Nothing is enforced.** The schema is appended to the system prompt as an instruction to answer with JSON only | **No**: best effort. Expect section 7 errors more often |
-| watsonx, AWS Bedrock | **Nothing.** These clients do not read `responseFormat` | **No**: the model sees only your conversation |
+| Anthropic | To Opus 4.1 and later, Sonnet and Haiku 4.5 and later and the Claude 5 models: `output_config.format` of type `json_schema`, with `additionalProperties: false` on each object and the numeric, length and array bounds (`minimum`, `maxLength`, `uniqueItems`, ...) removed, reported `Adjusted`. To older models: the schema appended to the system prompt as an instruction, reported `Adjusted` | Yes on the newer models, apart from the removed bounds; **no** on the older ones |
+| watsonx (Beta) | `response_format` of type `json_schema`, with your `name` and `strict` (`ResponseFormat.Json` as `json_object`) | Depends on the model; `llm4s-watsonx` ships unverified against the live service (see [watsonx.ai](providers#ibm-watsonxai)) |
+| Perplexity | `response_format` of type `json_schema`, with your `name` and `strict`; `ResponseFormat.Json` is refused with a `ValidationError` | The routed model decides |
+| Jlama | **Nothing.** `responseFormat` is reported `Dropped` in `Completion.adjustments` | **No** |
+| AWS Bedrock | The schema appended to the system prompt as an instruction to answer with JSON only, reported `Adjusted` | **No**: best effort |
 
-For the last row, `completeStructured` still parses whatever comes back, so a model that happens to answer
+For Jlama, `completeStructured` still parses whatever comes back, so a model that happens to answer
 in JSON works and one that does not gives a `ValidationError`. Ask for JSON in the prompt yourself when you
-use these providers.
+use it.
 
 ## 9. Limits and gotchas
 
@@ -258,12 +299,76 @@ use these providers.
   support response schemas, the schema is dropped without an error (and with it Anthropic's prompt
   instruction), and `completeStructured` then parses an unconstrained reply.
 - **Every property is required** (section 4), whatever you declared.
-- **One call, no streaming, no repair.** There is no automatic retry inside `completeStructured`.
+- **Integers above 2^53.** A uPickle `Long` field reads a number such as 9007199254740993 exactly, because
+  `completeStructured` reads `A` from the reply's text. A reader that starts from `ujson.Value` (the circe,
+  play-json, zio-json and jsoniter-scala bridges) and every tool argument get the rounded double instead, so send
+  large identifiers as strings there; see [Numbers](json-libraries#numbers).
+- **One call, no repair.** There is no automatic retry inside `completeStructured`. It does not stream; `streamStructuredOf`
+  does (section 10).
 - **The content goes to the provider.** The conversation and the schema are sent to whichever provider the client
   talks to, like any other completion.
-- **The schema is JSON Schema, not your case class.** A type uPickle can read but the schema cannot describe
-  (a sealed hierarchy, a map with free keys) needs a schema that matches what the model should produce, and a
-  reader that accepts it.
+- **The schema is JSON Schema, not your case class.** A type uPickle can read but `ObjectSchema` cannot describe
+  (a map with free keys, a recursive type) needs a schema that matches what the model should produce, and a
+  reader that accepts it. A sum type is described by `completeStructuredOf` ([Sum types](#sum-types)).
+
+## 10. Streaming structured output
+
+`completeStructured` shows nothing until the whole reply has arrived. For a long object, such as an invoice with
+thirty line items, `llm4s-schema-derivation`'s `client.streamStructuredOf[A]` streams it instead: it sends the request
+`completeStructuredOf[A]` sends, through `streamComplete`, and calls your function with the value so far each time it
+changes. The result is the finished value, read exactly as `completeStructuredOf` reads it, with the same errors.
+
+```scala
+import org.llm4s.llmconnect.LLMClient
+import org.llm4s.llmconnect.model.Conversation
+import org.llm4s.schema.*
+import org.llm4s.types.Result
+import upickle.default.ReadWriter
+
+case class LineItem(sku: String, quantity: Int, price: BigDecimal) derives SchemaOf, ReadWriter
+case class Order(vendor: String, currency: String, items: List[LineItem]) derives SchemaOf, ReadWriter
+
+def extractOrder(client: LLMClient, conversation: Conversation): Result[Order] =
+  client.streamStructuredOf[Order](conversation) { p =>
+    p.vendor.foreach(vendor => println(s"vendor: $vendor")) // p.vendor: Option[String]
+    println(s"rows: ${p.items.getOrElse(Nil).size}")        // p.items: Option[List[(sku: Option[String], ...)]]
+  }
+```
+
+The value passed to the function is a named tuple with `Order`'s field names, so `p.vendor` compiles and `p.vendr`
+does not. Each field is `None` until the model starts writing it, then holds what has arrived:
+
+| Field type | Partial value |
+|---|---|
+| `String` | the text so far |
+| a case class | its own named tuple of `Option`s |
+| `List`, `Vector`, `Seq` | the elements so far; the last one partial when it is a string or a case class |
+| `Option[T]` | `Some(None)` once the model writes `null`, else `T`'s partial value in a `Some` |
+| anything else: numbers, `Boolean`, `BigDecimal`, enums, sum types, `Set` | the value, only once complete |
+
+Each value extends the one before it: a string only grows, a list only gains elements, and a number is shown only
+once complete, never `1` while `12.5` is still arriving. A value the model writes with the wrong type (a number for a
+string) is left out, and the result is then the `ValidationError` of section 7. Text before the first `{`, such as a
+code fence, and thinking deltas are not parsed. The function runs on the thread that streams, so keep it quick.
+
+To name the partial type in a signature, take it from its instance:
+
+```scala
+val orders = summon[PartialOf[Order]]
+
+def render(p: orders.Out): String =
+  s"${p.vendor.getOrElse("...")}: ${p.items.getOrElse(Nil).size} rows"
+```
+
+`A` must be a case class with fields; a sum type (which `completeStructuredOf` accepts) does not compile, and nor does
+a field type that has neither a partial form nor a uPickle `Reader`. Field access by name needs Scala 3.7's default
+source level. The reply is parsed again on each chunk with `PartialJson`, which is public if you need it on its own,
+so the cost grows with the square of the reply's length: fine for structured output, slow for many megabytes.
+`StreamingStructuredOutputExample` in `modules/samples` prints a growing invoice from a scripted stream, with no API key:
+
+```bash
+sbt "samples/runMain org.llm4s.samples.basic.StreamingStructuredOutputExample"
+```
 
 ## Related
 

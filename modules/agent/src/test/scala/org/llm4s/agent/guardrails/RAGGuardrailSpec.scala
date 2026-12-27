@@ -1,5 +1,6 @@
 package org.llm4s.agent.guardrails
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.agent.guardrails.rag._
 import org.llm4s.error.{ NetworkError, ValidationError }
 import org.llm4s.llmconnect.LLMClient
@@ -8,6 +9,7 @@ import org.llm4s.testutil.EchoedCredentials
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import java.time.Instant
 
 /**
  * Unit tests for RAG guardrails.
@@ -32,24 +34,21 @@ class RAGGuardrailSpec extends AnyFlatSpec with Matchers {
       Right(
         Completion(
           id = "test-id",
-          created = System.currentTimeMillis(),
-          content = response,
-          model = "test-model",
+          created = Instant.now(),
+          model = ModelName("test-model"),
           message = AssistantMessage(response),
           usage = Some(TokenUsage(promptTokens = 100, completionTokens = 50, totalTokens = 150))
         )
       )
     }
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] =
       complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
   }
 
   /**
@@ -62,15 +61,13 @@ class RAGGuardrailSpec extends AnyFlatSpec with Matchers {
     ): Result[Completion] =
       Left(NetworkError("Mock network error", None, "mock://test"))
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] =
       complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
   }
 
   // ==========================================================================
@@ -253,14 +250,15 @@ class RAGGuardrailSpec extends AnyFlatSpec with Matchers {
     result.swap.toOption.get shouldBe a[NetworkError]
   }
 
-  it should "fall back to score-only parsing" in {
+  // #3234: a reply without the SCORE and GROUNDED lines is unreadable, never a bare score read out of it
+  it should "refuse a score-only reply" in {
     val mockClient = new MockGroundingLLMClient("0.85")
     val guardrail  = GroundingGuardrail(mockClient, threshold = 0.8)
 
     val context = RAGContext("Test", Seq("Context"))
     val result  = guardrail.validateWithContext("Response", context)
 
-    result shouldBe Right("Response")
+    result.isLeft shouldBe true
   }
 
   it should "fail when LLM response is unparseable" in {
@@ -346,6 +344,41 @@ class RAGGuardrailSpec extends AnyFlatSpec with Matchers {
     val result  = guardrail.validateWithContext("Response", context)
 
     result shouldBe Right("Response")
+  }
+
+  private def strictOn(reply: String): Result[String] =
+    GroundingGuardrail
+      .strict(new MockGroundingLLMClient(reply))
+      .validateWithContext("Response", RAGContext("Test", Seq("Context")))
+
+  it should "fail in strict mode when the score is below the threshold, whatever else the judge says" in {
+    val reply =
+      """SCORE: 0.2
+        |GROUNDED: YES
+        |UNGROUNDED_CLAIMS: NONE
+        |EXPLANATION: Fine.""".stripMargin
+    strictOn(reply).swap.toOption.get.formatted should include("not sufficiently grounded")
+    // 0.85 passes balanced (0.7) but not strict (0.9)
+    strictOn(reply.replace("0.2", "0.85")).isLeft shouldBe true
+  }
+
+  it should "refuse, in strict mode, a reply that does not say whether there are ungrounded claims" in {
+    val missing   = "SCORE: 0.95\nGROUNDED: YES\nEXPLANATION: Fine."
+    val truncated = "SCORE: 0.95\nGROUNDED: YES\nUNGROUNDED_CLAIMS:"
+    for reply <- Seq(missing, truncated) do
+      withClue(reply)(strictOn(reply).swap.toOption.get.formatted should include("UNGROUNDED_CLAIMS"))
+    // outside strict mode the claims only fill the message, so the line stays optional
+    GroundingGuardrail
+      .balanced(new MockGroundingLLMClient(missing))
+      .validateWithContext("Response", RAGContext("Test", Seq("Context"))) shouldBe Right("Response")
+  }
+
+  it should "read ungrounded claims written as a list on the following lines" in {
+    for bullets <- Seq("- The moon is cheese\n- Mars is blue", "* The moon is cheese", "1. The moon is cheese") do
+      val reply  = s"SCORE: 0.95\nGROUNDED: YES\nUNGROUNDED_CLAIMS:\n$bullets\nEXPLANATION: Mostly fine."
+      val result = strictOn(reply)
+      withClue(reply)(result.swap.toOption.get.formatted should include("The moon is cheese"))
+    strictOn("SCORE: 0.95\nGROUNDED: YES\nUNGROUNDED_CLAIMS: NONE\n- The moon is cheese").isLeft shouldBe true
   }
 
   // ==========================================================================
@@ -875,7 +908,7 @@ class RAGGuardrailSpec extends AnyFlatSpec with Matchers {
 
   "RAGGuardrails.custom" should "allow custom combinations" in {
     val config = RAGGuardrails.custom(
-      inputGuardrails = Seq(new org.llm4s.agent.guardrails.builtin.LengthCheck(1, 1000)),
+      inputGuardrails = Seq(org.llm4s.agent.guardrails.builtin.LengthCheck(1, 1000)),
       outputGuardrails = Seq.empty,
       ragGuardrails = Seq.empty
     )

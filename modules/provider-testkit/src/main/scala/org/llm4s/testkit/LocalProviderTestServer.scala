@@ -16,8 +16,8 @@ import scala.util.Try
  *
  * {{{
  * withServer("/v1/chat")(exchange => sendSseResponse(exchange, body)) { baseUrl =>
- *   val client = assertBuildsClient(AcmeProvider, section.copy(baseUrl = Some(BaseUrl(baseUrl))))
- *   assertStreams(client)
+ *   val client = assertBuildsClient(AcmeProvider, section.withBaseUrl(Some(BaseUrl(baseUrl))))
+ *   client.streamComplete(conversation)(chunks += _)
  * }
  * }}}
  *
@@ -111,6 +111,19 @@ object LocalProviderTestServer {
        |    "completion_tokens": 5,
        |    "total_tokens": 15
        |  }
+       |}""".stripMargin
+
+  /** A minimal Anthropic Messages (`/v1/messages`) response carrying `content` as one text block. */
+  def anthropicMessage(content: String, model: String = "claude-test"): String =
+    s"""{
+       |  "id": "msg_test",
+       |  "type": "message",
+       |  "role": "assistant",
+       |  "model": "$model",
+       |  "content": [{"type": "text", "text": ${ujson.Str(content).render()}}],
+       |  "stop_reason": "end_turn",
+       |  "stop_sequence": null,
+       |  "usage": {"input_tokens": 10, "output_tokens": 5}
        |}""".stripMargin
 
   /**

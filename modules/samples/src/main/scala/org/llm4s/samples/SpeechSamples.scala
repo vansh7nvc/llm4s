@@ -6,11 +6,20 @@ import org.llm4s.speech.tts.{ TTSOptions, Tacotron2TextToSpeech }
 import org.llm4s.speech.util.PlatformCommands
 import org.slf4j.LoggerFactory
 
-import java.io.{ DataOutputStream, FileOutputStream }
-import java.nio.file.{ Files, Path, Paths }
+import _root_.java.io.{ DataOutputStream, FileOutputStream }
+import _root_.java.nio.file.{ Files, Path, Paths }
 import scala.util.chaining.scalaUtilChainingOps
 import scala.util.{ Try, Using }
 
+/**
+ * Speech-to-text and text-to-speech on WAV files the sample writes itself: mock Whisper and Vosk transcribers, the
+ * Whisper command line on silence, a tone and a speech-like signal, and Tacotron2 synthesis.
+ *
+ * The mock parts need nothing; a real step whose tool is missing logs its error and the run carries on.
+ *
+ * @needs service the `whisper` command (`pip install openai-whisper`) for real transcription, and Tacotron2 for
+ *   synthesis; without them those steps log an error
+ */
 object SpeechSamples {
 
   private val logger = LoggerFactory.getLogger(getClass)
@@ -51,7 +60,7 @@ object SpeechSamples {
     Files.createTempFile(filename, fileExt)
   }
 
-  def createTestWavFile(): Try[java.nio.file.Path] = {
+  def createTestWavFile(): Try[Path] = {
     val sampleRate     = 8000
     val channels       = 1
     val bitsPerSample  = 16
@@ -109,7 +118,7 @@ object SpeechSamples {
     }
   }
 
-  def createToneWavFile(): Try[java.nio.file.Path] = {
+  def createToneWavFile(): Try[Path] = {
     val sampleRate     = 16000 // Higher sample rate for better quality
     val channels       = 1
     val bitsPerSample  = 16
@@ -167,7 +176,7 @@ object SpeechSamples {
     }
   }
 
-  def createSpeechLikeWavFile(): Try[java.nio.file.Path] = {
+  def createSpeechLikeWavFile(): Try[Path] = {
     val sampleRate     = 16000 // Higher sample rate for better quality
     val channels       = 1
     val bitsPerSample  = 16

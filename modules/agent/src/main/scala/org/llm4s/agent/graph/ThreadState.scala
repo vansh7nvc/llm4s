@@ -1,6 +1,8 @@
 package org.llm4s.agent.graph
 
-import org.llm4s.types.{ Result, TryOps }
+import org.llm4s.annotation.Experimental
+import org.llm4s.syntax.toResult
+import org.llm4s.types.Result
 
 import scala.util.Try
 
@@ -12,6 +14,7 @@ import scala.util.Try
  * registered key's id - is an [[GraphError.UnknownStateKey]]. A registered key with no stored
  * entry reads as its initial value. The erasure to `Any` stays private to this boundary.
  */
+@Experimental
 final class ThreadState private[graph] (
   private[graph] val keys: Map[StateKeyId, StateKey[?, ?]],
   private[graph] val values: Map[StateKeyId, Any]
@@ -38,12 +41,14 @@ final class ThreadState private[graph] (
             .map(next => new ThreadState(keys, values.updated(update.key.id, next)))
         case StateOperation.Remove(key) =>
           Right(new ThreadState(keys, values - key.id))
+        case StateOperation.Restore(key, value) =>
+          Right(new ThreadState(keys, values.updated(key.id, value)))
 
-  private[graph] def applyUpdate(update: StateUpdate): Result[ThreadState] =
+  private[agent] def applyUpdate(update: StateUpdate): Result[ThreadState] =
     update.operations.foldLeft[Result[ThreadState]](Right(this))((state, op) => state.flatMap(_.applyOperation(op)))
 
   override def toString: String =
     values.toSeq.sortBy(_._1.value).map((id, v) => s"${id.value}=$v").mkString("ThreadState(", ", ", ")")
 
-private[graph] object ThreadState:
+private[agent] object ThreadState:
   def empty(keys: Map[StateKeyId, StateKey[?, ?]]): ThreadState = new ThreadState(keys, Map.empty)

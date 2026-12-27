@@ -1,5 +1,6 @@
 package org.llm4s.agent.guardrails
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.agent.guardrails.builtin._
 import org.llm4s.error.ValidationError
 import org.llm4s.llmconnect.LLMClient
@@ -9,6 +10,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.util.concurrent.atomic.AtomicInteger
+import java.time.Instant
 
 /**
  * The `threshold` of a judge guardrail must be between 0.0 and 1.0 (#1520).
@@ -28,23 +30,20 @@ class LLMGuardrailThresholdSpec extends AnyFlatSpec with Matchers {
       Right(
         Completion(
           id = "test-id",
-          created = 0L,
-          content = reply,
-          model = "test-model",
+          created = Instant.EPOCH,
+          model = ModelName("test-model"),
           message = AssistantMessage(reply),
           usage = None
         )
       )
     }
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
   }
 
   /** A judge guardrail built through one of the public factories, with the given threshold. */

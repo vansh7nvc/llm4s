@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Extract structured data from an email
+description: "Extract an order change from a free-text email into a Scala case class with a list of line items, using LLM4S structured output."
+search_title: "Extract structured data from an email with an LLM in Scala"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 2
+type: recipe
 ---
 
 # Extract structured data from an email
@@ -67,7 +70,7 @@ object EmailExtractionRecipe extends RecipeApp {
         Schema
           .`object`[LineItem]("One product and how many")
           .withRequiredField("product", Schema.string("The product name"))
-          .withRequiredField("quantity", Schema.integer("How many").withRange(Some(1), None))
+          .withRequiredField("quantity", Schema.integer("How many").withMinimum(1))
       )
     )
     .withRequiredField("deliverBy", Schema.string("The latest delivery date as YYYY-MM-DD, or \"\" if none is given"))
@@ -109,7 +112,7 @@ sbt "samples/runMain org.llm4s.samples.cookbook.EmailExtractionRecipe"          
 sbt "samples/runMain org.llm4s.samples.cookbook.EmailExtractionRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 

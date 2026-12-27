@@ -1,8 +1,11 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ModelName, ProviderId }
+import org.llm4s.security.Secret
 import com.sun.net.httpserver.HttpExchange
 import org.llm4s.llmconnect.config.{ EmbeddingModelConfig, EmbeddingProviderConfig }
-import org.llm4s.llmconnect.model.{ EmbeddingError, EmbeddingRequest, EmbeddingResponse }
+import org.llm4s.llmconnect.model.{ EmbeddingRequest, EmbeddingResponse }
+import org.llm4s.error.EmbeddingError
 import org.llm4s.testkit.LocalProviderTestServer.{ sendJsonResponse, withServer }
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -15,10 +18,17 @@ import org.llm4s.testutil.EchoedCredentials
 /** `OllamaEmbeddingProvider` against a local server: the requests it sends and every way the reply can go. */
 class OllamaEmbeddingProviderHttpSpec extends AnyFlatSpec with Matchers {
 
-  private val request = EmbeddingRequest(Seq("first", "second"), EmbeddingModelConfig("nomic-embed-text", 2))
+  private val request = EmbeddingRequest(Seq("first", "second"), EmbeddingModelConfig(ModelName("nomic-embed-text"), 2))
 
   private def provider(baseUrl: String, apiKey: String = "not-required") =
-    OllamaEmbeddingProvider.fromConfig(EmbeddingProviderConfig(baseUrl, "nomic-embed-text", apiKey))
+    OllamaEmbeddingProvider.fromConfig(
+      EmbeddingProviderConfig(
+        ProviderId("ollama"),
+        BaseUrl(baseUrl),
+        ModelName("nomic-embed-text"),
+        Some(Secret(apiKey))
+      )
+    )
 
   /** A local port nothing is listening on, so connecting is refused at once. */
   private def closedPort(): Int = {
@@ -43,6 +53,15 @@ class OllamaEmbeddingProviderHttpSpec extends AnyFlatSpec with Matchers {
       provider(baseUrl).embed(request).map(_.embeddings) shouldBe Right(Seq(Vector(5.0, 1.0), Vector(6.0, 1.0)))
     }
     seen.asScala.toList shouldBe List(None -> "first", None -> "second")
+  }
+
+  it should "reach /api/embeddings when the base URL ends in a slash (#3647)" in {
+    val paths = new ConcurrentLinkedQueue[String]()
+    withServer("/") { (ex: HttpExchange) =>
+      paths.add(ex.getRequestURI.getPath)
+      sendJsonResponse(ex, 200, """{"embedding":[1.0]}""")
+    }(baseUrl => provider(s"$baseUrl/").embed(request).isRight shouldBe true)
+    paths.asScala.toSet shouldBe Set("/api/embeddings")
   }
 
   it should "send a configured API key as a bearer token" in {
@@ -70,10 +89,18 @@ class OllamaEmbeddingProviderHttpSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "report a refused connection as an EmbeddingError with no status code" in {
-    val error = embeddingError(provider(s"http://localhost:${closedPort()}").embed(request))
+  it should "report a refused connection as the HTTP client's NetworkError, so it reads as a network failure (#1781)" in {
+    val port = closedPort()
+    provider(s"http://localhost:$port").embed(request) match {
+      case Left(e: org.llm4s.error.NetworkError) => e.endpoint should include(s"localhost:$port")
+      case other                                 => fail(s"expected a NetworkError, got $other")
+    }
+  }
+
+  it should "report a request the HTTP client cannot send, a malformed base URL, as an EmbeddingError with no status" in {
+    val error = embeddingError(provider("http://local host:1").embed(request))
     error.code shouldBe None
-    error.provider shouldBe "ollama"
+    error.provider shouldBe ProviderId("ollama")
     error.message should startWith("HTTP request failed")
   }
 

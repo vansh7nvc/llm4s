@@ -43,7 +43,7 @@ object MultiToolExample {
         )
       )
 
-    def calculatorHandler(params: SafeParameterExtractor): Either[String, CalculationResult] =
+    def calculatorHandler(params: SafeParameterExtractor): Either[ToolHandlerError, CalculationResult] =
       for {
         operation <- params.getString("operation")
         a         <- params.getDouble("a")
@@ -53,9 +53,9 @@ object MultiToolExample {
           case "subtract" => Right(a - b)
           case "multiply" => Right(a * b)
           case "divide" =>
-            if (b == 0) Left("Division by zero")
+            if (b == 0) Left(ToolHandlerError.failed("Division by zero"))
             else Right(a / b)
-          case _ => Left(s"Unknown operation: $operation")
+          case _ => Left(ToolHandlerError.failed(s"Unknown operation: $operation"))
         }
       } yield CalculationResult(result)
 
@@ -73,11 +73,12 @@ object MultiToolExample {
           "limit",
           Schema
             .integer("Maximum number of results")
-            .withRange(Some(1), Some(10))
+            .withMinimum(1)
+            .withMaximum(10)
         )
       )
 
-    def searchHandler(params: SafeParameterExtractor): Either[String, SearchResult] =
+    def searchHandler(params: SafeParameterExtractor): Either[ToolHandlerError, SearchResult] =
       for {
         query <- params.getString("query")
         limit <- params.getInt("limit")
@@ -88,19 +89,18 @@ object MultiToolExample {
       }
 
     val result = for {
-      calculatorTool <- ToolBuilder[Map[String, Any], CalculationResult](
+      calculatorTool <- ToolBuilder[CalculationResult](
         "calculator",
         "Performs basic arithmetic operations",
         calculatorSchema
-      ).withHandler(calculatorHandler).buildSafe()
-      searchTool <- ToolBuilder[Map[String, Any], SearchResult](
+      ).withHandler(calculatorHandler).build()
+      searchTool <- ToolBuilder[SearchResult](
         "search",
         "Searches for information",
         searchSchema
-      ).withHandler(searchHandler).buildSafe()
+      ).withHandler(searchHandler).build()
+      toolRegistry <- ToolRegistry.of(Seq(calculatorTool, searchTool))
     } yield {
-      // Create registry with both tools
-      val toolRegistry = new ToolRegistry(Seq(calculatorTool, searchTool))
 
       // Example executions
       val calcRequest = ToolCallRequest(
@@ -145,7 +145,7 @@ object MultiToolExample {
 
       // Generate OpenAI tool definitions
       logger.info("Tool definitions for OpenAI:")
-      logger.info(toolRegistry.getOpenAITools().render(indent = 2))
+      logger.info(ToolFunction.toolDefinitions(toolRegistry.tools, strict = true).render(indent = 2))
     }
 
     result.left.foreach(err => logger.error("Failed to build tools: {}", err.formatted))

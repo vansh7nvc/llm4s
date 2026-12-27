@@ -1,5 +1,9 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.error.TimeoutError
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.{ ModelName, ProviderName }
+import org.llm4s.security.Secret
 import org.llm4s.config.Llm4sConfig
 import org.llm4s.llmconnect.config.{ AnthropicConfig, ProviderTimeouts }
 import org.llm4s.llmconnect.model.{ CompletionOptions, Conversation, UserMessage }
@@ -27,9 +31,9 @@ final class AnthropicConfiguredTimeoutsSpec extends AnyFlatSpec with Matchers wi
 
   private def config(baseUrl: String, timeouts: ProviderTimeouts): AnthropicConfig =
     AnthropicConfig(
-      apiKey = "test-key",
-      model = "claude-3-5-sonnet-latest",
-      baseUrl = baseUrl,
+      apiKey = Secret("test-key"),
+      model = ModelName("claude-3-5-sonnet-latest"),
+      baseUrl = BaseUrl(baseUrl),
       contextWindow = 200000,
       reserveCompletion = 4096
     ).withTimeouts(timeouts)
@@ -48,7 +52,7 @@ final class AnthropicConfiguredTimeoutsSpec extends AnyFlatSpec with Matchers wi
              |}
              |""".stripMargin
         ),
-        "main"
+        ProviderName("main")
       )
       .value
 
@@ -70,9 +74,11 @@ final class AnthropicConfiguredTimeoutsSpec extends AnyFlatSpec with Matchers wi
       val result  = client.complete(hello, CompletionOptions())
       val elapsed = (System.nanoTime() - started).nanos
 
-      result.isLeft shouldBe true
-      // The SDK's own default is ten minutes: the configured 300ms must be what ended the call. The SDK
-      // retries a timed-out call twice, so allow for three attempts and their backoff.
+      result.left.value shouldBe a[TimeoutError]
+      result.left.value.asInstanceOf[TimeoutError].timeoutDuration shouldBe 300.millis
+      result.left.value.asInstanceOf[TimeoutError].operation shouldBe "completion"
+      // The SDK's own default is ten minutes: the configured 300ms must be what ended the call (one attempt:
+      // the SDK's retries are off, #3210).
       elapsed should be < 30.seconds
     }
   }
@@ -86,10 +92,12 @@ final class AnthropicConfiguredTimeoutsSpec extends AnyFlatSpec with Matchers wi
     LocalProviderTestServer.withServer("/")(LocalProviderTestServer.streamThenHold(_, first)) { baseUrl =>
       val client  = new AnthropicClient(config(baseUrl, ProviderTimeouts(stream = Some(500.millis))))
       val started = System.nanoTime()
-      val result  = client.streamComplete(hello, CompletionOptions(), _ => ())
+      val result  = client.streamComplete(hello, CompletionOptions())(_ => ())
       val elapsed = (System.nanoTime() - started).nanos
 
-      result.isLeft shouldBe true
+      result.left.value shouldBe a[TimeoutError]
+      result.left.value.asInstanceOf[TimeoutError].timeoutDuration shouldBe 500.millis
+      result.left.value.asInstanceOf[TimeoutError].operation shouldBe "stream"
       elapsed should be < 30.seconds
     }
   }
@@ -118,7 +126,7 @@ final class AnthropicConfiguredTimeoutsSpec extends AnyFlatSpec with Matchers wi
       val client = new AnthropicClient(
         config(baseUrl, ProviderTimeouts(request = Some(300.millis), stream = Some(20.seconds)))
       )
-      val result = client.streamComplete(hello, CompletionOptions(), _ => ())
+      val result = client.streamComplete(hello, CompletionOptions())(_ => ())
       result.value.content shouldBe "Hello"
     }
   }

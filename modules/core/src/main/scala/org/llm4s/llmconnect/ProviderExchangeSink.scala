@@ -3,7 +3,7 @@ package org.llm4s.llmconnect
 import org.llm4s.annotation.Stable
 import org.llm4s.error.ConfigurationError
 import org.llm4s.types.Result
-import org.llm4s.types.TryOps
+import org.llm4s.syntax.toResult
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileAlreadyExistsException
@@ -87,7 +87,11 @@ object ProviderExchangeSink:
  * line.
  */
 @Stable
-final case class JsonlProviderExchangeSink(path: Path) extends ProviderExchangeSink:
+final case class JsonlProviderExchangeSink private (path: Path) extends ProviderExchangeSink:
+
+  /** The same sink, writing to `path` instead. */
+  def withPath(path: Path): JsonlProviderExchangeSink = copy(path = path)
+
   override def record(exchange: ProviderExchange): Unit =
     val parent = path.getParent
     if parent != null then Files.createDirectories(parent)
@@ -101,19 +105,24 @@ final case class JsonlProviderExchangeSink(path: Path) extends ProviderExchangeS
       StandardOpenOption.APPEND
     )
 
+object JsonlProviderExchangeSink:
+
+  /** A sink that appends to `path`, creating it and its parent directories on the first write. */
+  def apply(path: Path): JsonlProviderExchangeSink = new JsonlProviderExchangeSink(path)
+
 private object ProviderExchangeJson:
   def toJson(exchange: ProviderExchange): ujson.Obj =
     ujson.Obj(
       "exchange_id"    -> exchange.exchangeId,
-      "provider"       -> exchange.provider,
-      "model"          -> exchange.model.getOrElse(""),
+      "provider"       -> exchange.provider.asString,
+      "model"          -> exchange.model.fold("")(_.asString),
       "request_id"     -> exchange.requestId.getOrElse(""),
       "correlation_id" -> exchange.correlationId.getOrElse(""),
       "started_at"     -> exchange.startedAt.toString,
       "completed_at"   -> exchange.completedAt.toString,
       "duration_ms"    -> exchange.duration.toMillis,
       "outcome"        -> exchange.outcome.toString,
-      "request_body"   -> Redaction.redactForLogging(exchange.requestBody),
-      "response_body"  -> exchange.responseBody.map(body => Redaction.redactForLogging(body)).getOrElse(""),
-      "error_message"  -> exchange.errorMessage.map(message => Redaction.redactForLogging(message)).getOrElse("")
+      "request_body"   -> Redaction.safeBody(exchange.requestBody, 1000),
+      "response_body"  -> exchange.responseBody.map(body => Redaction.safeBody(body, 1000)).getOrElse(""),
+      "error_message"  -> exchange.errorMessage.map(message => Redaction.safeBody(message, 1000)).getOrElse("")
     )

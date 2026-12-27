@@ -1,6 +1,7 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.*
+import org.llm4s.types.ProviderModelTypes.*
+import org.llm4s.security.KnownSecrets
 import pureconfig.ConfigSource
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -9,12 +10,12 @@ class ProviderConfigRawReadSpec extends AnyWordSpec with Matchers:
 
   "RawProvidersConfigLoader" should {
 
-    "read the selected provider name and named providers from the new providers.provider config shape" in {
+    "read the selected provider name and named providers from llm4s.defaultProvider and the providers block" in {
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "openai-main"
           |  providers {
-          |    provider = "openai-main"
           |    openai-main {
           |      provider = "openai"
           |      model = "gpt-4o-mini"
@@ -30,14 +31,14 @@ class ProviderConfigRawReadSpec extends AnyWordSpec with Matchers:
 
       result match
         case Right(raw) =>
-          raw.selectedProvider.map(_.asName) shouldBe Some("openai-main")
+          raw.defaultProvider.map(_.asName) shouldBe Some("openai-main")
           raw.namedProviders.keySet.map(_.asName) shouldBe Set("openai-main")
 
           val provider = raw.namedProviders(ProviderName("openai-main"))
           provider.provider shouldBe Some("openai")
           provider.model shouldBe Some("gpt-4o-mini")
           provider.baseUrl shouldBe Some("https://api.openai.com/v1")
-          provider.apiKey shouldBe Some("sk-test")
+          provider.apiKey.map(_.asKey) shouldBe Some("sk-test")
           // Not a built-in field since #1133: read as a provider-specific key, for the
           // provider's descriptor to accept or report as unknown.
           provider.extras shouldBe Map("organization" -> "org-demo")
@@ -45,12 +46,37 @@ class ProviderConfigRawReadSpec extends AnyWordSpec with Matchers:
           fail(s"Expected RawProvidersConfig, got error: ${err.message}")
     }
 
+    "register a section's credential-named headers when it is read, whether or not a client is built (#1932)" in
+      KnownSecrets.isolated {
+        val hocon =
+          """
+            |llm4s.providers {
+            |  gateway {
+            |    provider = "openai-compatible"
+            |    model = "m"
+            |    headers {
+            |      Authorization = "Bearer gateway-token-0123456789"
+            |      x-api-key = "gateway-key-0123456789"
+            |      X-Trace-Tag = "not-a-credential-0001"
+            |    }
+            |  }
+            |}
+            |""".stripMargin
+
+        RawProvidersConfigLoader.loadSections(ConfigSource.string(hocon)).isRight shouldBe true
+        val p = "[X]"
+        KnownSecrets.scrub("Bearer gateway-token-0123456789", p) shouldBe p // the whole header value
+        KnownSecrets.scrub("gateway-token-0123456789", p) shouldBe p
+        KnownSecrets.scrub("gateway-key-0123456789", p) shouldBe p
+        KnownSecrets.scrub("not-a-credential-0001", p) shouldBe "not-a-credential-0001"
+      }
+
     "read multiple named providers while keeping the selected provider as a ProviderName" in {
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "openai-main"
           |  providers {
-          |    provider = "openai-main"
           |    openai-main {
           |      provider = "openai"
           |      model = "gpt-4o-mini"
@@ -71,7 +97,7 @@ class ProviderConfigRawReadSpec extends AnyWordSpec with Matchers:
 
       result match
         case Right(raw) =>
-          raw.selectedProvider.map(_.asName) shouldBe Some("openai-main")
+          raw.defaultProvider.map(_.asName) shouldBe Some("openai-main")
           raw.namedProviders.keySet.map(_.asName) shouldBe Set("openai-main", "gemini-main")
 
           val openai = raw.namedProviders(ProviderName("openai-main"))
@@ -89,8 +115,8 @@ class ProviderConfigRawReadSpec extends AnyWordSpec with Matchers:
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "openai"
           |  providers {
-          |    provider = "openai"
           |    openai {
           |      provider = "openai"
           |      model = "gpt-4o-mini"
@@ -105,14 +131,14 @@ class ProviderConfigRawReadSpec extends AnyWordSpec with Matchers:
 
       result match
         case Right(raw) =>
-          raw.selectedProvider.map(_.asName) shouldBe Some("openai")
+          raw.defaultProvider.map(_.asName) shouldBe Some("openai")
           raw.namedProviders.keySet.map(_.asName) shouldBe Set("openai")
 
           val provider = raw.namedProviders(ProviderName("openai"))
           provider.provider shouldBe Some("openai")
           provider.model shouldBe Some("gpt-4o-mini")
           provider.baseUrl shouldBe Some("https://api.openai.com/v1")
-          provider.apiKey shouldBe Some("sk-test")
+          provider.apiKey.map(_.asKey) shouldBe Some("sk-test")
           provider.headers shouldBe None
           provider.extras shouldBe empty
         case Left(err) =>

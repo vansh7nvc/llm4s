@@ -14,6 +14,8 @@ import org.slf4j.LoggerFactory
  * {{{
  * sbt "samples/runMain org.llm4s.samples.basic.DeepSeekTestExample"
  * }}}
+ *
+ * @needs api-key `DEEPSEEK_API_KEY`, with a `deepseek` section selected as the default provider
  */
 object DeepSeekTestExample {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -96,12 +98,11 @@ object DeepSeekTestExample {
     val fullContent = new StringBuilder()
     val result = client.streamComplete(
       conversation,
-      CompletionOptions(),
-      onChunk = { chunk =>
-        chunkCount += 1
-        chunk.content.foreach(c => fullContent.append(c))
-      }
-    )
+      CompletionOptions()
+    ) { chunk =>
+      chunkCount += 1
+      chunk.contentDelta.foreach(c => fullContent.append(c))
+    }
 
     result match {
       case Right(completion) =>
@@ -115,10 +116,9 @@ object DeepSeekTestExample {
   }
 
   private def testToolCalling(client: org.llm4s.llmconnect.LLMClient): Unit =
-    WeatherTool.toolSafe match {
+    WeatherTool.toolSafe.flatMap(tool => ToolRegistry.of(Seq(tool)).map(tool -> _)) match {
       case Left(err) => logger.error(s"Failed to load weather tool: ${err.formatted}")
-      case Right(weatherTool) =>
-        val toolRegistry = new ToolRegistry(Seq(weatherTool))
+      case Right((weatherTool, toolRegistry)) =>
         val conversation = Conversation(
           Seq(
             SystemMessage(

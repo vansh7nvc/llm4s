@@ -1,29 +1,33 @@
 ---
 layout: page
 title: Roadmap
+description: "The LLM4S roadmap as of November 2026, with 1.0 released: current status, maturity of each capability, the production-readiness pillars and phases."
+search_title: "LLM4S roadmap: 1.0 and what comes after"
 parent: Reference
 nav_order: 5
+cites_open_issues: [874]
+type: evaluate
 ---
 
 # LLM4S Roadmap
 
-This page reflects the pre-1.0 roadmap as of **October 2026**: the latest release is **v0.4.1**, and the work on `main` is heading for **0.5.0**. It replaces the June 2026 snapshot, which still named v0.3.2 as current, and it links the community mentorship tracks ([LFX](https://github.com/llm4s/llm4s/blob/main/LFX%20Mentorship/Project%20Ideas/2026.md), [ESoC](https://github.com/llm4s/llm4s/blob/main/European%20Summer%20of%20Code/Project%20Ideas/2026.md)) to the phases they advance. Which packages 1.0 freezes is stated on [1.0 Scope](v1-scope); this page is the plan for getting there.
+This page reflects the roadmap as of **November 2026**: the latest release is **v1.0.0**, which starts the compatibility promise; v0.7.0 set the compatibility baseline, and v0.5.0 was the first with the split module artifacts. It replaces the June 2026 snapshot, which still named v0.3.2 as current, and it links the community mentorship tracks ([LFX](https://github.com/llm4s/llm4s/blob/main/LFX%20Mentorship/Project%20Ideas/2026.md), [ESoC](https://github.com/llm4s/llm4s/blob/main/European%20Summer%20of%20Code/Project%20Ideas/2026.md)) to the phases they advance. Which packages 1.0 freezes is stated on [1.0 Scope](v1-scope); this page is the plan that led there and the work still open.
 
-LLM4S has broad, working framework functionality today: multi-provider clients (including Vertex AI and AWS Bedrock), agents, tool calling, RAG/vector stores, GraphRAG/Neo4j, memory, guardrails (including prompt-injection detection), tracing, metrics, JMH benchmarks, reliability wrappers, workspace isolation, MCP transports with auth hardening, multimodal APIs (vision, image generation, speech), and Java, Kotlin, Spring Boot, cats-effect and ZIO integrations. The code that used to ship as one `core` artifact is being split into per-concern modules ([#1126](https://github.com/llm4s/llm4s/issues/1126)); that split completes with 0.5.0. The remaining v1.0 work is productization: a published modular release, a binary-compatibility baseline, provider capability parity, default-deny tool/MCP security, unified cost telemetry, deterministic CI, runnable docs, and polished reference applications.
+LLM4S has broad, working framework functionality today: multi-provider clients (including Vertex AI and AWS Bedrock), agents, tool calling, RAG/vector stores, GraphRAG/Neo4j, memory, guardrails (including prompt-injection detection), tracing, metrics, JMH benchmarks, reliability wrappers, workspace isolation, MCP transports with auth hardening, multimodal APIs (vision, image generation, speech), and Java, Kotlin, Spring Boot, cats-effect and ZIO integrations. The code that used to ship as one `core` artifact is split into per-concern modules ([#1126](https://github.com/llm4s/llm4s/issues/1126)); that split shipped in 0.5.0. The binary-compatibility baseline and the 1.0 release are done. The remaining work is productization: provider capability parity, default-deny tool/MCP security, unified cost telemetry, deterministic CI, runnable docs, and polished reference applications.
 
 ## Quick Status
 
 | | |
 |---|---|
-| **Latest release tag** | v0.4.1 (2026-08-29) · see the [CHANGELOG](https://github.com/llm4s/llm4s/blob/main/CHANGELOG.md) |
-| **Release sequence** | 0.4.x: coordinate rename and fixes (**done**) → **0.5.0**: modularisation complete, separate artifacts published, MiMa baseline set → **1.0**: frozen surface, after it has survived two releases |
-| **Main branch** | Unreleased work for 0.5.0: the carved modules, provider SPI, Java/Kotlin/Spring/effect/ZIO modules, stability tiers, deployment template |
-| **Artifacts** | `org.llm4s:llm4s-*`. The pre-0.4.0 coordinates (`org.llm4s:core`, …) stop at 0.3.4; see the [migration guide](migration#artifact-coordinate-rename-v040) |
-| **Stability** | Pre-1.0, API stabilizing; each package's tier is on [1.0 Scope](v1-scope) |
-| **Scala support** | Scala 3.7.1 only. Scala 2.13 is deferred to after 1.0 ([#874](https://github.com/llm4s/llm4s/issues/874)) |
-| **Java support** | JDK 21 recommended and used in CI |
-| **Target** | v1.0 production-ready stable modules |
-| **Timeline** | 2026 H2 stabilization phases; the v1.0 date is intentionally not fixed |
+| **Latest release tag** | v1.1.0 (2026-12-13) · see the [CHANGELOG](https://github.com/llm4s/llm4s/blob/main/CHANGELOG.md) |
+| **Release sequence** | 0.4.x: coordinate rename and fixes (**done**) → **0.5.0**: modularisation complete, separate artifacts published (**done**), → **0.6.0**: subagents, production agent adapters, the Kotlin API (**done**) → **0.7.0**: designs final, the release the MiMa baseline is set at for the seven frozen modules (**done**) → **1.0.0**: the compatibility promise, semantic versioning from here (**done**) → **1.1.0**: the first 1.x minor (**done**). Releases are few: each one costs part of the Sonatype quota |
+| **Main branch** | Work after 1.1.0; see the CHANGELOG's `Unreleased` section |
+| **Artifacts** | `org.llm4s:llm4s-*`. The pre-0.4.0 coordinates (`org.llm4s:core`, …) stop at 0.3.4; see the [migration guide](https://github.com/llm4s/llm4s/blob/v1.1.0/docs/reference/migration.md#artifact-coordinate-rename-v040) |
+| **Stability** | 1.0: the seven frozen modules are source and binary compatible across 1.x; each package's tier is on [1.0 Scope](v1-scope) |
+| **Scala support** | Scala 3.7.1 only. Scala 2.13 builds are deferred to after 1.0 ([#874](https://github.com/llm4s/llm4s/issues/874)); Calling LLM4S from Scala 2.13 through the TASTy reader is best effort: CI probes it, but it is not a supported configuration and there are no 2.13 artifacts ([the TASTy reader guide](../getting-started/scala-2-13)). |
+| **Java support** | JDK 21 is required (and the only JDK CI runs); see [1.0 Scope](v1-scope#scala-and-jdk-support) |
+| **Target** | The stable modules of v1.0, hardened further in 1.x minors |
+| **Timeline** | 2026 H2 stabilization phases; v1.0.0 was released on 2026-11-25 and v1.1.0 on 2026-12-13 |
 | **Mentorship** | LFX Mentorship 2026 · European Summer of Code 2026 · GSoC 2026 |
 
 ## Maturity Legend
@@ -32,8 +36,8 @@ These tiers match [1.0 Scope](v1-scope), so the two pages agree.
 
 | Maturity | Meaning |
 |----------|---------|
-| **Frozen at 1.0** | Source and binary compatible within the 1.x series once published under its target module. |
-| **Beta** | Implemented and usable, but API, provider behavior, or docs still need hardening before v1.0. |
+| **Frozen at 1.0** | Source and binary compatible within the 1.x series. |
+| **Beta** | Implemented and usable, but API, provider behavior, or docs still need hardening before it is frozen. |
 | **Experimental** | Useful prototype or advanced feature; expect changes. |
 | **Planned** | Roadmap item, design, issue, mentorship track, or PR queue item; not a stable user contract. |
 
@@ -41,27 +45,27 @@ The **Status** column in the phase tables below is separate from maturity: **Lan
 
 ## Current Capability Map
 
-| Area | Current state | v1.0 gap |
+| Area | Current state | Gap |
 |------|---------------|----------|
-| **Provider clients** | Chat: OpenAI, Anthropic, Azure OpenAI, Gemini, **Vertex AI**, **AWS Bedrock**, IBM watsonx.ai (Beta), DeepSeek, Cohere, Mistral, OpenRouter, Requesty, Z.ai, Ollama, and a generic `openai-compatible` provider configured from a named section. Embeddings: OpenAI, Voyage, Jina, Ollama. Every provider is a module found on the classpath through the `ProviderDescriptor` SPI, and `llm4s-provider-testkit` lets an external author prove one. | Publish a **generated** provider capability matrix, and grow the testkit into fake-provider contract tests for chat, streaming, tools, structured output, embeddings, image/audio, timeouts, retries, cost, and raw exchange logging. *(ESoC track)* |
-| **Agents** | `llm4s-agent`: core agents, tool calling, handoffs, guardrails (incl. prompt-injection detector), streaming events, async tools, reasoning modes, and state serialization; memory (incl. LLM entity extraction) in `llm4s-memory`. A typed graph runtime (middleware, approval barriers, checkpoints, cancellation) exists as a prototype in `llm4s-agent` ([#1266](https://github.com/llm4s/llm4s/issues/1266)); [1.0 Scope](v1-scope) does not tier it yet. | Publish the agent API, which 1.0 Scope tiers **Frozen at 1.0**, in 0.5.0; settle the graph runtime's tier and graduate it from prototype; durable session stores; Temporal workflows; A2A interop; voice agent loop; replay/debug; compile-test reference apps. *(LFX + ESoC tracks)* |
+| **Provider clients** | Chat: OpenAI, Anthropic, Azure OpenAI, Gemini, **Vertex AI**, **AWS Bedrock**, IBM watsonx.ai (Beta, unverified against the live service), DeepSeek, Cohere, Mistral, xAI (Beta), Perplexity (Beta), OpenRouter, Requesty, Z.ai, Ollama, and a generic `openai-compatible` provider configured from a named section. Embeddings: OpenAI, Voyage, Jina, Cohere, Ollama. Every provider is a module found on the classpath through the `ProviderDescriptor` SPI, and `llm4s-provider-testkit` lets an external author prove one. | Grow the generated [capability matrix](compatibility-matrix) with facts the descriptors declare (structured output, vision, reasoning, stream usage), and grow the testkit into fake-provider contract tests for chat, streaming, tools, structured output, embeddings, image/audio, timeouts, retries, cost, and raw exchange logging. *(ESoC track)* |
+| **Agents** | `llm4s-agent`: core agents, tool calling, handoffs, guardrails (incl. prompt-injection detector), streaming events, async tools, reasoning modes, and state serialization; memory (incl. LLM entity extraction) in `llm4s-memory`. `Agent` runs on the typed graph runtime (middleware, approval barriers, checkpoints, cancellation, subagents; [#1266](https://github.com/llm4s/llm4s/issues/1266), complete), with durable SQLite and PostgreSQL checkpointers, a run queue and `AgentWorker`. | Settle which agent types are `@Stable`; Temporal workflows; A2A interop; voice agent loop; replay/debug; compile-test reference apps. *(LFX + ESoC tracks)* |
 | **RAG and vector stores** | `llm4s-rag` and `llm4s-knowledgegraph`: document loading, chunking, SQLite/pgvector/Qdrant, keyword indexes, hybrid search, reranking, RAGAS-style evaluation, permission-aware RAG, `WebCrawlerLoader` (BFS/robots/rate limits), GraphRAG with an optional Neo4j store. | Sitemap + concurrent + JS crawl; unified cost/latency across RAG; runnable golden-path tutorials; production reference deployments. *(LFX track)* |
 | **Tooling and MCP** | The tool API stays in `llm4s-core`; the built-in tools are in `llm4s-agent-tools`; `llm4s-mcp` has client and server, Streamable HTTP, HTTP+SSE, bearer-token auth, and public-bind protection; workspace isolation is in `llm4s-workspace-*`. | Default-deny policies, allowlists, capability scoping, audit logs, tool-poisoning mitigations, computer-use tool, strict schema validation. *(ESoC tracks)* |
-| **Observability** | Console tracing in core; Langfuse, the trace collector and `CostTracker` in `llm4s-observability`; OpenTelemetry in `llm4s-observability-otel`; Prometheus in `llm4s-observability-prometheus`; tracing backends are discovered through an SPI. Image-generation cost hooks and agent usage summaries exist. | Unified cost/token telemetry across request/agent/session/RAG/multimodal; retention/redaction guidance; agent run replay; regression thresholds on JMH. *(ESoC track)* |
+| **Observability** | Console tracing in core; Langfuse, the trace collector and `CostTracker` in `llm4s-observability`; OpenTelemetry in `llm4s-observability-otel`; Prometheus in `llm4s-observability-prometheus`; Micrometer in `llm4s-observability-micrometer`; tracing backends are discovered through an SPI. Image-generation cost hooks and agent usage summaries exist. | Unified cost/token telemetry across request/agent/session/RAG/multimodal; retention/redaction guidance; agent run replay; regression thresholds on JMH. *(ESoC track)* |
 | **Reliability** | `ReliableClient` supports retry, circuit breaker, deadlines, rate limiting and metrics; every client sends through one HTTP layer that honours a 503's `Retry-After`; a sample exists. | Multi-provider **failover & hedging**; consistent timeouts/retries across providers; health checks. *(LFX track)* |
-| **JVM interop** | `llm4s-java-api` (Java-friendly layer), a Kotlin coroutine API, `llm4s-spring-boot-starter`, `llm4s-effect` (cats-effect) and `llm4s-zio`, plus a Gradle integration guide and `gradle-demo`. These are on `main` and ship in 0.5.0. | Publish them in 0.5.0; Maven quickstart; CI-tested sample projects for each path. |
-| **Docs and examples** | Broad docs and samples, migration guides (`0x-to-1x`), troubleshooting, [1.0 Scope](v1-scope), the [compatibility policy](compatibility-policy), GOVERNANCE/MAINTAINERS/RELEASES, Scaladoc for every module, and install snippets that follow the latest release (checked by `scripts/check-doc-versions.sh`). | Remove/label remaining pseudocode placeholders; runnable golden-path tutorials from capability metadata. |
-| **Security and governance** | Secret scanning, API-key redaction, workspace sandboxing, Dependabot, a **threat model** ([`security.md`](security)), config-policy module + CI gate, MCP auth hardening, DCO checks. | SBOM, default-deny tool/MCP policies, audit guidance, release-gate security suite. *(ESoC track)* |
+| **JVM interop** | `llm4s-java-api` (Java-friendly layer), a Kotlin coroutine API, `llm4s-spring-boot-starter`, `llm4s-effect` (cats-effect), `llm4s-zio`, `llm4s-pekko` (Apache Pekko Streams) and `llm4s-ox` (Ox direct style), `llm4s-java-rag`, `llm4s-reactor` and `llm4s-spring-ai`, plus a Gradle integration guide and `gradle-demo`. The Java, Spring Boot, cats-effect, ZIO and Pekko modules ship from 0.5.0; the Kotlin API, Ox, Java RAG, Reactor and Spring AI modules from 0.6.0. | Maven quickstart; CI-tested sample projects for each path. |
+| **Docs and examples** | Broad docs and samples, the [Migration Guide](migration) and per-version [upgrade entry points](../migrations/), troubleshooting, [1.0 Scope](v1-scope), the [compatibility policy](compatibility-policy), GOVERNANCE/MAINTAINERS/RELEASES, Scaladoc for every module, and install snippets that follow the latest release (checked by `scripts/check-doc-versions.sh`). | Remove/label remaining pseudocode placeholders; runnable golden-path tutorials from capability metadata. |
+| **Security and governance** | Secret scanning, API-key redaction, workspace sandboxing, Dependabot, a **threat model** ([`security.md`](security)), config-policy module + CI gate, MCP auth hardening, DCO checks. | Default-deny tool/MCP policies, audit guidance, release-gate security suite. *(ESoC track)* |
 
 ## Production Readiness Pillars
 
 | Pillar | Current status | Next deliverable |
 |--------|----------------|------------------|
 | **Testing and CI** | Broad suite, Ubuntu/Windows CI, integration suites in tiers (`@Local`, `@Docker`, `@Workspace`, `@Ollama`, `@Cloud`) enforced by `it/itTierCheck`, per-module coverage floors, DCO, config-policy check. | Suite timeouts / hang isolation; split fast/integration/Docker/provider/benchmark jobs. |
-| **API stability** | `@Stable`/`@Experimental` mark a public type's tier in the code; a [compatibility and deprecation policy](compatibility-policy) is published; `frozenDependencyCheck` and `publishedArtifactsCheck` guard the frozen modules and the artifact list; MiMa is wired into the build. | Publish 0.5.0, set the MiMa baseline there, and enforce it from 1.0 once the frozen surface has survived two releases. |
-| **Provider parity** | Broad coverage, one SPI, a provider testkit; uneven feature parity. | Generated capability matrix + fake-provider contracts. |
-| **JVM adoption** | Strong Scala-native design; Java, Kotlin, Spring Boot, cats-effect and ZIO modules on `main`. | Publish them; Maven and Gradle paths with CI-tested runnable samples. |
-| **Security** | Threat model, Dependabot, MCP auth/bind, redaction, config-policy, prompt-injection detector. | Default-deny tool/MCP, allowlists, audit logs, SBOM, release-gate tests. |
+| **API stability** | `@Stable`/`@Experimental` mark a public type's tier in the code; a [compatibility and deprecation policy](compatibility-policy) is published; `frozenDependencyCheck` and `publishedArtifactsCheck` guard the frozen modules and the artifact list; MiMa compares the frozen modules with their 1.0.0 artifacts, the baseline, on every pull request. | Keep the frozen modules compatible across 1.x: a Stable API is deprecated first and removed only in a major release. |
+| **Provider parity** | Broad coverage, one SPI, a provider testkit; uneven feature parity. | Fake-provider contracts; more declared facts in the generated capability matrix. |
+| **JVM adoption** | Strong Scala-native design; Java, Spring Boot, cats-effect and ZIO modules, published from 0.5.0, and Kotlin from 0.6.0. | Maven and Gradle paths with CI-tested runnable samples. |
+| **Security** | Threat model, Dependabot, MCP auth/bind, redaction, config-policy, prompt-injection detector, per-module SBOMs. | Default-deny tool/MCP, allowlists, audit logs, release-gate tests. |
 | **Performance and cost** | JMH module, `CostTracker`, image/agent usage hooks. | Unified cost telemetry; JMH regression thresholds; failover/hedging. |
 | **Documentation trust** | Migrations, troubleshooting, governance docs, 1.0 scope, versioned install snippets, many samples. | Golden-path tutorials generated from tested capability metadata. |
 
@@ -74,7 +78,7 @@ Priority: immediate · partially advanced.
 | Deliverable | Status | Outcome |
 |-------------|--------|---------|
 | Align README, roadmap, release tags, Scala/JDK, provider status | **In progress** | New users see one coherent project state. |
-| CHANGELOG + migration guides | **Landed** | Upgrade path from 0.x documented. |
+| CHANGELOG + migration guides | **Landed** | Upgrade path from 0.x documented in the [Migration Guide](migration). |
 | Threat model + governance docs | **Landed** | Security/governance baselines exist. |
 | Integration suites declare a tier, enforced in the build | **Landed** | A suite that nothing runs fails the build. |
 | Publish a maturity tier for every package | **Landed** | [1.0 Scope](v1-scope) says which packages are safe to build on. |
@@ -83,14 +87,14 @@ Priority: immediate · partially advanced.
 
 ### Phase 1: Define The Stable Spine
 
-Target: **0.5.0** for the baseline, **1.0** for enforcement.
+Target: **0.7.0** for the baseline; **1.0** for the release. Both are released.
 
 | Deliverable | Status | Outcome |
 |-------------|--------|---------|
-| Modularisation: `modules/core` split into per-concern artifacts ([#1126](https://github.com/llm4s/llm4s/issues/1126); slices [#1127](https://github.com/llm4s/llm4s/issues/1127)–[#1133](https://github.com/llm4s/llm4s/issues/1133), [#1242](https://github.com/llm4s/llm4s/issues/1242)) | **In progress** | Carved in the build; published as separate artifacts with 0.5.0 ([#1281](https://github.com/llm4s/llm4s/issues/1281)). |
+| Modularisation: `modules/core` split into per-concern artifacts ([#1126](https://github.com/llm4s/llm4s/issues/1126); slices [#1127](https://github.com/llm4s/llm4s/issues/1127)–[#1133](https://github.com/llm4s/llm4s/issues/1133), [#1242](https://github.com/llm4s/llm4s/issues/1242)) | **Landed** | Published as separate artifacts with 0.5.0 ([#1281](https://github.com/llm4s/llm4s/issues/1281)). |
 | Name stable module boundaries for v1.0 | **Landed** | [1.0 Scope](v1-scope) names each package's tier (Frozen at 1.0, Beta or Experimental). |
 | Stability tiers in code; compatibility and deprecation policy | **Landed** | `@Stable`/`@Experimental`; [policy](compatibility-policy) published. |
-| MiMa binary-compatibility checks | **In progress** | Wired in the build; baseline set at **0.5.0**, enforced from **1.0** once the frozen surface has survived two releases. |
+| MiMa binary-compatibility checks | **Done** | The first baseline was **0.7.0**, for all seven frozen modules (0.5.0, 0.5.1 and 0.6.0 set none); it is **1.0.0** now, and CI compares each frozen module with its 1.0.0 artifact. |
 | Package-level Scaladoc | **In progress** | Public API intent documented; the published Scaladoc covers every module. |
 | Deferred Scala 2.13 support for the frozen spine | **Deferred** | After 1.0 ([#874](https://github.com/llm4s/llm4s/issues/874)); 1.0 is Scala 3 only. |
 
@@ -103,12 +107,12 @@ Target: after the stable spine · **ESoC mentorship track**.
 | Provider SPI, discovery on the classpath, `llm4s-provider-testkit` | **Landed** | Adding a provider is adding a dependency; external authors can prove theirs. |
 | More providers: Vertex AI, AWS Bedrock, IBM watsonx.ai, Jina and Voyage embeddings | **Landed** | Broader cloud and embedding coverage. |
 | Typed capability model + fake-provider contract servers | **Planned (ESoC)** | Behavior comparable without live keys. |
-| Generated provider capability docs | **Planned (ESoC)** | Docs stay aligned with code/tests. |
-| Standardized provider options (base URL, headers, proxy, request IDs, retry-after, errors) | **In progress** | Consistent integrations: base URL, headers and `Retry-After` are handled in one place; proxy and request-ID options are not yet exposed. |
+| Generated provider capability docs | **Landed** ([#2290](https://github.com/llm4s/llm4s/issues/2290)) | The [compatibility matrix](compatibility-matrix) is generated from the descriptors and the build, and CI fails when it drifts. Structured output, vision, reasoning and stream usage are not declared by descriptors yet. |
+| Standardized provider options (base URL, headers, proxy, request IDs, retry-after, errors) | **In progress** | Consistent integrations: base URL, headers, `Retry-After` and the proxy and TLS settings (`llm4s.http`, [#2273](https://github.com/llm4s/llm4s/issues/2273)) are handled in one place; request-ID options are not yet exposed. |
 
 ### Phase 3: JVM Interop And Adoption
 
-Target: before v1.0 beta.
+Target: 1.x; what was not done by v1.0.0 stays open.
 
 | Deliverable | Status | Outcome |
 |-------------|--------|---------|
@@ -116,11 +120,12 @@ Target: before v1.0 beta.
 | Kotlin coroutine API | **Landed** | Idiomatic `suspend` APIs. |
 | Spring Boot starter: `llm4s-spring-boot-starter` | **Landed** | Auto-configuration for Spring users. |
 | cats-effect and ZIO integrations: `llm4s-effect`, `llm4s-zio` | **Landed** | Effect-system users do not wrap a `Result` by hand. |
+| Apache Pekko Streams integration: `llm4s-pekko` | **Landed** | Pekko, Pekko HTTP and Play users get LLM responses and agent runs as a `Source`. |
 | Maven/Gradle quickstarts, CI-tested | **In progress** | Gradle guide and `gradle-demo` exist; JVM users can start without sbt, and the samples must stay runnable in CI. |
 
 ### Phase 4: Security And Governance
 
-Target: before v1.0 RC · **ESoC mentorship track** for hardening.
+Target: before or after v1.0, as each lands · **ESoC mentorship track** for hardening.
 
 | Deliverable | Status | Outcome |
 |-------------|--------|---------|
@@ -129,11 +134,12 @@ Target: before v1.0 RC · **ESoC mentorship track** for hardening.
 | MCP auth + public-bind protection | **Landed** | Baseline MCP transport safety. |
 | Default-deny tool/MCP policies, allowlists, audit logs | **Planned (ESoC)** | Safer production defaults. |
 | Tool poisoning / prompt-injection guidance beyond the detector | **Planned (ESoC)** | MCP treated as a security boundary. |
-| SBOM + release-gate security tests | **Planned** | Auditable release artifacts. |
+| Per-module SBOMs on each GitHub Release ([SBOM](sbom)) | **Landed** | Auditable release artifacts. |
+| Release-gate security tests | **Planned** | Security regressions block a release. |
 
 ### Phase 5: Reliability, Cost, Observability, And Scale
 
-Target: v1.0 RC · **LFX + ESoC tracks**.
+Target: before or after v1.0, as each lands · **LFX + ESoC tracks**.
 
 | Deliverable | Status | Outcome |
 |-------------|--------|---------|
@@ -142,7 +148,7 @@ Target: v1.0 RC · **LFX + ESoC tracks**.
 | Staged-deployment template (dev, staging, prod) | **Landed** | A copyable rollout pattern with a health gate. |
 | Multi-provider failover & hedging | **Planned (LFX)** | Graceful degradation across providers. |
 | Unified cost & token telemetry | **Planned (ESoC)** | Spend control across agents/RAG/multimodal. |
-| Persistent session store (Redis/Postgres) | **Planned (LFX)** | Resume conversations across restarts. |
+| Persistent agent threads (SQLite, PostgreSQL checkpointers) | **Landed** | Resume conversations across restarts and machines ([durable checkpointers](../guide/agents/durable-checkpointers)). |
 | Durable Temporal workflows | **Planned (ESoC)** | Crash-safe long-running agents. |
 | Health checks; JMH regression thresholds; reference apps | **Planned** | Production-operable defaults. |
 
@@ -154,7 +160,11 @@ Target: v1.0 RC · **LFX + ESoC tracks**.
 | **v0.3.4** | Dependency updates, Docker image fix, Scaladoc for `LLMCompressor` and `ContextManager`. |
 | **v0.4.0** | Every published artifact renamed to `llm4s-*` (coordinates only; no API or package change). |
 | **v0.4.1** | Fixes to the Neo4j and Qdrant stores, and integration suites that had been run by nothing now run in tiers. |
-| **On `main`, shipping in 0.5.0** | The modular split (slices 1–7); the provider SPI and testkit; Bedrock, watsonx.ai and Jina providers; `llm4s-java-api`, Kotlin, Spring Boot, cats-effect and ZIO modules; the typed graph runtime prototype; the `@Stable`/`@Experimental` tiers, the compatibility policy and MiMa wiring; the staged-deployment template. |
+| **v0.5.0** | The modular split (slices 1–7); the provider SPI and testkit; Bedrock, watsonx.ai and Jina providers; `llm4s-java-api`, Spring Boot, cats-effect and ZIO modules; the typed graph runtime prototype; the `@Stable`/`@Experimental` tiers, the compatibility policy and MiMa wiring; the staged-deployment template. |
+| **v0.5.1** | Multimodal content parts in user messages and tool results; the agent harness's backend SPIs (`FileBackend`, `SandboxBackend`, `LongTermStore`), filesystem tools, context management (summarisation, tool-output offload), Agent Skills, instruction memory (`AGENTS.md`) and the harness profile (`HarnessProfile`). |
+| **v0.6.0** | Typed subagents (child threads, budgets, supervision, nested streams); `PostgresCheckpointer`, the durable run queue and `AgentWorker`; `Secret` credentials, `apiKeyFile` and `ApiKeyProvider`; content-free tracing by default and the OpenTelemetry GenAI conventions; xAI, Perplexity and Entra ID for Azure; the Java agent, streaming, tools and RAG facades; the first published `llm4s-kotlin-api`; `llm4s-ox`, `llm4s-reactor`, `llm4s-capabilities`, `llm4s-prompt`, `llm4s-tapir`, `llm4s-repl` and `llm4s-doctor`; Elasticsearch/OpenSearch and Redis vector stores. |
+| **v0.7.0** | The API review of the seven frozen modules, finished: one model call contract (typed `FinishReason`; content-filter stops, cut streams and broken tool calls are errors), one retry rule and typed errors, `thinking`, `promptCache` and `serviceTier`, `ModelName`/`ProviderId` newtypes, final provider clients, a tiered `llm4s-agent` with admission-time guardrails and checkpoint encryption, streaming RAG answers, SLSA build provenance. The release the MiMa baseline is set at. |
+| **v1.0.0** | The stability release: the compatibility promise for the seven frozen modules, and semantic versioning from here. Since 0.7.0: an error's provider is a `ProviderId`, a cut-off `withOutput` answer ends `Truncated`, Anthropic's `max_tokens` default follows the model, penalties are sent or reported, and the Scalafix rules are published as `org.llm4s::llm4s-scalafix`. |
 
 ## Community Mentorship Tracks (2026)
 
@@ -204,9 +214,9 @@ Broader idea list (agents, RAG, data pipelines, hardware design, demos): [GSoC P
 
 | Area | Direction |
 |------|-----------|
-| **Pre-1.0 releases** | Regular previews while APIs stabilize. 0.4.x was the artifact rename and fixes; **0.5.0** completes the modularisation, publishes the separate artifacts, and sets the MiMa baseline. |
-| **v1.0** | Freeze the stable modules once they have survived two releases, publish a migration guide, document known limitations, and require compatibility/security/performance gates. Scala 3 only. |
-| **Post-1.0** | Semantic Versioning with binary compatibility checks for stable modules; deferred Scala 2.13 support for the frozen spine is considered then ([#874](https://github.com/llm4s/llm4s/issues/874)). Experimental modules may retain separate compatibility notes. |
+| **Pre-1.0 releases** | Previews while the APIs stabilized. 0.4.x was the artifact rename and fixes; **0.5.0** completed the modularisation and published the separate artifacts; **0.6.0** added subagents and production agent adapters; **0.7.0** set the MiMa baseline. |
+| **v1.0** | Released 2026-11-25, the release after the 0.7.0 baseline, with none in between ([After the baseline](api-stability#after-the-baseline)): the frozen modules are binary compatible across 1.x, the Scalafix migration rules are published, known limitations are documented. Scala 3 only. |
+| **1.x** | Semantic Versioning with binary compatibility checks for stable modules, minor releases at most about once a quarter, since each release costs part of the Sonatype quota; deferred Scala 2.13 support for the frozen spine is considered then ([#874](https://github.com/llm4s/llm4s/issues/874)). Experimental modules may retain separate compatibility notes. |
 
 ## Design Documents
 
@@ -214,8 +224,8 @@ Detailed technical designs are in [docs/design](https://github.com/llm4s/llm4s/t
 
 | Document | Purpose |
 |----------|---------|
-| [Agent Framework Roadmap](https://github.com/llm4s/llm4s/blob/main/docs/design/agent-framework-roadmap.md) | Agent feature comparison and implementation history. |
-| [Typed Agent Runtime Design](https://github.com/llm4s/llm4s/blob/main/docs/design/typed-agent-runtime-design.md) | Proposed graph runtime, Deep Agents capability roadmap, and compatibility/migration strategy. |
+| [Agent Framework Roadmap](https://github.com/llm4s/llm4s/blob/main/docs/design/agent-framework-roadmap.md) | Agent feature comparison and implementation history (superseded in part by the typed runtime). |
+| [Typed Agent Runtime Design](https://github.com/llm4s/llm4s/blob/main/docs/design/typed-agent-runtime-design.md) | The typed graph runtime `Agent` runs on, its stage slices, and the Deep Agents capability roadmap. |
 | [Agent Framework Gap Analysis](https://github.com/llm4s/llm4s/blob/main/docs/design/agent-framework-gap-analysis-deepagents-2026.md) | Current LLM4S capability inventory and comparison with LangGraph and Deep Agents. |
 | [Phase 1.1: Conversations](https://github.com/llm4s/llm4s/blob/main/docs/design/phase-1.1-functional-conversation-management.md) | Functional conversation management design. |
 | [Phase 1.2: Guardrails](https://github.com/llm4s/llm4s/blob/main/docs/design/phase-1.2-guardrails-framework.md) | Input/output validation framework. |

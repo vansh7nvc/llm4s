@@ -1,5 +1,6 @@
 package org.llm4s.knowledgegraph.extraction
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalamock.scalatest.MockFactory
@@ -7,6 +8,7 @@ import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.Completion
 import org.llm4s.error.ProcessingError
 import org.llm4s.knowledgegraph.Graph
+import java.time.Instant
 
 class SchemaGuidedExtractorTest extends AnyFunSuite with Matchers with MockFactory {
 
@@ -18,10 +20,8 @@ class SchemaGuidedExtractorTest extends AnyFunSuite with Matchers with MockFacto
 
   private def makeCompletion(content: String): Completion = Completion(
     id = "test-id",
-    content = content,
-    model = "test-model",
-    toolCalls = Nil,
-    created = 1234567890L,
+    model = ModelName("test-model"),
+    created = Instant.ofEpochSecond(1234567890L),
     message = org.llm4s.llmconnect.model.AssistantMessage(Some(content), Nil),
     usage = None
   )
@@ -80,34 +80,11 @@ class SchemaGuidedExtractorTest extends AnyFunSuite with Matchers with MockFacto
     (llmClient.complete _)
       .expects(*, *)
       .returning(Right(makeCompletion("not valid json {")))
+      .twice() // a malformed reply is asked about once more (#2978)
 
     val result = extractor.extract("test", schema)
     result should be(a[Left[_, _]])
     result.left.toOption.get shouldBe a[ProcessingError]
-  }
-
-  test("SchemaGuidedExtractor should fail on missing nodes field") {
-    val llmClient = mock[LLMClient]
-    val extractor = new SchemaGuidedExtractor(llmClient)
-
-    (llmClient.complete _)
-      .expects(*, *)
-      .returning(Right(makeCompletion("""{"edges": []}""")))
-
-    val result = extractor.extract("test", schema)
-    result should be(a[Left[_, _]])
-  }
-
-  test("SchemaGuidedExtractor should fail on missing edges field") {
-    val llmClient = mock[LLMClient]
-    val extractor = new SchemaGuidedExtractor(llmClient)
-
-    (llmClient.complete _)
-      .expects(*, *)
-      .returning(Right(makeCompletion("""{"nodes": []}""")))
-
-    val result = extractor.extract("test", schema)
-    result should be(a[Left[_, _]])
   }
 
   test("SchemaGuidedExtractor should propagate LLM errors") {

@@ -19,7 +19,7 @@ depends on this module for it, never the other way round. The providers register
 
 ## Providers
 
-All six are chat providers on `OpenAICompatibleClient`; each differs only by its *dialect* (headers,
+All seven are chat providers on `OpenAICompatibleClient`; each differs only by its *dialect* (headers,
 role names, reasoning and tool-call decoding).
 
 | Id | Default base URL | Key (shared `llm4s.credentials.<id>.apiKey`) |
@@ -30,6 +30,7 @@ role names, reasoning and tool-call decoding).
 | `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
 | `mistral` (Beta) | `https://api.mistral.ai` | `MISTRAL_API_KEY` |
 | `cohere` (Beta) | `https://api.cohere.ai/compatibility/v1` | `COHERE_API_KEY` |
+| `xai` (Beta) | `https://api.x.ai/v1` | `XAI_API_KEY` |
 
 ## Configuration
 
@@ -38,9 +39,8 @@ section's own `apiKey`, else the shared `llm4s.credentials.<id>.apiKey` that thi
 `reference.conf` binds to the variable above. `openrouter` also accepts an optional `organization`.
 
 ```hocon
+llm4s.defaultProvider = "deepseek-main"       # the default section
 llm4s.providers {
-  provider = "deepseek-main"       # the default section
-
   deepseek-main {
     provider = "deepseek"
     model    = "deepseek-chat"
@@ -87,9 +87,10 @@ import org.llm4s.config.Llm4sConfig
 import org.llm4s.llmconnect.LLMConnect
 import org.llm4s.llmconnect.model._
 import org.llm4s.model.ModelRegistryService
+import org.llm4s.types.ProviderModelTypes.ProviderName
 
 val reply = for {
-  providerConfig  <- Llm4sConfig.provider("deepseek-main")
+  providerConfig  <- Llm4sConfig.provider(ProviderName("deepseek-main"))
   registryService <- Llm4sConfig.modelRegistryService()
   given ModelRegistryService = registryService
   client     <- LLMConnect.getClient(providerConfig)
@@ -108,8 +109,8 @@ val reply = for {
 - **Reasoning and thinking:** DeepSeek, Z.ai, OpenRouter and Mistral return the model's reasoning on
   the message's `thinking` and send it back on later turns. `CompletionOptions.reasoning` is sent by
   OpenRouter (`reasoning_effort` for OpenAI reasoning models, a `thinking` budget for Anthropic ones)
-  and Z.ai (`reasoning_effort` or `thinking.type`, by GLM model family; GLM-5.3 cannot disable
-  thinking, so `ReasoningEffort.None` sends `low` and logs a warning once).
+  and Z.ai (`reasoning_effort` or `thinking.type`, by GLM model family; GLM-5.3 and GLM-5.4 cannot
+  disable thinking, so `Thinking.Off` sends `low`, reported on the completion as adjusted).
 - **Model listing:** the generic provider, `deepseek`, `openrouter` and `mistral` can list models;
   `zai` and `cohere` cannot.
 

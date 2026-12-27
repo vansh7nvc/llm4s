@@ -1,5 +1,8 @@
 package org.llm4s.effect.cats
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+
 import java.util.concurrent.TimeUnit
 
 import cats.effect.{ Deferred, IO }
@@ -7,15 +10,18 @@ import cats.effect.kernel.Outcome
 import cats.effect.unsafe.implicits.global
 import cats.syntax.parallel.*
 import org.llm4s.agent.testkit.Fixtures
+import org.llm4s.effect.contract.StreamingBridgeContract
 import org.llm4s.error.SimpleError
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.{ AssistantMessage, Completion, CompletionOptions, Conversation, StreamedChunk }
+import org.llm4s.testkit.{ Reply, ScriptedLLMClient }
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import scala.concurrent.Await
 import scala.concurrent.duration.*
+import java.time.Instant
 
 /**
  * Real-concurrency behaviour of the streaming bridge. Every wait is a latch, a Deferred or a spin on
@@ -25,7 +31,7 @@ import scala.concurrent.duration.*
  * to enumerate, so leak detection here relies on the Counting/ParksAfterFirst fixtures' thread-exit
  * signals, already asserted by the backpressure and early-termination tests below.
  */
-class LLMClientIOConcurrencySpec extends AnyFlatSpec with Matchers {
+class LLMClientIOConcurrencySpec extends AnyFlatSpec with TestTimeLimit with Matchers {
   import Fixtures.*
 
   private val Safety = 60.seconds
@@ -40,7 +46,7 @@ class LLMClientIOConcurrencySpec extends AnyFlatSpec with Matchers {
   // ---- backpressure -------------------------------------------------------------------------
 
   "streamComplete" should "block the producer when the bounded queue is full and resume when the consumer drains" in {
-    val counting = new Counting(100000)
+    val counting = new Counting(10000)
     val gate     = Deferred.unsafe[IO, Unit]
     val result = stream(counting.client)
       .evalTap(c => if (c.id == "c0") gate.get else IO.unit)
@@ -54,15 +60,29 @@ class LLMClientIOConcurrencySpec extends AnyFlatSpec with Matchers {
     }
     // Capacity is 64 and the producer is typically stopped at 66; fs2/cats-effect scheduling lets it
     // run ahead occasionally (up to ~1500 observed in 1 of 200 runs), so the bound is generous.
-    // An unbounded buffer lets all 100000 through.
-    counting.entered.get() should be <= 10000
+    // An unbounded buffer lets all 10000 through.
+    counting.entered.get() should be <= 5000
 
     run(gate.complete(()))
-    Await.result(result, Safety).map(_.id) shouldBe ids(100000)
+    Await.result(result, Safety).map(_.id) shouldBe ids(10000)
     counting.finished.get() shouldBe true
   }
 
   // ---- early termination ----------------------------------------------------------------------
+
+  it should "hold the provider to the bounded buffer when the consumer stops early" in {
+    // 2 taken, 64 in the queue and one pull of at most 64. Without a limit on that pull it drains the queue for as long
+    // as the provider keeps it non-empty, and take(2) sees nothing until the provider has run through most of its chunks.
+    val worst = (1 to 300).map { _ =>
+      val counting = new StreamingBridgeContract.Counting(
+        ScriptedLLMClient.sequence(Reply.text("x" * 5000)).withChunkSize(1)
+      )
+      run(LLMClientIO[IO](counting).streamComplete(StreamingBridgeContract.conversation).take(2).compile.drain)
+      counting.ended.await(Safety.toSeconds, TimeUnit.SECONDS) shouldBe true
+      counting.emitted.get()
+    }.max
+    worst should be <= 200
+  }
 
   it should "interrupt the producer exactly once and release its thread on early take" in {
     val parks = new ParksAfterFirst
@@ -74,7 +94,7 @@ class LLMClientIOConcurrencySpec extends AnyFlatSpec with Matchers {
   }
 
   it should "terminate and interrupt a producer that is blocked on a full queue when the consumer stops early" in {
-    val counting = new Counting(100000)
+    val counting = new Counting(10000)
     val gate     = Deferred.unsafe[IO, Unit]
     val result = stream(counting.client)
       .evalTap(_ => gate.get)
@@ -135,7 +155,7 @@ class LLMClientIOConcurrencySpec extends AnyFlatSpec with Matchers {
   }
 
   it should "interrupt a producer blocked on a full queue when the consuming fiber is cancelled" in {
-    val counting = new Counting(100000)
+    val counting = new Counting(10000)
     val gate     = Deferred.unsafe[IO, Unit]
     val fiber    = stream(counting.client).evalTap(_ => gate.get).compile.drain.start.unsafeRunSync()
     awaitBlocked(counting)
@@ -210,15 +230,22 @@ class LLMClientIOConcurrencySpec extends AnyFlatSpec with Matchers {
     val client = new LLMClient {
       def complete(c: Conversation, o: CompletionOptions): Result[Completion] = {
         val key = c.messages.head.content
-        Right(Completion(id = "id", created = 0L, content = key, model = "m", message = AssistantMessage(Some(key))))
+        Right(
+          Completion(
+            id = "id",
+            created = Instant.EPOCH,
+            model = ModelName("m"),
+            message = AssistantMessage(Some(key))
+          )
+        )
       }
-      def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] = {
+      def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] = {
         val key = c.messages.head.content
-        (0 until perStream).foreach(i => onChunk(StreamedChunk(id = s"$key-$i", content = Some(key))))
+        (0 until perStream).foreach(i => onChunk(StreamedChunk(id = s"$key-$i", contentDelta = Some(key))))
         Right(completion)
       }
-      def getContextWindow(): Int     = 4096
-      def getReserveCompletion(): Int = 256
+      def contextWindow: Int     = 4096
+      def reserveCompletion: Int = 256
     }
     val io = LLMClientIO[IO](client)
     val results = run(

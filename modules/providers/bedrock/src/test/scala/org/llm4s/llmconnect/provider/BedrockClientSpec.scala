@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ModelName }
+
+import org.llm4s.security.Secret
 import com.sun.net.httpserver.HttpExchange
 import org.llm4s.error.{ AuthenticationError, NetworkError, RateLimitError, ServiceError, ValidationError }
 import org.llm4s.llmconnect.config.{ BedrockConfig, BedrockCredentials }
@@ -36,7 +39,7 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
     options: CompletionOptions = CompletionOptions()
   ) = {
     val chunks = ListBuffer.empty[StreamedChunk]
-    val result = client.streamComplete(conv, options, chunk => chunks += chunk)
+    val result = client.streamComplete(conv, options)(chunk => chunks += chunk)
     (result, chunks.toList)
   }
 
@@ -47,8 +50,26 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
         val completion = new BedrockClient(config(url)).complete(conversation, CompletionOptions()).toOption.value
 
         completion.content shouldBe "Hello! How can I help you?"
-        completion.model shouldBe Model
+        completion.model.asString shouldBe Model
         completion.usage.map(u => (u.promptTokens, u.completionTokens, u.totalTokens)) shouldBe Some((10, 8, 18))
+      }
+    }
+
+    "report a requested reasoning effort as dropped, from complete and from a stream (RFC 0008)" in {
+      // the Converse request carries no model-specific reasoning field yet, so it is reported, not dropped silently
+      val dropped =
+        List(
+          RequestAdjustment.Dropped(RequestOption.Reasoning, s"reasoning effort is not sent to $Model by this client")
+        )
+      val reasoning = CompletionOptions().withReasoning(ReasoningEffort.High)
+      withServer("/") { exchange =>
+        if (isStreamRequest(exchange)) sendEventStream(exchange, textStream("Hi", " there"))
+        else sendJsonResponse(exchange, 200, converseResponse("Hi"))
+      } { url =>
+        val client = new BedrockClient(config(url))
+        client.complete(conversation, reasoning).toOption.value.adjustments shouldBe dropped
+        collect(client, options = reasoning)._1.toOption.value.adjustments shouldBe dropped
+        client.complete(conversation, CompletionOptions()).toOption.value.adjustments shouldBe empty
       }
     }
 
@@ -66,7 +87,8 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
             UserMessage("2+2?")
           )
         )
-        new BedrockClient(config(url)).complete(conv, CompletionOptions(maxTokens = Some(100), temperature = 0.25))
+        new BedrockClient(config(url))
+          .complete(conv, CompletionOptions(maxTokens = Some(100), temperature = Some(0.25)))
       }
 
       val (path, body) = seen.value
@@ -92,7 +114,9 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
         sendJsonResponse(exchange, 200, converseResponse("ok"))
       } { url =>
         val withToken =
-          config(url).copy(credentials = Some(BedrockCredentials("AKIDEXAMPLE", "secret", Some("session-token-1"))))
+          config(url).copy(credentials =
+            Some(BedrockCredentials(Secret("AKIDEXAMPLE"), Secret("secret"), Some(Secret("session-token-1"))))
+          )
         new BedrockClient(withToken).complete(conversation, CompletionOptions())
       }
 
@@ -118,7 +142,7 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
       withServer("/")(sendJsonResponse(_, 200, body)) { url =>
         val completion = new BedrockClient(config(url)).complete(conversation, CompletionOptions()).toOption.value
         completion.toolCalls should have size 1
-        completion.toolCalls.head.id shouldBe "tc-42"
+        completion.toolCalls.head.id shouldBe ToolCallId("tc-42")
         completion.toolCalls.head.name shouldBe "get_weather"
         completion.toolCalls.head.arguments("location").str shouldBe "Paris"
         completion.toolCalls.head.arguments("days").num shouldBe 3.0
@@ -131,18 +155,18 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
         body = bodyOf(exchange)
         sendJsonResponse(exchange, 200, converseResponse("The weather is 22C"))
       } { url =>
-        val tool = ToolBuilder[Map[String, Any], String](
+        val tool = ToolBuilder[String](
           "get_weather",
           "Returns current weather for a location",
           Schema
             .`object`[Map[String, Any]]("Weather params")
             .withProperty(Schema.property("location", Schema.string("City name")))
-        ).withHandler(_ => Right("sunny")).buildSafe().toOption.get
+        ).withHandler(_ => Right("sunny")).build().toOption.get
         val conv = Conversation(
           Seq(
             UserMessage("What is the weather in London?"),
-            AssistantMessage(None, Seq(ToolCall("tc-1", "get_weather", ujson.Obj("location" -> "London")))),
-            ToolMessage(toolCallId = "tc-1", content = """{"temp": 22}""")
+            AssistantMessage(None, Seq(ToolCall(ToolCallId("tc-1"), "get_weather", ujson.Obj("location" -> "London")))),
+            ToolMessage(toolCallId = ToolCallId("tc-1"), content = """{"temp": 22}""")
           )
         )
         new BedrockClient(config(url)).complete(conv, CompletionOptions(tools = Seq(tool)))
@@ -179,7 +203,7 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
       }
 
       exchanges should have size 1
-      exchanges.head.provider shouldBe "bedrock"
+      exchanges.head.provider.asString shouldBe "bedrock"
       exchanges.head.model shouldBe Some(Model)
       exchanges.head.requestBody should include("Hello")
       exchanges.head.responseBody.value should include("Logged response")
@@ -199,8 +223,10 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
       failWith(429, "ThrottlingException") shouldBe a[RateLimitError]
     }
 
-    "map ServiceQuotaExceededException (400) to RateLimitError" in {
-      failWith(400, "ServiceQuotaExceededException") shouldBe a[RateLimitError]
+    "map ServiceQuotaExceededException (400) to a ServiceError that is not retried (#3132)" in {
+      val error = failWith(400, "ServiceQuotaExceededException")
+      error shouldBe a[org.llm4s.error.ServiceError]
+      error.isRetryable shouldBe false
     }
 
     "map ValidationException (400) to ValidationError" in {
@@ -216,7 +242,7 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
     }
 
     "map InternalServerException (500) to ServiceError carrying the status" in {
-      failWith(500, "InternalServerException") should matchPattern { case e: ServiceError if e.httpStatus == 500 => }
+      failWith(500, "InternalServerException") should matchPattern { case e: ServiceError if e.status == 500 => }
     }
 
     "map a failure to reach Bedrock at all to NetworkError, not UnknownError" in {
@@ -234,12 +260,12 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
       } { url =>
         val (result, chunks) = collect(new BedrockClient(config(url)))
 
-        chunks.flatMap(_.content) shouldBe List("Hel", "lo!")
+        chunks.flatMap(_.contentDelta) shouldBe List("Hel", "lo!")
         val completion = result.toOption.value
         completion.content shouldBe "Hello!"
-        completion.model shouldBe Model
+        completion.model.asString shouldBe Model
         completion.usage.map(u => (u.promptTokens, u.completionTokens)) shouldBe Some((10, 5))
-        chunks.last.finishReason shouldBe Some("end_turn")
+        chunks.last.finishReason shouldBe Some(FinishReason.Stop)
       }
     }
 
@@ -278,7 +304,7 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
         val completion = result.toOption.value
         completion.toolCalls should have size 1
         completion.message.toolCalls shouldBe completion.toolCalls
-        completion.toolCalls.head.id shouldBe "tc-9"
+        completion.toolCalls.head.id shouldBe ToolCallId("tc-9")
         completion.toolCalls.head.name shouldBe "get_weather"
         completion.toolCalls.head.arguments("location").str shouldBe "Rome"
       }
@@ -311,7 +337,7 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
       val frames = Seq(textDelta("partial"), exceptionFrame("throttlingException", "slow down"))
       withServer("/")(sendEventStream(_, frames)) { url =>
         val (result, chunks) = collect(new BedrockClient(config(url)))
-        chunks.flatMap(_.content) shouldBe List("partial")
+        chunks.flatMap(_.contentDelta) shouldBe List("partial")
         result.left.toOption.value shouldBe a[RateLimitError]
       }
     }
@@ -350,7 +376,7 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
       client.close()
       client.close() // idempotent
       client.complete(conversation, CompletionOptions()).isLeft shouldBe true
-      client.streamComplete(conversation, CompletionOptions(), _ => ()).isLeft shouldBe true
+      client.streamComplete(conversation, CompletionOptions())(_ => ()).isLeft shouldBe true
     }
 
     "close an async client that streaming started" in {
@@ -378,13 +404,13 @@ class BedrockClientSpec extends AnyWordSpec with Matchers {
 
     "report its context window and completion reserve from the config" in {
       val client = new BedrockClient(config("http://localhost:1"))
-      client.getContextWindow() shouldBe 32000
-      client.getReserveCompletion() shouldBe 4096
+      client.contextWindow shouldBe 32000
+      client.reserveCompletion shouldBe 4096
     }
 
     "build with the default credential chain when the config names no credentials" in {
       BedrockClient(
-        BedrockConfig("us-east-1", Model, 32000, 4096, endpointUrl = Some("http://localhost:1"))
+        BedrockConfig("us-east-1", ModelName(Model), 32000, 4096, endpointUrl = Some(BaseUrl("http://localhost:1")))
       ).isRight shouldBe true
     }
   }

@@ -1,14 +1,17 @@
 package org.llm4s.knowledgegraph.query
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalamock.scalatest.MockFactory
-import org.llm4s.knowledgegraph.{ Edge, Node }
+import org.llm4s.knowledgegraph.{ Edge, Graph, Node }
 import org.llm4s.testutil.SmallStack
-import org.llm4s.knowledgegraph.storage.{ Direction, InMemoryGraphStore }
+import org.llm4s.knowledgegraph.storage.{ Direction, GraphSchema, InMemoryGraphStore }
+import org.llm4s.types.Result
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.{ AssistantMessage, Completion }
 import org.llm4s.error.ProcessingError
+import java.time.Instant
 
 class GraphQueryTranslatorTest extends AnyFunSuite with Matchers with MockFactory {
 
@@ -24,10 +27,8 @@ class GraphQueryTranslatorTest extends AnyFunSuite with Matchers with MockFactor
 
   private def makeCompletion(content: String): Completion = Completion(
     id = "test-id",
-    content = content,
-    model = "test-model",
-    toolCalls = Nil,
-    created = 1234567890L,
+    model = ModelName("test-model"),
+    created = Instant.ofEpochSecond(1234567890L),
     message = AssistantMessage(Some(content), Nil),
     usage = None
   )
@@ -221,6 +222,39 @@ class GraphQueryTranslatorTest extends AnyFunSuite with Matchers with MockFactor
     schema should include("Organization")
     schema should include("WORKS_FOR")
     schema should include("KNOWS")
+    schema should include("(Person)-[:WORKS_FOR]->(Organization)")
+    schema should include("Person: properties=[name]")
+  }
+
+  test("buildSchemaContext reads GraphStore.schema, never the whole graph (#3336)") {
+    val store = new InMemoryGraphStore() {
+      override def loadAll(): Result[Graph] = Left(ProcessingError("test", "loadAll must not be called"))
+      override def schema(maxEntries: Int): Result[GraphSchema] =
+        Right(GraphSchema.empty.copy(nodeLabels = Seq("Person"), relationshipTypes = Seq("KNOWS")))
+    }
+    val schema = new GraphQueryTranslator(mock[LLMClient], store).buildSchemaContext().toOption.get
+    schema should include("Node Labels: Person")
+    schema should include("Relationship Types: KNOWS")
+  }
+
+  test("buildSchemaContext lists at most maxSchemaEntries labels and types and says it cut (#3336)") {
+    val store = new InMemoryGraphStore()
+    (0 until 5).foreach(i => store.upsertNode(Node(s"n$i", s"Label$i")))
+    (0 until 4).foreach(i => store.upsertEdge(Edge(s"n$i", s"n${i + 1}", s"REL_$i")))
+    val schema =
+      new GraphQueryTranslator(mock[LLMClient], store, maxSchemaEntries = 2).buildSchemaContext().toOption.get
+    schema should include("Node Labels: Label0, Label1 (truncated: the graph has more than 2)")
+    schema should include("Relationship Types: REL_0, REL_1 (truncated: the graph has more than 2)")
+    (schema should not).include("Label3") // Label2 appears only as the target of REL_1
+    (schema should not).include("REL_2")
+  }
+
+  test("GraphQueryTranslator refuses maxSchemaEntries below 1") {
+    an[IllegalArgumentException] should be thrownBy new GraphQueryTranslator(
+      mock[LLMClient],
+      new InMemoryGraphStore(),
+      maxSchemaEntries = 0
+    )
   }
 
   test("parseQueryResponse should handle find_neighbors without optional fields") {

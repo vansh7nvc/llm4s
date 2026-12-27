@@ -1,12 +1,12 @@
 package org.llm4s.config
 
 import org.llm4s.annotation.Stable
-import org.llm4s.config.ProvidersConfigModel.{ BaseUrl, NamedProviderConfig, ProviderId }
+import org.llm4s.types.ProviderModelTypes.{ ApiKey, BaseUrl, ModelName, ProviderId }
 import org.llm4s.error.ValidationError
 import org.llm4s.http.HttpResponse.*
 import org.llm4s.http.Llm4sHttpClient
 import org.llm4s.llmconnect.config.GeminiConfig
-import org.llm4s.types.ProviderModelTypes.{ ApiKey, ModelName }
+import org.llm4s.llmconnect.provider.GeminiProvider
 import org.llm4s.types.Result
 import org.llm4s.util.BoundedJson
 
@@ -28,7 +28,8 @@ object GeminiModelLister extends ProviderModelLister:
     for
       gemini <- config.requireProvider(ProviderId("gemini"))
       apiKey <- gemini.requireApiKey
-      baseUrl = gemini.baseUrlOrDefault(GeminiConfig.DEFAULT_BASE_URL)
+      // Normalised as the chat client's is (GeminiConfig.fromValues), so both call the same API root.
+      baseUrl = GeminiConfig.normalizeBaseUrl(gemini.baseUrlOrDefault(GeminiConfig.DEFAULT_BASE_URL))
       models <- listGeminiModels(baseUrl, apiKey, httpClient)
     yield models
 
@@ -47,8 +48,8 @@ object GeminiModelLister extends ProviderModelLister:
           params = Map("pageSize" -> "1000") ++ pageToken.map("pageToken" -> _),
           timeout = 10.seconds
         )
-        .mapServiceError("gemini", "Failed to discover models")
-      okResponse <- response.ensureSuccess("gemini")
+        .mapServiceError(GeminiProvider.id, "Failed to discover models")
+      okResponse <- response.ensureSuccess(GeminiProvider.id)
       json       <- readBody(okResponse.body)
       page       <- parseGeminiPage(json)
       all = acc ++ page.models

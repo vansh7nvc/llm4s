@@ -1,5 +1,8 @@
 package org.llm4s.samples.dashboard.providersetup
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.{ ModelName, ProviderId, ProviderName }
+import org.llm4s.security.Secret
 import org.llm4s.config.DiscoveredModel
 import org.llm4s.error.{ LLMError, ValidationError }
 import org.llm4s.llmconnect.config.*
@@ -10,7 +13,6 @@ import org.llm4s.model.ModelRegistryService
 import org.llm4s.samples.dashboard.providersetup.ProviderSetupMessages.*
 import org.llm4s.samples.dashboard.providersetup.ProviderSetupModel.*
 import org.llm4s.samples.dashboard.shared.DashboardSupport
-import org.llm4s.types.ProviderModelTypes.{ ProviderId, ProviderName }
 import org.llm4s.types.Result
 import termflow.tui.{ Cmd, RuntimeCtx }
 
@@ -50,7 +52,7 @@ private[providersetup] object ProviderSetupRuntime:
           ConfiguredProvider(
             name = name.asName,
             providerId = cfg.providerId.asString,
-            modelName = cfg.model,
+            modelName = cfg.model.asString,
             discoveredModels = models,
             discoveryDetail = detail,
             isDefault = defaultName == name.asName
@@ -205,7 +207,7 @@ private[providersetup] object ProviderSetupRuntime:
             input,
             "Session override for the default provider needs `set base-url <url>`."
           )
-          config <- OllamaConfig.fromValues(model, baseUrl).left.map(_.message)
+          config <- OllamaConfig.fromValues(ModelName(model), BaseUrl(baseUrl)).left.map(_.message)
         yield activeSession(
           providerId = "ollama",
           model = model,
@@ -218,10 +220,10 @@ private[providersetup] object ProviderSetupRuntime:
           apiKey <- requiredApiKey(input, "Session override for OpenAI needs `set api-key <key>`.")
           config <- OpenAIConfig
             .fromValues(
-              model,
+              ModelName(model),
               apiKey,
-              input.organization,
-              input.baseUrl.getOrElse(OpenAIProvider.DEFAULT_BASE_URL)
+              input.baseUrl.map(BaseUrl(_)).getOrElse(OpenAIProvider.DEFAULT_BASE_URL),
+              input.organization
             )
             .left
             .map(_.message)
@@ -238,9 +240,9 @@ private[providersetup] object ProviderSetupRuntime:
           apiKey   <- requiredApiKey(input, "Session override for Azure OpenAI needs `set api-key <key>`.")
           config <- AzureConfig
             .fromValues(
-              model,
-              endpoint,
+              ModelName(model),
               apiKey,
+              BaseUrl(endpoint),
               input.apiVersion.getOrElse(AzureConfig.DEFAULT_API_VERSION)
             )
             .left
@@ -256,7 +258,11 @@ private[providersetup] object ProviderSetupRuntime:
           model  <- requiredModel(input, "Session override for Anthropic needs `set model <model>`.")
           apiKey <- requiredApiKey(input, "Session override for Anthropic needs `set api-key <key>`.")
           config <- AnthropicConfig
-            .fromValues(model, apiKey, input.baseUrl.getOrElse(AnthropicConfig.DEFAULT_BASE_URL))
+            .fromValues(
+              ModelName(model),
+              apiKey,
+              input.baseUrl.map(BaseUrl(_)).getOrElse(AnthropicConfig.DEFAULT_BASE_URL)
+            )
             .left
             .map(_.message)
         yield activeSession(
@@ -270,7 +276,11 @@ private[providersetup] object ProviderSetupRuntime:
           model  <- requiredModel(input, "Session override for Gemini needs `set model <model>`.")
           apiKey <- requiredApiKey(input, "Session override for Gemini needs `set api-key <key>`.")
           config <- GeminiConfig
-            .fromValues(model, apiKey, input.baseUrl.getOrElse(GeminiConfig.DEFAULT_BASE_URL))
+            .fromValues(
+              ModelName(model),
+              apiKey,
+              input.baseUrl.map(BaseUrl(_)).getOrElse(GeminiConfig.DEFAULT_BASE_URL)
+            )
             .left
             .map(_.message)
         yield activeSession(
@@ -284,7 +294,11 @@ private[providersetup] object ProviderSetupRuntime:
           model  <- requiredModel(input, "Session override for DeepSeek needs `set model <model>`.")
           apiKey <- requiredApiKey(input, "Session override for DeepSeek needs `set api-key <key>`.")
           config <- DeepSeekConfig
-            .fromValues(model, apiKey, input.baseUrl.getOrElse(DeepSeekConfig.DEFAULT_BASE_URL))
+            .fromValues(
+              ModelName(model),
+              apiKey,
+              input.baseUrl.map(BaseUrl(_)).getOrElse(DeepSeekConfig.DEFAULT_BASE_URL)
+            )
             .left
             .map(_.message)
         yield activeSession(
@@ -298,7 +312,11 @@ private[providersetup] object ProviderSetupRuntime:
           model  <- requiredModel(input, "Session override for Cohere needs `set model <model>`.")
           apiKey <- requiredApiKey(input, "Session override for Cohere needs `set api-key <key>`.")
           config <- CohereConfig
-            .fromValues(model, apiKey, input.baseUrl.getOrElse(CohereConfig.DEFAULT_BASE_URL))
+            .fromValues(
+              ModelName(model),
+              apiKey,
+              input.baseUrl.map(BaseUrl(_)).getOrElse(CohereConfig.DEFAULT_BASE_URL)
+            )
             .left
             .map(_.message)
         yield activeSession(
@@ -312,7 +330,11 @@ private[providersetup] object ProviderSetupRuntime:
           model  <- requiredModel(input, "Session override for Mistral needs `set model <model>`.")
           apiKey <- requiredApiKey(input, "Session override for Mistral needs `set api-key <key>`.")
           config <- MistralConfig
-            .fromValues(model, apiKey, input.baseUrl.getOrElse(MistralConfig.DEFAULT_BASE_URL))
+            .fromValues(
+              ModelName(model),
+              apiKey,
+              input.baseUrl.map(BaseUrl(_)).getOrElse(MistralConfig.DEFAULT_BASE_URL)
+            )
             .left
             .map(_.message)
         yield activeSession(
@@ -326,7 +348,7 @@ private[providersetup] object ProviderSetupRuntime:
           model  <- requiredModel(input, "Session override for Z.ai needs `set model <model>`.")
           apiKey <- requiredApiKey(input, "Session override for Z.ai needs `set api-key <key>`.")
           config <- ZaiConfig
-            .fromValues(model, apiKey, input.baseUrl.getOrElse(ZaiConfig.DEFAULT_BASE_URL))
+            .fromValues(ModelName(model), apiKey, input.baseUrl.map(BaseUrl(_)).getOrElse(ZaiConfig.DEFAULT_BASE_URL))
             .left
             .map(_.message)
         yield activeSession(
@@ -353,8 +375,8 @@ private[providersetup] object ProviderSetupRuntime:
   private def requiredModel(input: ProviderSessionInput, message: String): Either[String, String] =
     input.model.toRight(message)
 
-  private def requiredApiKey(input: ProviderSessionInput, message: String): Either[String, String] =
-    input.apiKey.toRight(message)
+  private def requiredApiKey(input: ProviderSessionInput, message: String): Either[String, Secret] =
+    input.apiKey.map(Secret(_)).toRight(message)
 
   private def requiredBaseUrl(input: ProviderSessionInput, message: String): Either[String, String] =
     input.baseUrl.toRight(message)
@@ -374,63 +396,56 @@ private[providersetup] object ProviderSetupRuntime:
     (provider: @unchecked) match
       case cfg: OpenAIConfig =>
         cfg
-          .withModel(input.flatMap(_.model).getOrElse(cfg.model))
-          .withApiKey(input.flatMap(_.apiKey).getOrElse(cfg.apiKey))
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withApiKey(input.flatMap(_.apiKey).map(Secret(_)).getOrElse(cfg.apiKey))
           .withOrganization(input.flatMap(_.organization).orElse(cfg.organization))
-          .withBaseUrl(input.flatMap(_.baseUrl).getOrElse(cfg.baseUrl))
+          .withBaseUrl(input.flatMap(_.baseUrl).map(BaseUrl(_)).getOrElse(cfg.baseUrl))
       case cfg: AzureConfig =>
-        cfg.copy(
-          model = input.flatMap(_.model).getOrElse(cfg.model),
-          endpoint = input.flatMap(_.endpoint).getOrElse(cfg.endpoint),
-          apiKey = input.flatMap(_.apiKey).getOrElse(cfg.apiKey),
-          apiVersion = input.flatMap(_.apiVersion).getOrElse(cfg.apiVersion)
-        )
+        cfg
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withEndpoint(input.flatMap(_.endpoint).map(BaseUrl(_)).getOrElse(cfg.endpoint))
+          .withApiKey(input.flatMap(_.apiKey).map(Secret(_)).getOrElse(cfg.apiKey))
+          .withApiVersion(input.flatMap(_.apiVersion).getOrElse(cfg.apiVersion))
       case cfg: AnthropicConfig =>
         cfg
-          .withModel(input.flatMap(_.model).getOrElse(cfg.model))
-          .withApiKey(input.flatMap(_.apiKey).getOrElse(cfg.apiKey))
-          .withBaseUrl(input.flatMap(_.baseUrl).getOrElse(cfg.baseUrl))
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withApiKey(input.flatMap(_.apiKey).map(Secret(_)).getOrElse(cfg.apiKey))
+          .withBaseUrl(input.flatMap(_.baseUrl).map(BaseUrl(_)).getOrElse(cfg.baseUrl))
       case cfg: OllamaConfig =>
         cfg
-          .withModel(input.flatMap(_.model).getOrElse(cfg.model))
-          .withBaseUrl(input.flatMap(_.baseUrl).getOrElse(cfg.baseUrl))
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withBaseUrl(input.flatMap(_.baseUrl).map(BaseUrl(_)).getOrElse(cfg.baseUrl))
       case cfg: GeminiConfig =>
-        cfg.copy(
-          model = input.flatMap(_.model).getOrElse(cfg.model),
-          apiKey = input.flatMap(_.apiKey).getOrElse(cfg.apiKey),
-          baseUrl = input.flatMap(_.baseUrl).getOrElse(cfg.baseUrl)
-        )
+        cfg
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withApiKey(input.flatMap(_.apiKey).map(Secret(_)).getOrElse(cfg.apiKey))
+          .withBaseUrl(input.flatMap(_.baseUrl).map(BaseUrl(_)).getOrElse(cfg.baseUrl))
       case cfg: DeepSeekConfig =>
-        cfg.copy(
-          model = input.flatMap(_.model).getOrElse(cfg.model),
-          apiKey = input.flatMap(_.apiKey).getOrElse(cfg.apiKey),
-          baseUrl = input.flatMap(_.baseUrl).getOrElse(cfg.baseUrl)
-        )
+        cfg
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withApiKey(input.flatMap(_.apiKey).map(Secret(_)).getOrElse(cfg.apiKey))
+          .withBaseUrl(input.flatMap(_.baseUrl).map(BaseUrl(_)).getOrElse(cfg.baseUrl))
       case cfg: CohereConfig =>
-        cfg.copy(
-          model = input.flatMap(_.model).getOrElse(cfg.model),
-          apiKey = input.flatMap(_.apiKey).getOrElse(cfg.apiKey),
-          baseUrl = input.flatMap(_.baseUrl).getOrElse(cfg.baseUrl)
-        )
+        cfg
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withApiKey(input.flatMap(_.apiKey).map(Secret(_)).getOrElse(cfg.apiKey))
+          .withBaseUrl(input.flatMap(_.baseUrl).map(BaseUrl(_)).getOrElse(cfg.baseUrl))
       case cfg: MistralConfig =>
-        cfg.copy(
-          model = input.flatMap(_.model).getOrElse(cfg.model),
-          apiKey = input.flatMap(_.apiKey).getOrElse(cfg.apiKey),
-          baseUrl = input.flatMap(_.baseUrl).getOrElse(cfg.baseUrl)
-        )
+        cfg
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withApiKey(input.flatMap(_.apiKey).map(Secret(_)).getOrElse(cfg.apiKey))
+          .withBaseUrl(input.flatMap(_.baseUrl).map(BaseUrl(_)).getOrElse(cfg.baseUrl))
       case cfg: ZaiConfig =>
-        cfg.copy(
-          model = input.flatMap(_.model).getOrElse(cfg.model),
-          apiKey = input.flatMap(_.apiKey).getOrElse(cfg.apiKey),
-          baseUrl = input.flatMap(_.baseUrl).getOrElse(cfg.baseUrl)
-        )
+        cfg
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withApiKey(input.flatMap(_.apiKey).map(Secret(_)).getOrElse(cfg.apiKey))
+          .withBaseUrl(input.flatMap(_.baseUrl).map(BaseUrl(_)).getOrElse(cfg.baseUrl))
       case cfg: VertexAIConfig =>
-        cfg.copy(
-          model = input.flatMap(_.model).getOrElse(cfg.model),
-          projectId = input.flatMap(_.endpoint).getOrElse(cfg.projectId),
-          location = input.flatMap(_.organization).getOrElse(cfg.location),
-          credentialFilePath = input.flatMap(_.apiKey).orElse(cfg.credentialFilePath)
-        )
+        cfg
+          .withModel(input.flatMap(_.model).map(ModelName(_)).getOrElse(cfg.model))
+          .withProjectId(input.flatMap(_.endpoint).getOrElse(cfg.projectId))
+          .withLocation(input.flatMap(_.organization).getOrElse(cfg.location))
+          .withCredentialFilePath(input.flatMap(_.apiKey).orElse(cfg.credentialFilePath))
 
   def demoCompletionCmd(
     providerConfig: ProviderConfig,
@@ -543,12 +558,10 @@ private[providersetup] object ProviderSetupRuntime:
             )
             val completionResult =
               if useStreaming then
-                scopedClient.streamComplete(
-                  conversation,
-                  onChunk = chunk =>
-                    chunk.content
-                      .filter(_.nonEmpty)
-                      .foreach(text => ctx.publish(Cmd.GCmd(Msg.Global(GlobalMsg.DemoChunkReceived(text)))))
+                scopedClient.streamComplete(conversation)(chunk =>
+                  chunk.contentDelta
+                    .filter(_.nonEmpty)
+                    .foreach(text => ctx.publish(Cmd.GCmd(Msg.Global(GlobalMsg.DemoChunkReceived(text)))))
                 )
               else scopedClient.complete(conversation)
 
@@ -632,4 +645,4 @@ private[providersetup] object ProviderSetupRuntime:
       case _                => true
 
   private def overrideModel(provider: ProviderConfig, modelName: String): ProviderConfig =
-    provider.withModel(modelName)
+    provider.withModel(ModelName(modelName))

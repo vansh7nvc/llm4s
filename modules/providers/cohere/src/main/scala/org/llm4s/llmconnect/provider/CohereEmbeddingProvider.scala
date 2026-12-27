@@ -1,11 +1,14 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.types.ProviderModelTypes.BaseUrl
 import org.llm4s.config.CohereEmbeddingConfigKeys
-import org.llm4s.error.{ CancelledError, RateLimitError }
-import org.llm4s.http.{ HttpResponse => Llm4sHttpResponse, Llm4sHttpClient }
+import org.llm4s.error.{ CancelledError, NetworkError, RateLimitError, TimeoutError }
+import org.llm4s.http.{ HttpClientOptions, HttpResponse => Llm4sHttpResponse, Llm4sHttpClient }
 import org.llm4s.llmconnect.config.EmbeddingProviderConfig
 import org.llm4s.llmconnect.model._
-import org.llm4s.llmconnect.spi.{ EmbeddingConfigSpec, EmbeddingProviderDescriptor }
+import org.llm4s.error.EmbeddingError
+import org.llm4s.llmconnect.spi.{ EmbeddingBuildContext, EmbeddingConfigSpec, EmbeddingProviderDescriptor }
 import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 import org.llm4s.util.Redaction
@@ -20,19 +23,19 @@ import scala.util.Try
  *
  * Cohere's v3 and v4 models embed a query and a document differently, so a mismatch between how
  * texts were indexed and how a query is embedded quietly degrades retrieval. A request says which
- * it is with its [[org.llm4s.llmconnect.model.InputPurpose]], and the provider maps it onto [[SearchQuery]] or
- * [[SearchDocument]] by itself, not guessed from the number of inputs or encoded in the model
- * name. An input type the purpose cannot express ([[Classification]], [[Clustering]]) is a typed
+ * it is with its [[org.llm4s.llmconnect.model.InputPurpose]], and the provider maps it onto [[CohereInputType.SearchQuery SearchQuery]] or
+ * [[CohereInputType.SearchDocument SearchDocument]] by itself, not guessed from the number of inputs or encoded in the model
+ * name. An input type the purpose cannot express ([[CohereInputType.Classification Classification]], [[CohereInputType.Clustering Clustering]]) is a typed
  * setting of the provider: pass it to [[CohereEmbeddingProvider.fromConfig]], where it takes
  * precedence over the purpose of every request.
  *
  * @param wireName the value sent as `input_type` in the request body
  */
 enum CohereInputType(val wireName: String):
-  /** A document to index; pair with [[SearchQuery]] for the queries run against it. */
+  /** A document to index; pair with [[CohereInputType.SearchQuery SearchQuery]] for the queries run against it. */
   case SearchDocument extends CohereInputType("search_document")
 
-  /** A search query against documents embedded as [[SearchDocument]]. */
+  /** A search query against documents embedded as [[CohereInputType.SearchDocument SearchDocument]]. */
   case SearchQuery extends CohereInputType("search_query")
 
   /** Input for a text classifier. */
@@ -45,7 +48,7 @@ object CohereInputType:
   /** The input type for a document, [[org.llm4s.llmconnect.model.InputPurpose.Document]]: what a provider built without an explicit one sends. */
   val default: CohereInputType = SearchDocument
 
-  /** The input type a request's [[org.llm4s.llmconnect.model.InputPurpose]] stands for: [[SearchDocument]] for a document, [[SearchQuery]] for a query. */
+  /** The input type a request's [[org.llm4s.llmconnect.model.InputPurpose]] stands for: [[CohereInputType.SearchDocument SearchDocument]] for a document, [[CohereInputType.SearchQuery SearchQuery]] for a query. */
   def forPurpose(purpose: InputPurpose): CohereInputType = purpose match
     case InputPurpose.Document => SearchDocument
     case InputPurpose.Query    => SearchQuery
@@ -79,27 +82,27 @@ object CohereEmbeddingProvider extends EmbeddingProviderDescriptor {
 
   override val configSpec: EmbeddingConfigSpec = EmbeddingConfigSpec(
     requiresApiKey = true,
-    defaultBaseUrl = Some("https://api.cohere.com"),
+    defaultBaseUrl = Some(BaseUrl("https://api.cohere.com")),
     // Bound to the shared llm4s.credentials.cohere.apiKey in this module's reference.conf.
-    apiKeyEnv = Seq(CohereEmbeddingConfigKeys.COHERE_API_KEY),
-    modelEnv = Some(CohereEmbeddingConfigKeys.COHERE_EMBEDDING_MODEL)
+    apiKeyEnv = Seq(CohereEmbeddingConfigKeys.COHERE_API_KEY)
   )
 
   /** Default output dimensions; the client does not send an `output_dimension` parameter. */
-  override val modelDimensions: Map[String, Int] = Map(
-    "embed-v4.0"                    -> 1536,
-    "embed-english-v3.0"            -> 1024,
-    "embed-multilingual-v3.0"       -> 1024,
-    "embed-english-light-v3.0"      -> 384,
-    "embed-multilingual-light-v3.0" -> 384
+  override val modelDimensions: Map[ModelName, Int] = Map(
+    ModelName("embed-v4.0")                    -> 1536,
+    ModelName("embed-english-v3.0")            -> 1024,
+    ModelName("embed-multilingual-v3.0")       -> 1024,
+    ModelName("embed-english-light-v3.0")      -> 384,
+    ModelName("embed-multilingual-light-v3.0") -> 384
   )
 
   /** Builds the provider for the SPI: the input type follows each request's purpose; see [[fromConfig]] to fix it. */
-  def build(config: EmbeddingProviderConfig): Result[EmbeddingProvider] = Right(fromConfig(config))
+  def build(config: EmbeddingProviderConfig, context: EmbeddingBuildContext): Result[EmbeddingProvider] =
+    Right(create(config, None, context.httpClient.getOrElse(Llm4sHttpClient.create(HttpClientOptions(config.network)))))
 
   /** Creates an [[EmbeddingProvider]] backed by Cohere whose `input_type` follows each request's [[org.llm4s.llmconnect.model.InputPurpose]]. */
   def fromConfig(cfg: EmbeddingProviderConfig): EmbeddingProvider =
-    create(cfg, None, Llm4sHttpClient.create())
+    create(cfg, None, Llm4sHttpClient.create(HttpClientOptions(cfg.network)))
 
   /**
    * Creates an [[EmbeddingProvider]] backed by Cohere that sends `inputType` with every request, whatever the
@@ -107,7 +110,7 @@ object CohereEmbeddingProvider extends EmbeddingProviderDescriptor {
    * be one the purpose cannot express, such as [[CohereInputType.Classification]].
    */
   def fromConfig(cfg: EmbeddingProviderConfig, inputType: CohereInputType): EmbeddingProvider =
-    create(cfg, Some(inputType), Llm4sHttpClient.create())
+    create(cfg, Some(inputType), Llm4sHttpClient.create(HttpClientOptions(cfg.network)))
 
   private[provider] def forTest(cfg: EmbeddingProviderConfig, httpClient: Llm4sHttpClient): EmbeddingProvider =
     create(cfg, None, httpClient)
@@ -155,13 +158,20 @@ object CohereEmbeddingProvider extends EmbeddingProviderDescriptor {
     Batch(floats.map(_.arr.map(_.num).toVector).toSeq, billed)
   }
 
-  /** The `Retry-After` of a 429 when it is a positive number of seconds (an HTTP date is ignored). */
+  /**
+   * The `Retry-After` of a 429 when it is a positive number of seconds (an HTTP date is ignored), and no longer than a
+   * `FiniteDuration` holds: a larger one is ignored too, as `HttpHeaders.retryAfter` ignores it, where `.seconds`
+   * threw out of `embed` (#4041).
+   */
   private def retryAfter(response: Llm4sHttpResponse): Option[FiniteDuration] =
     response
       .header("retry-after")
       .flatMap(s => Try(s.trim.toLong).toOption)
-      .filter(_ > 0)
+      .filter(s => s > 0 && s <= MaxRetryAfterSeconds)
       .map(_.seconds)
+
+  /** The most whole seconds a `FiniteDuration` (nanosecond-backed) holds. */
+  private val MaxRetryAfterSeconds = Long.MaxValue / 1000000000L
 
   private def create(
     cfg: EmbeddingProviderConfig,
@@ -170,13 +180,13 @@ object CohereEmbeddingProvider extends EmbeddingProviderDescriptor {
   ): EmbeddingProvider =
     new EmbeddingProvider {
       private val logger = LoggerFactory.getLogger(getClass)
-      private val url    = endpoint(cfg.baseUrl)
+      private val url    = endpoint(cfg.baseUrl.asUrl)
 
       override def embed(request: EmbeddingRequest): Result[EmbeddingResponse] =
         CancelledError.attempt("cohere.embed")(embedBatches(request))
 
       private def embedBatches(request: EmbeddingRequest): Result[EmbeddingResponse] = {
-        val model     = request.model.name
+        val model     = request.model.name.asString
         val input     = request.input
         val inputType = explicitInputType.getOrElse(CohereInputType.forPurpose(request.purpose))
         val metadata = Map(
@@ -217,37 +227,69 @@ object CohereEmbeddingProvider extends EmbeddingProviderDescriptor {
           s"[CohereEmbeddingProvider] POST $url model=$model input_type=${inputType.wireName} inputs=${texts.size}"
         )
 
-        val headers = Map(
-          "Authorization" -> s"Bearer ${cfg.apiKey}",
+        // Asked per request, so a key read from a rotated apiKeyFile is sent from the next call on (#2478).
+        def headers(key: String) = Map(
+          "Authorization" -> s"Bearer $key",
           "Content-Type"  -> "application/json"
         )
 
         // A cancellation is not a failed request: it passes through (design section 4.4).
         val respEither: Result[Llm4sHttpResponse] =
-          httpClient.post(url, headers, payload.render(), timeout = cfg.timeouts.requestOr(120.seconds)).left.map {
-            case cancelled: CancelledError => cancelled
-            case err =>
-              EmbeddingError(code = None, message = s"HTTP request failed: ${err.message}", provider = "cohere")
-          }
+          cfg
+            .currentApiKey()
+            .flatMap(key =>
+              httpClient
+                .post(
+                  url,
+                  headers(key.fold("")(_.reveal)),
+                  payload.render(),
+                  timeout = cfg.timeouts.requestOr(120.seconds)
+                )
+                .left
+                .map {
+                  // a provider that cannot be reached, or does not answer in time, keeps the client's typed error (#1781)
+                  case typed @ (_: CancelledError | _: NetworkError | _: TimeoutError) => typed
+                  case err =>
+                    EmbeddingError(
+                      code = None,
+                      message = s"HTTP request failed: ${err.message}",
+                      provider = ProviderId("cohere")
+                    )
+                }
+            )
 
         respEither.flatMap { response =>
           response.statusCode match {
             case 200 =>
               Try(parseBatch(response.body, texts.size)).toEither.left.map { ex =>
                 logger.error(s"[CohereEmbeddingProvider] Parse error: ${ex.getMessage}")
-                EmbeddingError(code = None, message = s"Parsing error: ${ex.getMessage}", provider = "cohere")
+                EmbeddingError(
+                  code = None,
+                  message = s"Parsing error: ${ex.getMessage}",
+                  provider = ProviderId("cohere")
+                )
               }
             case 401 =>
               val body = Redaction.safeBody(response.body)
               logger.error(s"[CohereEmbeddingProvider] Auth error (401): $body")
-              Left(EmbeddingError(code = Some("401"), message = s"Authentication failed: $body", provider = "cohere"))
+              Left(
+                EmbeddingError(
+                  code = Some("401"),
+                  message = s"Authentication failed: $body",
+                  provider = ProviderId("cohere")
+                )
+              )
             case 429 =>
               logger.warn(s"[CohereEmbeddingProvider] Rate limit (429): ${Redaction.safeBody(response.body)}")
-              Left(retryAfter(response).map(RateLimitError("cohere", _)).getOrElse(RateLimitError("cohere")))
+              Left(
+                retryAfter(response)
+                  .map(RateLimitError(ProviderId("cohere"), _))
+                  .getOrElse(RateLimitError(ProviderId("cohere")))
+              )
             case status =>
               val body = Redaction.safeBody(response.body)
               logger.error(s"[CohereEmbeddingProvider] HTTP error $status: $body")
-              Left(EmbeddingError(code = Some(status.toString), message = body, provider = "cohere"))
+              Left(EmbeddingError(code = Some(status.toString), message = body, provider = ProviderId("cohere")))
           }
         }
       }

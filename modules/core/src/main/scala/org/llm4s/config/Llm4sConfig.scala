@@ -3,14 +3,17 @@ package org.llm4s.config
 
 import org.llm4s.annotation.Stable
 import org.llm4s.llmconnect.ProviderExchangeLogging
+import org.llm4s.llmconnect.auth.ApiKeyProvider
 import org.llm4s.llmconnect.config.*
 import org.llm4s.llmconnect.spi.ProviderRegistry
 import org.llm4s.types.Result
-import org.llm4s.config.ProvidersConfigModel.{ ProviderName, ProvidersConfig }
-import org.llm4s.error.LLMError
+import org.llm4s.types.ProviderModelTypes.ProviderName
 import org.llm4s.http.Llm4sHttpClient
 import org.llm4s.model.{ ModelRegistryConfig, ModelRegistryService }
+import com.typesafe.config.{ Config, ConfigFactory }
 import pureconfig.ConfigSource
+
+import scala.util.Try
 
 /**
  * Application-edge configuration loader for LLM4S.
@@ -27,7 +30,7 @@ import pureconfig.ConfigSource
  *
  * == Provider setup ==
  * Define named providers under `llm4s.providers.<name>` and optionally set
- * `llm4s.providers.provider` to choose the default provider. Then call
+ * `llm4s.defaultProvider` to choose the default provider. Then call
  * [[defaultProvider]] or resolve a named provider directly with
  * [[provider(name)*]].
  *
@@ -65,37 +68,81 @@ import pureconfig.ConfigSource
  * } yield result.answer
  * }}}
  *
- * @see [[org.llm4s.config.ConfigKeys]] for the environment variables core's
- *      `reference.conf` binds.
+ * == A config the application already has ==
+ * Every method here reads the process-wide default configuration. To read a
+ * `com.typesafe.config.Config` the application loaded itself - Play's
+ * `Configuration.underlying`, a Pekko `ActorSystem.settings.config`, a config parsed
+ * per test or per tenant - call [[from]] and use the returned [[Llm4sSettings]], which
+ * has the same methods: each method here calls the one of the same name on the [[Llm4sSettings]] of the
+ * process-wide configuration.
  */
 @Stable
 object Llm4sConfig {
 
-  def modelRegistryConfig(): Result[ModelRegistryConfig] =
-    modelRegistryConfig(ConfigSource.default)
+  /**
+   * The llm4s settings of `config` instead of the process-wide `application.conf`.
+   *
+   * `config` takes the place of `application.conf` and nothing else changes: JVM system
+   * properties still override it, every llm4s module's `reference.conf` still sits beneath it
+   * (so `llm4s.credentials.<providerId>.apiKey` and each module's defaults apply), and `${?VAR}`
+   * substitutions are resolved against the process environment - what `ConfigFactory.load(config)`
+   * does. A config that is already loaded and resolved, such as Play's or Pekko's, is accepted
+   * as is. Each call reads only its own `config`, so two settings in one JVM are independent.
+   *
+   * @param config the application's configuration; its `llm4s` block is read
+   * @return the settings, or a [[org.llm4s.error.ConfigurationError]] when `config` cannot be
+   *         resolved (a `${VAR}` substitution with nothing to substitute)
+   * @example
+   * {{{
+   * for {
+   *   settings <- Llm4sConfig.from(play.configuration.underlying)
+   *   registry <- settings.modelRegistryService()
+   *   cfg      <- settings.defaultProvider()
+   *   client   <- LLMConnect.getClient(cfg)(using registry)
+   * } yield client
+   * }}}
+   *
+   * The documented entry point at the application edge, so `@Stable` although it takes a Typesafe `Config`, a
+   * third-party type: Typesafe Config is a core dependency, and an application that has a `Config` already holds one
+   * (#2804). The [[Llm4sSettings]] it returns is `@Stable` too.
+   */
+  def from(config: Config): Result[Llm4sSettings] =
+    loaded(config).map(resolved => new Llm4sSettings(ConfigSource.fromConfig(resolved)))
 
-  private[config] def modelRegistryConfig(source: ConfigSource): Result[ModelRegistryConfig] = {
-    val modelRegistrySource = source.at("llm4s.modelRegistry")
-    val resourcePath       = modelRegistrySource.at("resourcePath").load[String].toOption.map(_.trim).filter(_.nonEmpty)
-    val filePathFromConfig = modelRegistrySource.at("filePath").load[String].toOption.map(_.trim).filter(_.nonEmpty)
-    val urlFromConfig      = modelRegistrySource.at("url").load[String].toOption.map(_.trim).filter(_.nonEmpty)
-    val useDefaultResource = resourcePath.isEmpty && filePathFromConfig.isEmpty && urlFromConfig.isEmpty
+  /**
+   * `config` as [[from]] reads it: `ConfigFactory.load(config)`, so system properties override it, every
+   * `reference.conf` sits under it and its `${?VAR}` substitutions are resolved. For a module's loader that takes the
+   * application's `Config`, such as `llm4s-mcp`'s `MCPServersConfigLoader`.
+   */
+  private[llm4s] def loaded(config: Config): Result[Config] =
+    Try(ConfigFactory.load(config)).toEither.left
+      .map(e => org.llm4s.error.ConfigurationError(s"Cannot resolve the given configuration: ${unresolvable(e)}"))
 
-    Right(
-      ModelRegistryConfig(
-        resourcePath =
-          resourcePath.orElse(if useDefaultResource then Some(ModelRegistryConfig.DefaultResourcePath) else None),
-        filePath = filePathFromConfig,
-        url = urlFromConfig
-      )
-    )
-  }
+  /**
+   * Why `config` could not be loaded, from safe parts only: the exception's class and, for a Typesafe Config one, where
+   * in the config it arose. Never the exception's message, which can quote a resolved value, such as a credential
+   * substituted into an invalid concatenation (`apiKey = ${TOKEN} []`).
+   */
+  private def unresolvable(e: Throwable): String =
+    val origin = e match
+      case c: com.typesafe.config.ConfigException => Option(c.origin()).map(_.description())
+      case _                                      => None
+    s"${e.getClass.getName}${origin.fold("")(o => s" at $o")}"
 
-  def modelRegistryService(): Result[ModelRegistryService] =
-    modelRegistryConfig().flatMap(ModelRegistryService.fromConfig)
+  /** The process-wide configuration: what every method here without a `source` reads. */
+  private val default: Llm4sSettings = new Llm4sSettings(ConfigSource.default)
 
-  private[config] def modelRegistryService(source: ConfigSource): Result[ModelRegistryService] =
-    modelRegistryConfig(source).flatMap(ModelRegistryService.fromConfig)
+  /** The settings of `source`: `llm4s-provider-testkit`, config-policy and the Spring starter read through it. */
+  private[llm4s] def of(source: ConfigSource): Llm4sSettings = new Llm4sSettings(source)
+
+  /** As [[Llm4sSettings.modelRegistryConfig]]: the `llm4s.modelRegistry` block. */
+  def modelRegistryConfig(): Result[ModelRegistryConfig] = default.modelRegistryConfig()
+
+  /** As [[Llm4sSettings.modelRegistryService]]: the model registry `llm4s.modelRegistry` selects. */
+  def modelRegistryService(): Result[ModelRegistryService] = default.modelRegistryService()
+
+  private[llm4s] def modelRegistryService(source: ConfigSource): Result[ModelRegistryService] =
+    of(source).modelRegistryService()
 
   /**
    * Loads a named provider from `llm4s.providers.<name>`.
@@ -103,163 +150,130 @@ object Llm4sConfig {
    * Useful for applications that need to resolve multiple configured provider
    * instances, including multiple accounts for the same provider type.
    */
-  def provider(name: String)(using ProviderRegistry): Result[ProviderConfig] =
-    for
-      service <- modelRegistryService()
-      given ContextWindowResolver = ContextWindowResolver(service)
-      config <- org.llm4s.config.NamedProviderLoader.load(ConfigSource.default, name)
-    yield config
+  def provider(name: ProviderName)(using ProviderRegistry): Result[ProviderConfig] = default.provider(name)
 
-  def providerConfigs()(using
+  /** As `Llm4sSettings.provider(name, keys)`, for the process-wide configuration: the key comes from `keys` (#3106). */
+  def provider(name: ProviderName, keys: ApiKeyProvider)(using ProviderRegistry): Result[ProviderConfig] =
+    default.provider(name, keys)
+
+  /**
+   * Every section of `llm4s.providers`, each loaded or failed on its own: a section with no key available, or
+   * whose provider module is absent, is a `Left` under its name and does not stop the others loading.
+   *
+   * @return each section's config or error by name; a `Left` only when the providers block itself, or the model
+   *         registry, cannot be read
+   */
+  def providerConfigs()(using ProviderRegistry): Result[Map[ProviderName, Result[ProviderConfig]]] =
+    default.providerConfigs()
+
+  private[llm4s] def providerConfigs(source: ConfigSource)(using
     ProviderRegistry
-  ): Result[(Map[ProviderName, LLMError], Map[ProviderName, ProviderConfig])] =
-    providerConfigs(ConfigSource.default)
+  ): Result[Map[ProviderName, Result[ProviderConfig]]] =
+    of(source).providerConfigs()
 
-  private[config] def providerConfigs(source: ConfigSource)(using
+  /** As [[Llm4sSettings.providerFromSection]], for the process-wide configuration. */
+  private[llm4s] def providerFromSection(name: ProviderName, section: NamedProviderConfig)(using
     ProviderRegistry
-  ): Result[(Map[ProviderName, LLMError], Map[ProviderName, ProviderConfig])] =
-    for
-      service <- modelRegistryService(source)
-      given ContextWindowResolver = ContextWindowResolver(service)
-      result <- org.llm4s.config.NamedProviderLoader.loadProviderConfigs(source)
-    yield result
-
-  def providerConfigs(
-    map: Map[ProviderName, ProvidersConfigModel.NamedProviderConfig]
-  )(using ProviderRegistry): (Map[ProviderName, LLMError], Map[ProviderName, ProviderConfig]) =
-    modelRegistryService() match
-      case Right(service) =>
-        given ContextWindowResolver = ContextWindowResolver(service)
-        org.llm4s.config.NamedProviderLoader.getProviderConfigs(map)
-      case Left(err) =>
-        val errors = map.map { case (name, _) => name -> (err: LLMError) }
-        (errors, Map.empty)
+  ): Result[ProviderConfig] =
+    default.providerFromSection(name, section)
 
   // `private[llm4s]`, not `private[config]`: `llm4s-provider-testkit` loads a provider module's
   // section through it from a HOCON string and an injected environment. `ConfigSource` stays out
   // of every public signature.
-  private[llm4s] def provider(source: ConfigSource, name: String)(using ProviderRegistry): Result[ProviderConfig] =
-    for
-      service <- modelRegistryService(source)
-      given ContextWindowResolver = ContextWindowResolver(service)
-      config <- org.llm4s.config.NamedProviderLoader.load(source, name)
-    yield config
-
-  /**
-   * The named chat section `name` as validation leaves it - shared credentials applied, extras
-   * defaulted - without building the provider's config. Only that section is validated.
-   */
-  private[llm4s] def providerSection(source: ConfigSource, name: String)(using
+  private[llm4s] def provider(source: ConfigSource, name: ProviderName)(using
     ProviderRegistry
-  ): Result[ProvidersConfigModel.NamedProviderConfig] =
-    org.llm4s.config.ProvidersConfigLoader.loadSections(source).flatMap(_.validated(ProviderName(name)))
+  ): Result[ProviderConfig] =
+    of(source).provider(name)
+
+  /** As [[Llm4sSettings.providerSection]]. */
+  private[llm4s] def providerSection(source: ConfigSource, name: ProviderName)(using
+    ProviderRegistry
+  ): Result[NamedProviderConfig] =
+    of(source).providerSection(name)
+
+  /** As [[Llm4sSettings.providerBlock]]. */
+  private[llm4s] def providerBlock(source: ConfigSource): Result[
+    (Option[ProviderName], Map[ProviderName, Result[RawNamedProviderSection]])
+  ] =
+    of(source).providerBlock()
+
+  /** As [[Llm4sSettings.providers]]: every section validated, for core's own specs. */
+  private[llm4s] def providers(source: ConfigSource)(using ProviderRegistry): Result[ProvidersConfig] =
+    of(source).providers()
 
   /**
-   * Loads the full validated named-providers configuration from `llm4s.providers`.
-   *
-   * Every section is validated, so this fails if any one of them is invalid - a `${?VAR}` key
-   * left unset, a provider whose module is not on the classpath. Resolving one provider with
-   * [[provider(name)*]] or [[defaultProvider()*]] validates only that provider's section, and
-   * [[providerConfigs()*]] reports each section's problem separately.
-   */
-  def providers()(using ProviderRegistry): Result[ProvidersConfig] =
-    org.llm4s.config.ProvidersConfigLoader.load(ConfigSource.default)
-
-  private[config] def providers(source: ConfigSource)(using ProviderRegistry): Result[ProvidersConfig] =
-    org.llm4s.config.ProvidersConfigLoader.load(source)
-
-  /**
-   * Loads the configured default provider name from `llm4s.providers.provider`.
+   * Loads the configured default provider name from `llm4s.defaultProvider`.
    *
    * Fails if no default is set or no section has that name. No section is validated.
    */
-  def defaultProviderName(): Result[ProviderName] =
-    defaultProviderName(ConfigSource.default)
+  def defaultProviderName(): Result[ProviderName] = default.defaultProviderName()
 
-  private[config] def defaultProviderName(source: ConfigSource): Result[ProviderName] =
-    org.llm4s.config.ProvidersConfigLoader.loadSections(source).flatMap(_.defaultProviderName)
+  private[llm4s] def defaultProviderName(source: ConfigSource): Result[ProviderName] =
+    of(source).defaultProviderName()
 
   /**
-   * Loads the configured default named provider as a runtime [[ProviderConfig]].
+   * Loads the configured default named provider as a runtime [[org.llm4s.llmconnect.config.ProviderConfig ProviderConfig]].
    *
    * Only the default section is validated: another section's problem does not fail this.
    */
-  def defaultProvider()(using ProviderRegistry): Result[ProviderConfig] =
-    defaultProvider(ConfigSource.default)
+  def defaultProvider()(using ProviderRegistry): Result[ProviderConfig] = default.defaultProvider()
 
-  // The providers block is read once, and both the default name and its section come from that
-  // one result. Only the default section is validated (#1132), so only its deprecated-alias and
-  // unknown-key warnings are logged, and a problem in any other section does not fail this.
-  private[config] def defaultProvider(source: ConfigSource)(using ProviderRegistry): Result[ProviderConfig] =
-    for
-      service <- modelRegistryService(source)
-      given ContextWindowResolver = ContextWindowResolver(service)
-      sections <- org.llm4s.config.ProvidersConfigLoader.loadSections(source)
-      name     <- sections.defaultProviderName
-      config   <- org.llm4s.config.NamedProviderLoader.select(sections, name.asName)
-    yield config
+  private[llm4s] def defaultProvider(source: ConfigSource)(using ProviderRegistry): Result[ProviderConfig] =
+    of(source).defaultProvider()
+
+  /**
+   * The proxy and TLS settings of the `llm4s.http` block: what every provider client loaded through this
+   * object uses, unless its section's own `http` block overrides it. Pass them to
+   * `Llm4sHttpClient.create(HttpClientOptions(network))` for an HTTP client of your own - a tool, a vector
+   * store - that should take the same route.
+   *
+   * A missing trust or key store, or a wrong password, is a `ConfigurationError` naming the key.
+   */
+  def httpNetwork(): Result[org.llm4s.http.HttpNetworkSettings] = default.httpNetwork()
+
+  private[llm4s] def httpNetwork(source: ConfigSource): Result[org.llm4s.http.HttpNetworkSettings] =
+    of(source).httpNetwork()
 
   /**
    * Lists models for the configured default named provider.
    */
-  def listModels()(using ProviderRegistry): Result[List[DiscoveredModel]] =
-    listModels(ConfigSource.default)
+  def listModels()(using ProviderRegistry): Result[List[DiscoveredModel]] = default.listModels()
 
-  private[config] def listModels(source: ConfigSource)(using ProviderRegistry): Result[List[DiscoveredModel]] =
-    listModels(source, Llm4sHttpClient.create())
+  private[llm4s] def listModels(source: ConfigSource)(using ProviderRegistry): Result[List[DiscoveredModel]] =
+    of(source).listModels()
 
-  private[config] def listModels(
+  private[llm4s] def listModels(
     source: ConfigSource,
     httpClient: Llm4sHttpClient
   )(using ProviderRegistry): Result[List[DiscoveredModel]] =
-    for
-      sections    <- org.llm4s.config.ProvidersConfigLoader.loadSections(source)
-      defaultName <- sections.defaultProviderName
-      models      <- listModels(defaultName.asName, sections, httpClient)
-    yield models
+    of(source).listModels(httpClient)
 
   /**
    * Lists models for a named provider configured under `llm4s.providers.<name>`.
    */
-  def listModels(name: String)(using ProviderRegistry): Result[List[DiscoveredModel]] =
-    listModels(name, ConfigSource.default, Llm4sHttpClient.create())
+  def listModels(name: ProviderName)(using ProviderRegistry): Result[List[DiscoveredModel]] = default.listModels(name)
 
-  private[config] def listModels(
-    name: String,
+  private[llm4s] def listModels(source: ConfigSource, name: ProviderName)(using
+    ProviderRegistry
+  ): Result[List[DiscoveredModel]] =
+    of(source).listModels(name)
+
+  private[llm4s] def listModels(
+    name: ProviderName,
     source: ConfigSource,
     httpClient: Llm4sHttpClient
   )(using ProviderRegistry): Result[List[DiscoveredModel]] =
-    org.llm4s.config.ProvidersConfigLoader.loadSections(source).flatMap(listModels(name, _, httpClient))
-
-  private def listModels(
-    name: String,
-    sections: ProviderSections,
-    httpClient: Llm4sHttpClient
-  )(using ProviderRegistry): Result[List[DiscoveredModel]] =
-    for
-      namedProvider <- sections.validated(ProviderName(name))
-      descriptor <- summon[ProviderRegistry].resolve(
-        namedProvider.provider,
-        Some(s"llm4s.providers.$name.provider")
-      )
-      lister <- descriptor.modelLister
-        .toRight(
-          org.llm4s.error.ConfigurationError(
-            s"Model discovery is not supported yet for provider '${namedProvider.provider.asString}'"
-          )
-        )
-      models <- lister.listModels(namedProvider, httpClient)
-    yield models
+    of(source).listModels(name, httpClient)
 
   /**
    * Loads the default LLM provider configuration from a custom PureConfig source.
    *
    * Useful for policy checks and validation workflows that need to evaluate a
    * specific config source (for example, file overlays in CI). The source must
-   * define named providers under `llm4s.providers` with a selected default.
+   * define named providers under `llm4s.providers` with a default.
    */
   private[llm4s] def providerFrom(source: ConfigSource)(using ProviderRegistry): Result[ProviderConfig] =
-    defaultProvider(source)
+    of(source).defaultProvider()
 
   /**
    * Where each named chat section's API key comes from: its own `apiKey`, or its vendor's
@@ -270,14 +284,13 @@ object Llm4sConfig {
    * key. The config-policy `prod` preset uses this to require explicit keys. Only sections whose
    * provider requires a key are listed; no section is validated.
    */
-  def apiKeySources()(using ProviderRegistry): Result[Map[ProviderName, ApiKeySource]] =
-    apiKeySourcesFrom(ConfigSource.default)
+  def apiKeySources()(using ProviderRegistry): Result[Map[ProviderName, ApiKeySource]] = default.apiKeySources()
 
   /** [[apiKeySources()*]] for a custom PureConfig source, as [[providerFrom]] is for the default provider. */
   private[llm4s] def apiKeySourcesFrom(source: ConfigSource)(using
     ProviderRegistry
   ): Result[Map[ProviderName, ApiKeySource]] =
-    org.llm4s.config.ProvidersConfigLoader.loadSections(source).map(_.apiKeySources)
+    of(source).apiKeySources()
 
   /**
    * Loads tracing configuration from the current environment.
@@ -294,8 +307,10 @@ object Llm4sConfig {
    *         mode's `llm4s.tracing.<mode>` is present but is not an object (an absent
    *         block is fine: the backend applies its defaults).
    */
-  def tracing(): Result[TracingSettings] =
-    org.llm4s.config.TracingConfigLoader.load(ConfigSource.default)
+  def tracing(): Result[TracingSettings] = default.tracing()
+
+  /** [[tracing()*]] for a given source; `llm4s-spring-boot-starter` reads `llm4s.tracing.*` properties through it. */
+  private[llm4s] def tracing(source: ConfigSource): Result[TracingSettings] = of(source).tracing()
 
   /**
    * Loads provider exchange logging configuration from the current environment.
@@ -304,165 +319,44 @@ object Llm4sConfig {
    * exchange logging remains off. When enabled, a JSONL sink is constructed
    * from a configured directory and writes to a new per-run file.
    */
-  // TODO: As part of the wider Llm4sConfig cleanup, accept an optional ConfigSource
-  // parameter here instead of hard-wiring ConfigSource.default inside the method body.
-  def exchangeLogging(): Result[ProviderExchangeLogging] =
-    org.llm4s.config.ProviderExchangeLoggingConfigLoader.load(ConfigSource.default)
-
-  final case class EmbeddingsChunkingSettings(
-    enabled: Boolean,
-    size: Int,
-    overlap: Int
-  )
-
-  final case class EmbeddingsInputSettings(
-    inputPath: Option[String],
-    inputPaths: Option[String],
-    query: Option[String]
-  )
-
-  final case class EmbeddingsUiSettings(
-    maxRowsPerFile: Int,
-    topDimsPerRow: Int,
-    globalTopK: Int,
-    showGlobalTop: Boolean,
-    colorEnabled: Boolean,
-    tableWidth: Int
-  )
-
-  final case class TextEmbeddingModelSettings(
-    provider: String,
-    modelName: String,
-    dimensions: Int
-  )
+  def exchangeLogging(): Result[ProviderExchangeLogging] = default.exchangeLogging()
 
   /**
    * Loads the active embedding provider and its configuration from the current environment.
    *
    * Reads `EMBEDDING_MODEL` in `provider/model` format (e.g.
    * `"openai/text-embedding-3-small"`, `"voyage/voyage-3"`,
-   * `"ollama/nomic-embed-text"`). Returns the provider name and typed config.
+   * `"ollama/nomic-embed-text"`). The config carries the provider as its `providerId`,
+   * so `EmbeddingClient.from(config)` needs nothing else.
    *
    * The provider is resolved through the given
    * [[org.llm4s.llmconnect.spi.ProviderRegistry]], so an embedding provider
    * supplied by a module - or registered explicitly - is configurable here
    * without `llm4s-core` knowing it exists.
    *
-   * @return a pair of `(providerName, EmbeddingProviderConfig)`, or a
+   * @return the provider's config, or a
    *         [[org.llm4s.error.ConfigurationError]] when `EMBEDDING_MODEL` is
    *         absent or the provider is unrecognised.
    */
-  def embeddings()(using ProviderRegistry): Result[(String, EmbeddingProviderConfig)] =
-    org.llm4s.config.EmbeddingsConfigLoader.loadProvider(ConfigSource.default)
+  def embeddings()(using ProviderRegistry): Result[EmbeddingProviderConfig] = default.embeddings()
 
   /** [[embeddings()*]] for a given source; `llm4s-provider-testkit` reads embedding blocks through it. */
   private[llm4s] def embeddings(source: ConfigSource)(using
     ProviderRegistry
-  ): Result[(String, EmbeddingProviderConfig)] =
-    org.llm4s.config.EmbeddingsConfigLoader.loadProvider(source)
+  ): Result[EmbeddingProviderConfig] =
+    of(source).embeddings()
 
-  /**
-   * Loads configuration for locally-available embedding models from the current environment.
-   *
-   * @return the local model configuration, or a [[org.llm4s.error.ConfigurationError]]
-   *         when required variables are missing.
-   */
-  def localEmbeddingModels(): Result[LocalEmbeddingModels] =
-    org.llm4s.config.EmbeddingsConfigLoader.loadLocalModels(ConfigSource.default)
+  /** As [[Llm4sSettings.embeddingsFor]], for the process-wide configuration. */
+  private[llm4s] def embeddingsFor(modelSpec: String)(using
+    ProviderRegistry
+  ): Result[EmbeddingProviderConfig] =
+    default.embeddingsFor(modelSpec)
 
-  /**
-   * Loads text-chunking settings for the embeddings pipeline from the current environment.
-   *
-   * Reads `CHUNK_SIZE`, `CHUNK_OVERLAP`, and `CHUNKING_ENABLED`, applying
-   * defaults of 1000, 100, and `true` respectively when variables are absent.
-   *
-   * @return chunking settings; always returns `Right` — missing variables fall
-   *         back to defaults rather than failing.
-   */
-  def loadEmbeddingsChunking(): Result[EmbeddingsChunkingSettings] = {
-    val default = EmbeddingsChunkingSettings(enabled = true, size = 1000, overlap = 100)
-    val source  = ConfigSource.default.at("llm4s.embeddings.chunking")
-
-    val size    = source.at("size").load[Int].toOption.getOrElse(default.size)
-    val overlap = source.at("overlap").load[Int].toOption.getOrElse(default.overlap)
-    val enabled = source.at("enabled").load[Boolean].toOption.getOrElse(default.enabled)
-
-    Right(EmbeddingsChunkingSettings(enabled = enabled, size = size, overlap = overlap))
-  }
-
-  /** Alias for [[loadEmbeddingsChunking]]. */
-  def embeddingsChunking(): Result[EmbeddingsChunkingSettings] =
-    loadEmbeddingsChunking()
-
-  /**
-   * Loads input path and query settings for the embeddings pipeline from the current environment.
-   *
-   * Reads `EMBEDDING_INPUT_PATH`, `llm4s.embeddings.inputPaths`, and
-   * `EMBEDDING_QUERY`. All fields are optional; returns `Right` with `None`
-   * values when variables are absent.
-   */
-  def loadEmbeddingsInputs(): Result[EmbeddingsInputSettings] = {
-    val source = ConfigSource.default.at("llm4s.embeddings")
-
-    val inputPathConf  = source.at("inputPath").load[String].toOption.map(_.trim).filter(_.nonEmpty)
-    val inputPathsConf = source.at("inputPaths").load[String].toOption.map(_.trim).filter(_.nonEmpty)
-    val queryConf      = source.at("query").load[String].toOption.map(_.trim).filter(_.nonEmpty)
-
-    Right(
-      EmbeddingsInputSettings(
-        inputPath = inputPathConf,
-        inputPaths = inputPathsConf,
-        query = queryConf,
-      )
-    )
-  }
-
-  /** Alias for [[loadEmbeddingsInputs]]. */
-  def embeddingsInputs(): Result[EmbeddingsInputSettings] =
-    loadEmbeddingsInputs()
-
-  /**
-   * Loads UI display settings for the embeddings explorer from the current environment.
-   *
-   * Applies defaults when variables are absent: `maxRowsPerFile=200`,
-   * `topDimsPerRow=6`, `globalTopK=10`, `showGlobalTop=false`,
-   * `colorEnabled=true`, `tableWidth=120`.
-   *
-   * @return UI settings; always returns `Right` — missing variables fall back
-   *         to defaults rather than failing.
-   */
-  def loadEmbeddingsUiSettings(): Result[EmbeddingsUiSettings] = {
-    val source = ConfigSource.default.at("llm4s.embeddings.ui")
-
-    val maxRowsConf    = source.at("maxRowsPerFile").load[Int].toOption
-    val topDimsConf    = source.at("topDimsPerRow").load[Int].toOption
-    val globalTopKConf = source.at("globalTopK").load[Int].toOption
-    val showTopConf    = source.at("showGlobalTop").load[Boolean].toOption
-    val colorOnConf    = source.at("colorEnabled").load[Boolean].toOption
-    val tableWidthConf = source.at("tableWidth").load[Int].toOption
-
-    val maxRows    = maxRowsConf.getOrElse(200)
-    val topDims    = topDimsConf.getOrElse(6)
-    val globalTopK = globalTopKConf.getOrElse(10)
-    val showTop    = showTopConf.getOrElse(false)
-    val colorOn    = colorOnConf.getOrElse(true)
-    val tableWidth = tableWidthConf.getOrElse(120)
-
-    Right(
-      EmbeddingsUiSettings(
-        maxRowsPerFile = maxRows,
-        topDimsPerRow = topDims,
-        globalTopK = globalTopK,
-        showGlobalTop = showTop,
-        colorEnabled = colorOn,
-        tableWidth = tableWidth
-      )
-    )
-  }
-
-  /** Alias for [[loadEmbeddingsUiSettings]]. */
-  def embeddingsUi(): Result[EmbeddingsUiSettings] =
-    loadEmbeddingsUiSettings()
+  /** [[embeddingsFor(modelSpec:String)*]] for a given source. */
+  private[llm4s] def embeddingsFor(source: ConfigSource, modelSpec: String)(using
+    ProviderRegistry
+  ): Result[EmbeddingProviderConfig] =
+    of(source).embeddingsFor(modelSpec)
 
   /**
    * Loads and resolves the active embedding model, including its output dimensions.
@@ -474,30 +368,13 @@ object Llm4sConfig {
    * [[org.llm4s.llmconnect.spi.ProviderRegistry]]: a provider that is
    * configurable there is configurable here, by the same registry.
    *
-   * @return the resolved settings, or a [[org.llm4s.error.ConfigurationError]]
-   *         when `EMBEDDING_MODEL` is absent or unrecognised.
+   * @return the model and its dimensions, or a [[org.llm4s.error.ConfigurationError]] when `EMBEDDING_MODEL` is
+   *         absent or unrecognised. Its provider is `embeddings().map(_.providerId)`.
    */
-  def loadTextEmbeddingModel()(using ProviderRegistry): Result[TextEmbeddingModelSettings] =
-    embeddings().flatMap { case (provider, cfg) =>
-      val p = provider.toLowerCase
-      ModelDimensionRegistry.getDimension(p, cfg.model).map { dims =>
-        TextEmbeddingModelSettings(provider = p, modelName = cfg.model, dimensions = dims)
-      }
-    }
+  def textEmbeddingModel()(using ProviderRegistry): Result[EmbeddingModelConfig] = default.textEmbeddingModel()
 
-  /** Alias for [[loadTextEmbeddingModel]]. */
-  def textEmbeddingModel()(using ProviderRegistry): Result[TextEmbeddingModelSettings] =
-    loadTextEmbeddingModel()
-
-  /**
-   * Returns `true` when experimental embedding stubs are enabled.
-   *
-   * Controlled by the `llm4s.embeddings.experimentalStubs` config key.
-   * Defaults to `false` when the key is absent.
-   */
-  def experimentalStubsEnabled: Boolean = {
-    val source     = ConfigSource.default.at("llm4s.embeddings")
-    val configured = source.at("experimentalStubs").load[Boolean].toOption
-    configured.getOrElse(false)
-  }
+  private[llm4s] def textEmbeddingModel(source: ConfigSource)(using
+    ProviderRegistry
+  ): Result[EmbeddingModelConfig] =
+    of(source).textEmbeddingModel()
 }

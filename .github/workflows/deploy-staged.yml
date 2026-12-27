@@ -99,17 +99,12 @@ jobs:
       image: ${{ steps.image.outputs.image }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # sbt-dynver reads the tags
 
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 21
-          cache: sbt
-
-      - uses: sbt/setup-sbt@v1
+      - name: Set up the build
+        uses: ./.github/actions/setup-build
 
       # Inputs reach the shell through env, never interpolated into the script text.
       - name: Work out the image reference
@@ -124,13 +119,13 @@ jobs:
           echo "image=$(echo "$REGISTRY/$name:$SHA" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Build the image
-        run: sbt deployService/Docker/publishLocal
+        run: scripts/retry-on-transient-network.sh sbt deployService/Docker/publishLocal
 
       - name: Tag the image with the commit SHA
         env:
           IMAGE: ${{ steps.image.outputs.image }}
         run: |
-          built="$(sbt -error "print deployService/Docker/version" | tail -1)"
+          built="$(sbt -batch -no-colors -error "print deployService/Docker/version" | sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' | grep -v '^[[:space:]]*$' | tail -1)"
           docker tag "llm4s/deploy-service:$built" "$IMAGE"
 
       - name: Check the image does not run as root
@@ -170,7 +165,7 @@ jobs:
       # Third-party action, pinned to a commit: it handles registry credentials.
       - name: Log in to the registry
         if: ${{ inputs.deploy }}
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ inputs.registry }}
           username: ${{ github.actor }}
@@ -191,7 +186,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Deploy and smoke-check
         env:
           IMAGE: ${{ needs.build.outputs.image }}
@@ -210,7 +205,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Deploy and smoke-check
         env:
           IMAGE: ${{ needs.build.outputs.image }}
@@ -229,7 +224,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Deploy and smoke-check
         env:
           IMAGE: ${{ needs.build.outputs.image }}

@@ -1,18 +1,19 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.ProviderId
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.llmconnect.model.{ Completion, TokenUsage }
 import org.llm4s.model.{ ModelMetadata, ModelPricing, ModelCapabilities, ModelMode }
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import java.time.Instant
 
 class CostEstimatorSpec extends AnyFlatSpec with Matchers {
 
   behavior.of("CostEstimator")
 
-  private def assertBigDecimalClose(actual: Double, expected: BigDecimal, tolerance: BigDecimal): Unit = {
-    val actualBd = BigDecimal.decimal(actual)
-    (actualBd - expected).abs should be <= tolerance
-  }
+  private def assertBigDecimalClose(actual: BigDecimal, expected: BigDecimal, tolerance: BigDecimal): Unit =
+    (actual - expected).abs should be <= tolerance
 
   val sampleUsage = TokenUsage(
     promptTokens = 100,
@@ -28,13 +29,11 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
   )
 
   val pricedMetadata = ModelMetadata(
-    modelId = "test-model",
-    provider = "test-provider",
+    modelId = ModelName("test-model"),
+    provider = ProviderId("test-provider"),
     mode = ModelMode.Chat,
     maxInputTokens = Some(4096),
     maxOutputTokens = Some(4096),
-    inputCostPerToken = Some(0.00001),
-    outputCostPerToken = Some(0.00002),
     capabilities = ModelCapabilities(),
     pricing = ModelPricing(
       inputCostPerToken = Some(0.00001),
@@ -44,13 +43,11 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
   )
 
   val unpricedMetadata = ModelMetadata(
-    modelId = "local-model",
-    provider = "ollama",
+    modelId = ModelName("local-model"),
+    provider = ProviderId("ollama"),
     mode = ModelMode.Chat,
     maxInputTokens = Some(4096),
     maxOutputTokens = Some(4096),
-    inputCostPerToken = None,
-    outputCostPerToken = None,
     capabilities = ModelCapabilities(),
     pricing = ModelPricing(),
     deprecationDate = None
@@ -61,7 +58,7 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
 
     cost shouldBe defined
     // 100 * 0.00001 + 50 * 0.00002 = 0.001 + 0.001 = 0.002
-    cost.get shouldBe 0.002 +- 0.0001
+    cost.get.toDouble shouldBe 0.002 +- 0.0001
   }
 
   it should "estimate cost from metadata with thinking tokens" in {
@@ -69,7 +66,16 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
 
     cost shouldBe defined
     // 100 * 0.00001 + (50 + 50) * 0.00002 = 0.001 + 0.002 = 0.003
-    cost.get shouldBe 0.003 +- 0.0001
+    cost.get.toDouble shouldBe 0.003 +- 0.0001
+  }
+
+  // #2807: a cost is a BigDecimal, so a micro-cost is exact and a sum of them does not drift as a Double's does
+  it should "estimate exactly, where the same sum in Double is not exact" in {
+    val usage = TokenUsage(promptTokens = 3, completionTokens = 0, totalTokens = 3)
+
+    val priced = pricedMetadata.withPricing(ModelPricing(inputCostPerToken = Some(0.1), outputCostPerToken = Some(0.0)))
+    CostEstimator.estimateFromMetadata(Some(priced), usage) shouldBe Some(BigDecimal("0.3"))
+    (3 * 0.1) should not be 0.3 // the Double the estimator used to return
   }
 
   it should "return None when metadata is missing" in {
@@ -82,11 +88,16 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
     cost shouldBe None
   }
 
-  it should "estimate cost directly with provided pricing" in {
-    val cost = CostEstimator.estimateDirect(0.00001, 0.00002, sampleUsage)
-
-    // 100 * 0.00001 + 50 * 0.00002 = 0.002
-    cost shouldBe 0.002 +- 0.0001
+  it should "price a zero cache count as no cache use, needing no cache price (#3130)" in {
+    val usage = TokenUsage(promptTokens = 100, completionTokens = 50, totalTokens = 150)
+      .withCachedTokens(0)
+      .withCacheCreationTokens(0)
+    CostEstimator.estimateFromMetadata(Some(pricedMetadata), usage) shouldBe
+      CostEstimator.estimateFromMetadata(
+        Some(pricedMetadata),
+        TokenUsage(promptTokens = 100, completionTokens = 50, totalTokens = 150)
+      )
+    CostEstimator.estimateFromMetadata(Some(pricedMetadata), usage) shouldBe defined
   }
 
   it should "preserve legacy behavior when cache breakdown is absent" in {
@@ -98,13 +109,11 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
     )
 
     val metadata = ModelMetadata(
-      modelId = "test-model",
-      provider = "test-provider",
+      modelId = ModelName("test-model"),
+      provider = ProviderId("test-provider"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = pricing.inputCostPerToken,
-      outputCostPerToken = pricing.outputCostPerToken,
       capabilities = ModelCapabilities(),
       pricing = pricing,
       deprecationDate = None
@@ -132,13 +141,11 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
     )
 
     val metadata = ModelMetadata(
-      modelId = "test-model",
-      provider = "test-provider",
+      modelId = ModelName("test-model"),
+      provider = ProviderId("test-provider"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = pricing.inputCostPerToken,
-      outputCostPerToken = pricing.outputCostPerToken,
       capabilities = ModelCapabilities(),
       pricing = pricing,
       deprecationDate = None
@@ -171,13 +178,11 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
     )
 
     val metadata = ModelMetadata(
-      modelId = "test-model",
-      provider = "test-provider",
+      modelId = ModelName("test-model"),
+      provider = ProviderId("test-provider"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = pricing.inputCostPerToken,
-      outputCostPerToken = pricing.outputCostPerToken,
       capabilities = ModelCapabilities(),
       pricing = pricing,
       deprecationDate = None
@@ -210,13 +215,11 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
     )
 
     val metadata = ModelMetadata(
-      modelId = "test-model",
-      provider = "test-provider",
+      modelId = ModelName("test-model"),
+      provider = ProviderId("test-provider"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = pricing.inputCostPerToken,
-      outputCostPerToken = pricing.outputCostPerToken,
       capabilities = ModelCapabilities(),
       pricing = pricing,
       deprecationDate = None
@@ -251,13 +254,11 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
     )
 
     val metadata = ModelMetadata(
-      modelId = "test-model",
-      provider = "test-provider",
+      modelId = ModelName("test-model"),
+      provider = ProviderId("test-provider"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = pricing.inputCostPerToken,
-      outputCostPerToken = pricing.outputCostPerToken,
       capabilities = ModelCapabilities(),
       pricing = pricing,
       deprecationDate = None
@@ -292,21 +293,20 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
     )
 
     val metadataWithReasoning = ModelMetadata(
-      modelId = "reasoning-model",
-      provider = "test",
+      modelId = ModelName("reasoning-model"),
+      provider = ProviderId("test"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = Some(0.000001),
-      outputCostPerToken = Some(0.000002),
       capabilities = ModelCapabilities(),
       pricing = pricingWithReasoning,
       deprecationDate = None
     )
 
+    // completionTokens never includes thinkingTokens: 300 answer tokens, 200 thinking
     val usage = TokenUsage(
       promptTokens = 1000,
-      completionTokens = 500,
+      completionTokens = 300,
       totalTokens = 1500,
       thinkingTokens = Some(200)
     )
@@ -317,23 +317,20 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
 
     // Expected:
     // input = 1000 * 0.000001 = 0.001
-    // normalCompletion = 500 - 200 = 300
     // normalOutput = 300 * 0.000002 = 0.0006
     // reasoningOutput = 200 * 0.000004 = 0.0008
     // total = 0.0024
 
-    cost.get shouldBe 0.0024 +- 1e-9
+    cost.get.toDouble shouldBe 0.0024 +- 1e-9
   }
 
   it should "preserve precision of micro-cost values" in {
     val precisePricing = ModelMetadata(
-      modelId = "precise-model",
-      provider = "test",
+      modelId = ModelName("precise-model"),
+      provider = ProviderId("test"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = Some(0.000001),
-      outputCostPerToken = Some(0.000002),
       capabilities = ModelCapabilities(),
       pricing = ModelPricing(
         inputCostPerToken = Some(0.000001),
@@ -347,7 +344,7 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
 
     cost shouldBe defined
     // 10 * 0.000001 + 5 * 0.000002 = 0.00001 + 0.00001 = 0.00002
-    cost.get shouldBe 0.00002 +- 0.000001
+    cost.get.toDouble shouldBe 0.00002 +- 0.000001
   }
 
   it should "handle zero tokens" in {
@@ -364,7 +361,7 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
 
     cost shouldBe defined
     // 100000 * 0.00001 + 50000 * 0.00002 = 1.0 + 1.0 = 2.0
-    cost.get shouldBe 2.0 +- 0.01
+    cost.get.toDouble shouldBe 2.0 +- 0.01
   }
 
   behavior.of("Completion with estimatedCost")
@@ -372,9 +369,8 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
   it should "create Completion with estimated cost" in {
     val completion = Completion(
       id = "test-id",
-      created = System.currentTimeMillis() / 1000,
-      content = "test content",
-      model = "test-model",
+      created = Instant.now(),
+      model = ModelName("test-model"),
       message = org.llm4s.llmconnect.model.AssistantMessage("test content"),
       usage = Some(sampleUsage),
       estimatedCost = Some(0.002)
@@ -387,9 +383,8 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
   it should "create Completion without estimated cost (backward compatibility)" in {
     val completion = Completion(
       id = "test-id",
-      created = System.currentTimeMillis() / 1000,
-      content = "test content",
-      model = "test-model",
+      created = Instant.now(),
+      model = ModelName("test-model"),
       message = org.llm4s.llmconnect.model.AssistantMessage("test content"),
       usage = Some(sampleUsage)
     )
@@ -400,9 +395,8 @@ class CostEstimatorSpec extends AnyFlatSpec with Matchers {
   it should "handle None for estimatedCost by default" in {
     val completion = Completion(
       id = "test-id",
-      created = System.currentTimeMillis() / 1000,
-      content = "test content",
-      model = "test-model",
+      created = Instant.now(),
+      model = ModelName("test-model"),
       message = org.llm4s.llmconnect.model.AssistantMessage("test content")
     )
 

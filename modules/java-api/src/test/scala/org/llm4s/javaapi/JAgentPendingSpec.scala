@@ -1,11 +1,14 @@
 package org.llm4s.javaapi
 
+import org.llm4s.toolapi.IdempotencyKey
+import org.llm4s.testutil.TestTimeLimit
+
 import java.util.Optional
-import org.llm4s.agent.AgentStatus
+import org.llm4s.agent.{ AgentStatus, Suspension }
 import org.llm4s.agent.graph.{ GraphError, InterruptId }
 import org.llm4s.agent.graph.toolloop.{ ApprovalRequest, ApprovalSource, ToolQuestionRequest }
 import org.llm4s.error.{ CancelledError, NetworkError, ValidationError }
-import org.llm4s.llmconnect.model.Completion
+import org.llm4s.llmconnect.model.{ Completion, ToolCallId }
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -20,7 +23,7 @@ import SuspensionFixtures.{ call, calling, scripted }
  * [[JAgent.pending]], [[JAgent.resume]] and [[JAgent.recover]] over the real agent runtime: only the
  * model is scripted; see [[SuspensionFixtures]] for the tools.
  */
-class JAgentPendingSpec extends AnyFlatSpec with Matchers {
+class JAgentPendingSpec extends AnyFlatSpec with TestTimeLimit with Matchers {
 
   private val ran = new CopyOnWriteArrayList[String]()
 
@@ -35,8 +38,8 @@ class JAgentPendingSpec extends AnyFlatSpec with Matchers {
     first.status.kind shouldBe AgentStatusKind.SUSPENDED
     val List(p) = pendingOf(first): @unchecked
     p.kind shouldBe InterruptKind.APPROVAL
-    p.toolName shouldBe "deploy"
-    p.argumentsJson shouldBe """{"text":"prod"}"""
+    p.toolName() shouldBe Optional.of("deploy")
+    p.argumentsJson() shouldBe Optional.of("""{"text":"prod"}""")
     p.reason() shouldBe java.util.Optional.of("deploying prod")
     p.questionJson() shouldBe java.util.Optional.empty()
     // the id is the turn's own
@@ -54,8 +57,8 @@ class JAgentPendingSpec extends AnyFlatSpec with Matchers {
     val first   = agent.run("ask me").get()
     val List(p) = pendingOf(first): @unchecked
     p.kind shouldBe InterruptKind.QUESTION
-    p.toolName shouldBe "confirm"
-    p.argumentsJson shouldBe """{"text":"go"}"""
+    p.toolName() shouldBe Optional.of("confirm")
+    p.argumentsJson() shouldBe Optional.of("""{"text":"go"}""")
     p.questionJson() shouldBe java.util.Optional.of("""{"prompt":"really go?"}""")
     p.reason() shouldBe java.util.Optional.empty()
 
@@ -77,7 +80,7 @@ class JAgentPendingSpec extends AnyFlatSpec with Matchers {
     val first   = agent.run("everything").get()
     val pending = pendingOf(first)
     pending.map(_.kind) shouldBe List(InterruptKind.APPROVAL, InterruptKind.APPROVAL, InterruptKind.QUESTION)
-    pending.map(_.argumentsJson) shouldBe List("""{"text":"one"}""", """{"text":"two"}""", """{"text":"go"}""")
+    pending.map(_.argumentsJson().get) shouldBe List("""{"text":"one"}""", """{"text":"two"}""", """{"text":"go"}""")
     pending.map(_.id).distinct should have size 3
 
     // answer one approval only: the other approval and the question stay pending
@@ -123,20 +126,77 @@ class JAgentPendingSpec extends AnyFlatSpec with Matchers {
   it should "report a missing approval reason or question as empty, never as a null in an Optional" in {
     val c = call("c1", "deploy", "x")
     val status = AgentStatus.Suspended(
-      Vector(InterruptId("a1") -> ApprovalRequest("m1", c, null, ApprovalSource.Tool)),
-      Vector(InterruptId("q1") -> ToolQuestionRequest("m1", c, null))
+      Suspension(
+        Vector(InterruptId("a1") -> ApprovalRequest("m1", c, null, ApprovalSource.Tool, IdempotencyKey("k1"))),
+        Vector(InterruptId("q1") -> ToolQuestionRequest("m1", c, null, IdempotencyKey("q1")))
+      )
     )
-    val List(approval, question) = PendingInterrupt.of(status).asScala.toList: @unchecked
+    val List(approval, question) = FacadeInternals.pending(status).asScala.toList: @unchecked
     approval.kind shouldBe InterruptKind.APPROVAL
     approval.reason() shouldBe java.util.Optional.empty()
     question.kind shouldBe InterruptKind.QUESTION
     question.questionJson() shouldBe java.util.Optional.empty()
   }
 
+  it should "list a subagent's interrupts as their kind in the child, under their composite ids (#2050)" in {
+    import org.llm4s.agent.delegation.{ ChildInterrupt, ChildRef, DelegatedRequest }
+    import org.llm4s.agent.graph.{ BreakpointPhase => GraphPhase, NodeId, RunId, ThreadId }
+    import org.llm4s.agent.graph.middleware.MiddlewareId
+    import org.llm4s.agent.graph.toolloop.{ BreakpointRequest, MiddlewareHook, MiddlewareQuestionRequest }
+    val c = call("k1", "probe", "x")
+    val child =
+      ChildRef(ThreadId("t1/child"), RunId("r1"), org.llm4s.agent.AgentId.unsafe("worker"), Some(ToolCallId("c1")), 1)
+    val request =
+      ApprovalRequest("m1", c, "check", ApprovalSource.Tool, IdempotencyKey("k1"))
+    val status = AgentStatus.Suspended(
+      Suspension(
+        Vector.empty,
+        Vector.empty,
+        delegated = Vector(
+          InterruptId("1.0~2.0") -> DelegatedRequest(child, ChildInterrupt.Approval(InterruptId("2.0"), request)),
+          InterruptId("1.0~2.1") -> DelegatedRequest(
+            child,
+            ChildInterrupt
+              .Question(InterruptId("2.1"), ToolQuestionRequest("m1", c, ujson.Str("unit?"), IdempotencyKey("q")))
+          ),
+          InterruptId("1.0~2.2") -> DelegatedRequest(
+            child,
+            ChildInterrupt.MiddlewareQuestion(
+              InterruptId("2.2"),
+              MiddlewareQuestionRequest(child.agent, MiddlewareId("ask"), MiddlewareHook.BeforeAgent, ujson.Str("ok?"))
+            )
+          ),
+          InterruptId("1.0~2.3") -> DelegatedRequest(
+            child,
+            ChildInterrupt.Breakpoint(InterruptId("2.3"), BreakpointRequest(NodeId("worker/model"), GraphPhase.Before))
+          ),
+          InterruptId("1.0~2.4") -> DelegatedRequest(
+            child,
+            ChildInterrupt.Delegated(
+              InterruptId("2.4~3.0"),
+              DelegatedRequest(child, ChildInterrupt.Approval(InterruptId("3.0"), request))
+            )
+          )
+        )
+      )
+    )
+    val pending = FacadeInternals.pending(status).asScala.toList
+    pending.map(_.id) shouldBe List("1.0~2.0", "1.0~2.1", "1.0~2.2", "1.0~2.3", "1.0~2.4")
+    pending.map(_.kind) shouldBe List(
+      InterruptKind.APPROVAL,
+      InterruptKind.QUESTION,
+      InterruptKind.MIDDLEWARE_QUESTION,
+      InterruptKind.BREAKPOINT,
+      InterruptKind.APPROVAL
+    )
+    pending.head.reason() shouldBe java.util.Optional.of("check")
+  }
+
   "InterruptKind" should "be a Java enum" in {
     classOf[InterruptKind].isEnum shouldBe true
     InterruptKind.valueOf("QUESTION") shouldBe InterruptKind.QUESTION
-    InterruptKind.values.toList shouldBe List(InterruptKind.APPROVAL, InterruptKind.QUESTION)
+    InterruptKind.values.toList shouldBe
+      List(InterruptKind.APPROVAL, InterruptKind.QUESTION, InterruptKind.MIDDLEWARE_QUESTION, InterruptKind.BREAKPOINT)
   }
 
   "JAgent.resume" should "fail for a thread that is not suspended, an unknown thread, or an id the thread does not wait for" in {
@@ -175,9 +235,18 @@ class JAgentPendingSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "fail every call of an agent that did not build" in {
-    val broken = new JAgent(Left(ValidationError("agent", "broken")))
+    val broken =
+      new JAgent(
+        FacadeToken.INSTANCE,
+        Left(ValidationError("agent", "broken")),
+        FacadeAsync.virtualThreadPerCall,
+        None,
+        JAgent.TurnSettings.None
+      )
     broken.resume("t", java.util.List.of()).getError().getMessage should include("broken")
     broken.recover("t").getError().getMessage should include("broken")
+    broken.abandon("t").getError().getMessage should include("broken")
+    broken.abandon("t", "why").getError().getMessage should include("broken")
   }
 
   "JAgent.recover" should "continue a resumed turn that failed, re-running only what did not finish" in {
@@ -213,7 +282,45 @@ class JAgentPendingSpec extends AnyFlatSpec with Matchers {
     agent.recover(threadId).get().answer() shouldBe Optional.of("recovered")
   }
 
-  it should "fail for a thread with nothing to recover, and refuse a null thread id" in {
+  "JAgent.abandon" should "close a resumed turn that failed, running nothing, and let the conversation go on" in {
+    ran.clear()
+    val down  = NetworkError("down", None, "http://x")
+    val agent = agentOver(scripted(Right(calling(call("c1", "deploy", "prod"))), Left(down), Right(completion("on"))))
+    val first = agent.run("deploy").get()
+    agent
+      .resume(first.threadId, java.util.List.of(Answer.approve(JAgent.pending(first).get(0).id)))
+      .isFailure shouldBe true
+
+    agent.abandon(first.threadId).isSuccess shouldBe true
+    // closed, not continued: nothing is left to recover or to abandon, and the approved call did not run again
+    agent.recover(first.threadId).getError().error shouldBe a[GraphError]
+    agent.abandon(first.threadId).getError().error shouldBe a[GraphError]
+    ran.asScala.toList shouldBe List("prod")
+    agent.continueConversation(first, "next").get().answer() shouldBe Optional.of("on")
+  }
+
+  it should "record the reason it is given, and refuse a blank or null one and a null thread id" in {
+    val down  = NetworkError("down", None, "http://x")
+    val agent = agentOver(scripted(Right(completion("hello")), Left(down), Right(completion("again"))))
+    val first = agent.run("hi").get()
+    agent.continueConversation(first, "more").isFailure shouldBe true
+
+    agent.abandon(first.threadId, " ").getError().error shouldBe a[ValidationError]
+    agent.abandon(first.threadId, null).getError().error shouldBe a[ValidationError]
+    agent.abandon(null).getError().error shouldBe a[ValidationError]
+    agent.abandon(null, "why").getError().error shouldBe a[ValidationError]
+    agent.abandon(first.threadId, "abandoned: the provider was down").isSuccess shouldBe true
+    agent.continueConversation(first, "more").get().answer() shouldBe Optional.of("again")
+  }
+
+  it should "fail for a thread with no turn to close" in {
+    val agent = agentOver(scripted(Right(completion("hi"))))
+    val first = agent.run("hi").get()
+    agent.abandon(first.threadId).getError().error shouldBe a[GraphError]
+    agent.abandon("no-such-thread").isFailure shouldBe true
+  }
+
+  "JAgent.recover" should "fail for a thread with nothing to recover, and refuse a null thread id" in {
     val agent = agentOver(scripted(Right(completion("hi"))))
     val first = agent.run("hi").get()
     agent.recover(first.threadId).getError().error shouldBe a[GraphError]

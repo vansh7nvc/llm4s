@@ -56,24 +56,55 @@ object PolicyBuilder {
     new EnvConfigPolicy {
       override val name: String = "allowed-providers"
 
+      // Both sides compared as trim.toLowerCase(Locale.ROOT), normalized once outside evaluate
+      // (#2504): a configured entry keeps its case, and the JVM default locale must not
+      // influence the match (snapshotFromEnv already lower-cases with Locale.ROOT).
+      private val normalizedAllowed = allowed.map(_.trim.toLowerCase(java.util.Locale.ROOT))
+
       override def evaluate(config: ConfigSnapshot, env: String): PolicyResult =
         if (!shouldRun(envs, env)) PolicySkip(name)
-        else {
-          val provider = config.provider.getOrElse("")
-          if (provider.nonEmpty && allowed.contains(provider.toLowerCase)) PolicyPass(name)
-          else PolicyFail(name, s"provider '$provider' is not allowed in env '$env'")
-        }
+        else
+          config.provider match {
+            case Some(provider) if provider.trim.nonEmpty =>
+              val normalized = provider.trim.toLowerCase(java.util.Locale.ROOT)
+              if (normalizedAllowed.contains(normalized)) PolicyPass(name)
+              else PolicyFail(name, s"provider '$provider' is not allowed in env '$env'")
+            case _ =>
+              PolicyFail(name, s"provider is not set (env '$env')")
+          }
     }
 
   def allowedModels(allowed: Set[String], envs: Set[String] = Set.empty): EnvConfigPolicy =
     new EnvConfigPolicy {
       override val name: String = "allowed-models"
 
+      // Both sides are trimmed, as in allowedProviders, but keep their case: model ids are case-sensitive.
+      // The allowed entries are trimmed once outside evaluate (#3580).
+      private val trimmedAllowed = allowed.map(_.trim)
+
+      override def evaluate(config: ConfigSnapshot, env: String): PolicyResult =
+        if (!shouldRun(envs, env)) PolicySkip(name)
+        else
+          config.model match {
+            case Some(model) if model.trim.nonEmpty =>
+              if (trimmedAllowed.contains(model.trim)) PolicyPass(name)
+              else PolicyFail(name, s"model '$model' is not allowed in env '$env'")
+            case _ =>
+              PolicyFail(name, s"model is not set (env '$env')")
+          }
+    }
+
+  /** Passes a model matching one of `patterns`, regular expressions over the whole bare model id. */
+  def allowedModelPatterns(patterns: Seq[String], envs: Set[String] = Set.empty): EnvConfigPolicy =
+    new EnvConfigPolicy {
+      override val name: String = "allowed-models"
+      private val compiled      = patterns.map(_.r)
+
       override def evaluate(config: ConfigSnapshot, env: String): PolicyResult =
         if (!shouldRun(envs, env)) PolicySkip(name)
         else {
           val model = config.model.getOrElse("")
-          if (model.nonEmpty && allowed.contains(model)) PolicyPass(name)
+          if (model.nonEmpty && compiled.exists(_.matches(model))) PolicyPass(name)
           else PolicyFail(name, s"model '$model' is not allowed in env '$env'")
         }
     }
@@ -116,13 +147,20 @@ object PolicyBuilder {
     new EnvConfigPolicy {
       override val name: String = "required-region"
 
+      // Both sides compared as trim.toLowerCase(Locale.ROOT), normalized once outside evaluate, as in
+      // allowedProviders: region names are case-insensitive, and the JVM default locale must not
+      // influence the match. A region that is blank after trimming counts as not set (#3578).
+      private val normalizedAllowed = allowedRegions.map(_.trim.toLowerCase(java.util.Locale.ROOT))
+
       override def evaluate(config: ConfigSnapshot, env: String): PolicyResult =
         if (!shouldRun(envs, env)) PolicySkip(name)
         else {
           config.region match {
-            case None | Some("") => PolicyFail(name, s"region is required for env '$env'")
-            case Some(value) if allowedRegions.isEmpty || allowedRegions.contains(value) => PolicyPass(name)
-            case Some(value) => PolicyFail(name, s"region '$value' is not allowed for env '$env'")
+            case Some(value) if value.trim.nonEmpty =>
+              val normalized = value.trim.toLowerCase(java.util.Locale.ROOT)
+              if (normalizedAllowed.isEmpty || normalizedAllowed.contains(normalized)) PolicyPass(name)
+              else PolicyFail(name, s"region '$value' is not allowed for env '$env'")
+            case _ => PolicyFail(name, s"region is required for env '$env'")
           }
         }
     }
@@ -164,13 +202,8 @@ object DefaultPolicies {
 
   val stagingBalancedDefaults: List[EnvConfigPolicy] = List(
     allowedProviders(Set("openai", "anthropic", "gemini", "azure"), Set("staging")),
-    allowedModels(
-      Set(
-        "gpt-4o-mini",
-        "gpt-4o",
-        "claude-3-5-sonnet",
-        "gemini-1.5-pro"
-      ),
+    allowedModelPatterns(
+      Seq(ConfigPolicy.ModelFamilies.OpenAI, ConfigPolicy.ModelFamilies.Anthropic, ConfigPolicy.ModelFamilies.Gemini),
       Set("staging")
     ),
     maxTokensLimit(8192, Set("staging")),

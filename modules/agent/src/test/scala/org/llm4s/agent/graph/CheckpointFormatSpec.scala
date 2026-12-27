@@ -79,6 +79,24 @@ class CheckpointFormatSpec extends AnyFlatSpec with Matchers with EitherValues {
     Checkpoint.fromJson(Checkpoint.toJson(checkpoint)).value shouldBe checkpoint
   }
 
+  it should "set its parent from an id or an Option" in {
+    val b     = GraphBuilder("g", "v1")
+    val start = b.node[Unit]("start")((_, _, _) => continue(Command.empty))
+    val graph = b.compile(start)(_ => Right(())).value
+    val checkpoint = Checkpoint(
+      Checkpoint.CurrentFormat,
+      "run-1/1",
+      None,
+      "thread",
+      "run-1",
+      CheckpointStatus.Running,
+      Instant.parse("2026-10-02T12:00:00Z"),
+      graph.snapshot(graph.start(())).value
+    )
+    checkpoint.withParent("run-0/4").parent shouldBe Some("run-0/4")
+    checkpoint.withParent("run-0/4").withParent(None).parent shouldBe None
+  }
+
   it should "migrate a format-1 checkpoint, written before suspension existed" in {
     val b     = GraphBuilder("g", "v1")
     val start = b.node[Unit]("start")((_, _, _) => continue(Command.empty))
@@ -137,7 +155,7 @@ class CheckpointFormatSpec extends AnyFlatSpec with Matchers with EitherValues {
     val migrated = Checkpoint.fromJson(formatTwo).value
     migrated.formatVersion shouldBe Checkpoint.CurrentFormat
     migrated.tenantId shouldBe None
-    migrated shouldBe current.copy(formatVersion = Checkpoint.CurrentFormat)
+    migrated shouldBe current.withFormatVersion(Checkpoint.CurrentFormat)
   }
 
   it should "migrate a format-3 checkpoint, written before the Failed status existed" in {
@@ -155,8 +173,119 @@ class CheckpointFormatSpec extends AnyFlatSpec with Matchers with EitherValues {
       graph.snapshot(graph.start(())).value
     )
     val migrated = Checkpoint.fromJson(Checkpoint.toJson(current)).value
-    migrated shouldBe current.copy(formatVersion = 4)
-    Checkpoint.CurrentFormat shouldBe 4
+    migrated shouldBe current.withFormatVersion(Checkpoint.CurrentFormat)
+  }
+
+  it should "migrate a format-4 checkpoint, written before claims, as fenced by no token" in {
+    val b     = GraphBuilder("g", "v1")
+    val start = b.node[Unit]("start")((_, _, _) => continue(Command.empty))
+    val graph = b.compile(start)(_ => Right(())).value
+    val current = Checkpoint(
+      4,
+      "run-1/1",
+      None,
+      "thread",
+      "run-1",
+      CheckpointStatus.Failed,
+      Instant.parse("2026-10-02T12:00:00Z"),
+      graph.snapshot(graph.start(())).value,
+      Some("tenant")
+    )
+    val formatFour = ujson.copy(Checkpoint.toJson(current))
+    formatFour.obj.remove("fencingToken")
+    val migrated = Checkpoint.fromJson(formatFour).value
+    migrated.fencingToken shouldBe None
+    migrated shouldBe current.withFormatVersion(Checkpoint.CurrentFormat)
+    // and through 5 -> 6, as not held at a breakpoint
+    migrated.snapshot.frontier.head.passedBefore shouldBe false
+    migrated.snapshot.frontier.head.replay shouldBe None
+  }
+
+  it should "round-trip the token of the claim that wrote it" in {
+    val b     = GraphBuilder("g", "v1")
+    val start = b.node[Unit]("start")((_, _, _) => continue(Command.empty))
+    val graph = b.compile(start)(_ => Right(())).value
+    val fenced = Checkpoint(
+      Checkpoint.CurrentFormat,
+      "run-1/1",
+      None,
+      "thread",
+      "run-1",
+      CheckpointStatus.Running,
+      Instant.parse("2026-10-02T12:00:00Z"),
+      graph.snapshot(graph.start(())).value
+    ).withFencingToken(FencingToken(42L))
+    Checkpoint.toJson(fenced)("fencingToken") shouldBe upickle.default.writeJs(Option(42L))
+    Checkpoint.fromJson(Checkpoint.toJson(fenced)).value shouldBe fenced
+  }
+
+  it should "migrate a format-5 checkpoint, written before static breakpoints existed" in {
+    val b     = GraphBuilder("g", "v1")
+    val start = b.node[Unit]("start")((_, _, _) => continue(Command.empty))
+    val graph = b.compile(start)(_ => Right(())).value
+    val current = Checkpoint(
+      5,
+      "run-1/1",
+      None,
+      "thread",
+      "run-1",
+      CheckpointStatus.Running,
+      Instant.parse("2026-10-02T12:00:00Z"),
+      graph.snapshot(graph.start(())).value
+    ).withFencingToken(FencingToken(7L))
+    // a format-5 pending task has none of the breakpoint fields: they read as not passed and not replayed
+    val written = Checkpoint.toJson(current)
+    written("snapshot")("frontier")(0).obj.keySet should contain noneOf ("passedBefore", "replay")
+    val migrated = Checkpoint.fromJson(written).value
+    migrated shouldBe current.withFormatVersion(Checkpoint.CurrentFormat)
+    migrated.fencingToken shouldBe Some(FencingToken(7L))
+    migrated.snapshot.frontier.head.passedBefore shouldBe false
+    migrated.snapshot.frontier.head.replay shouldBe None
+    Checkpoint.CurrentFormat shouldBe 10
+  }
+
+  it should "read a format-6 checkpoint, written before task lineages, with every task of an empty lineage" in {
+    val b   = GraphBuilder("g", "v1")
+    val n   = b.node[Unit]("n")((_, _, _) => NodeResult.Continue(Command.empty))
+    val g   = b.compile(n)(_ => Right(())).value
+    val now = g.snapshot(g.start(())).value
+    val json = Checkpoint.toJson(
+      Checkpoint(Checkpoint.CurrentFormat, "c", None, "t", "r", CheckpointStatus.Running, Instant.EPOCH, now)
+    )
+    json("formatVersion") = 6
+    json("snapshot")("frontier").arr.foreach(t => t.obj.remove("lineage"): Unit)
+    val read = Checkpoint.fromJson(json).value
+    read.formatVersion shouldBe Checkpoint.CurrentFormat
+    read.snapshot.frontier.map(_.lineage) shouldBe Vector("")
+    val restored = g.restore(read.snapshot).value
+    restored.frontier.map(_.lineage) shouldBe Vector(Task.Unstamped)
+    // format 6 never shipped, so its task is stamped like one of a fresh run: a root lineage of the claim
+    restored.stampedBy(3L).frontier.map(_.lineage) shouldBe Vector(Task.rootLineage(3L, TaskId("0.0")))
+  }
+
+  it should "give a continuation or question saved without its identity one of its stored encoding" in {
+    val b      = GraphBuilder("g", "v1")
+    val review = b.declareResume[String, String]("review")
+    b.implement(review.node)((_, _, _) => NodeResult.Continue(Command.empty))
+    val act = b.node[Unit]("act")((_, _, _) => NodeResult.Suspend(StateUpdate.empty, "ok?", review))
+    val g   = b.compile(act)(_ => Right(())).value
+    val parked = g.step(ThreadId("t"), g.start(()), RunConfig()) match
+      case Step.Next(next) => next
+      case other           => fail(s"did not step: $other")
+    val saved = g.snapshot(parked).value
+    saved.parked.head.questionDigest shouldBe defined
+    val question = saved.parked.head.question
+    g.restore(saved.withParked(saved.parked.map(_.withQuestionDigest(None)))).value.parked.head.questionDigest shouldBe
+      Some(CompiledGraph.questionDigest(Some(question)))
+    val resumed = g.resume(parked, Map(InterruptId("0.0") -> review.answer("yes"))).value
+    val pending = g.snapshot(resumed).value
+    pending.frontier.head.resumeDigest shouldBe resumed.frontier.head.resumeDigest
+    pending.frontier.head.resumeDigest shouldBe defined
+    g.restore(pending.withFrontier(pending.frontier.map(_.withResumeDigest(None))))
+      .value
+      .frontier
+      .head
+      .resumeDigest shouldBe Some(CompiledGraph.storedDigest(pending.frontier.head.input))
   }
 
   it should "round-trip the terminal Failed status" in {
@@ -178,8 +307,8 @@ class CheckpointFormatSpec extends AnyFlatSpec with Matchers with EitherValues {
   }
 
   it should "refuse a format it does not know" in {
-    val newer = ujson.Obj("formatVersion" -> 5, "id" -> "x")
-    Checkpoint.fromJson(newer).left.value shouldBe GraphError.UnsupportedCheckpointFormat(5, Checkpoint.CurrentFormat)
+    val newer = ujson.Obj("formatVersion" -> 11, "id" -> "x")
+    Checkpoint.fromJson(newer).left.value shouldBe GraphError.UnsupportedCheckpointFormat(11, Checkpoint.CurrentFormat)
     Checkpoint.fromJson(ujson.Obj("id" -> "x")).left.value shouldBe
       GraphError.UnsupportedCheckpointFormat(0, Checkpoint.CurrentFormat)
   }
@@ -219,13 +348,13 @@ class CheckpointFormatSpec extends AnyFlatSpec with Matchers with EitherValues {
     def problem(write: PendingWrite) = graph.decodeWrite(write).left.value.message
     val base                         = PendingWrite("cp", "0.0", "start", Vector.empty, Vector.empty)
 
-    problem(base.copy(operations = Vector(EncodedOperation.Remove("ghost")))) should include(
+    problem(base.withOperations(Vector(EncodedOperation.Remove("ghost")))) should include(
       "unknown state key 'ghost'"
     )
-    problem(base.copy(routes = Vector(EncodedRoute.Goto("ghost")))) should include("unknown node 'ghost'")
-    problem(base.copy(routes = Vector(EncodedRoute.FanOut("ghost", "start", Vector.empty)))) should
+    problem(base.withRoutes(Vector(EncodedRoute.Goto("ghost")))) should include("unknown node 'ghost'")
+    problem(base.withRoutes(Vector(EncodedRoute.FanOut("ghost", "start", Vector.empty)))) should
       include("unknown dynamic join 'ghost'")
-    problem(base.copy(routes = Vector(EncodedRoute.Send("start", VersionedJson(1, ujson.Arr(1)))))) should
+    problem(base.withRoutes(Vector(EncodedRoute.Send("start", VersionedJson(1, ujson.Arr(1)))))) should
       include("input for 'start' does not decode")
   }
 
@@ -249,6 +378,7 @@ class CheckpointFormatSpec extends AnyFlatSpec with Matchers with EitherValues {
       "thread",
       7L,
       "run",
+      FencingToken(3L),
       Some("run/1"),
       Some("1.0"),
       Some("worker"),
@@ -256,5 +386,14 @@ class CheckpointFormatSpec extends AnyFlatSpec with Matchers with EitherValues {
       RunEvent.Custom("progress", 1, ujson.Obj("done" -> 3))
     )
     upickle.default.read[EventRecord](upickle.default.write(record)) shouldBe record
+  }
+
+  it should "read a record written before tokens were recorded as FencingToken(0), which no store issues (#1918)" in {
+    val json =
+      """{"threadId":"t","seq":1,"runId":"r","checkpointId":null,"taskId":null,"nodeId":null,""" +
+        """"timestamp":"2026-10-02T12:00:00Z","event":{"$type":"TaskCompleted"}}"""
+    val record = upickle.default.read[EventRecord](json)
+    record.token shouldBe FencingToken(0L)
+    record.event shouldBe RunEvent.TaskCompleted
   }
 }

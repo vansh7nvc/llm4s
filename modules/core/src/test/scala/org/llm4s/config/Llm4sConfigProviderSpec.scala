@@ -1,6 +1,6 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.{ ProviderId, ProviderName }
+import org.llm4s.types.ProviderModelTypes.{ ProviderId, ProviderName }
 import org.llm4s.http.{ HttpResponse, MockHttpClient }
 import org.llm4s.llmconnect.spi.ProviderRegistry
 import org.llm4s.llmconnect.spi.fixtures.FixtureProvider
@@ -27,11 +27,13 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
           |""".stripMargin
 
       val cfg =
-        Llm4sConfig.provider(ConfigSource.string(hocon), "fixturechat-main").fold(err => fail(err.toString), identity)
+        Llm4sConfig
+          .provider(ConfigSource.string(hocon), ProviderName("fixturechat-main"))
+          .fold(err => fail(err.toString), identity)
 
       cfg match
         case fixture: FixtureChatConfig =>
-          fixture.model shouldBe "fixture-model"
+          fixture.model.asString shouldBe "fixture-model"
           fixture.apiKey shouldBe "fixture-key"
           fixture.baseUrl shouldBe FixtureChatProvider.DefaultBaseUrl
         case other =>
@@ -54,7 +56,7 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
         |""".stripMargin
 
     "refuse a provider no registry on this classpath supplies" in {
-      Llm4sConfig.provider(ConfigSource.string(fixtureHocon), "fixture-main") match
+      Llm4sConfig.provider(ConfigSource.string(fixtureHocon), ProviderName("fixture-main")) match
         case Left(error) =>
           error.message should include("Provider 'fixturecloud'")
           error.message should include("Registered providers:")
@@ -65,7 +67,7 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
       given ProviderRegistry = ProviderRegistry.default.withProvider(FixtureProvider)
 
       // Reaching the fixture's own error means validation and loading both routed through it.
-      Llm4sConfig.provider(ConfigSource.string(fixtureHocon), "fixture-main") match
+      Llm4sConfig.provider(ConfigSource.string(fixtureHocon), ProviderName("fixture-main")) match
         case Left(error) => error.message shouldBe "fixture provider builds no config"
         case Right(cfg)  => fail(s"Expected the fixture provider's own error, got $cfg")
     }
@@ -89,13 +91,13 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
           |}
           |""".stripMargin
 
-      val result = Llm4sConfig.provider(ConfigSource.string(hocon), "fixturechat-primary")
+      val result = Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("fixturechat-primary"))
 
       result match
         case Right(fixture: FixtureChatConfig) => fixture.apiKey shouldBe "named-fixture-key"
         case other => fail(s"Expected the valid provider despite its invalid sibling, got $other")
 
-      Llm4sConfig.provider(ConfigSource.string(hocon), "broken-fixturechat") match
+      Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("broken-fixturechat")) match
         case Left(err) =>
           err.message should include(
             "Provider 'broken-fixturechat' (provider = fixturechat) is missing required fields"
@@ -111,8 +113,8 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "fixturechat-primary"
           |  providers {
-          |    provider = "fixturechat-primary"
           |    fixturechat-primary {
           |      provider = "fixturechat"
           |      model = "fixture-model"
@@ -129,7 +131,7 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
 
       val cfg = Llm4sConfig.providers(ConfigSource.string(hocon)).fold(err => fail(err.toString), identity)
 
-      cfg.selectedProvider shouldBe Some(ProviderName("fixturechat-primary"))
+      cfg.defaultProvider shouldBe Some(ProviderName("fixturechat-primary"))
       cfg.namedProviders.keySet.map(_.asName) shouldBe Set("fixturechat-primary", "fixturechat-main")
     }
 
@@ -137,8 +139,8 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "fixturechat-primary"
           |  providers {
-          |    provider = "fixturechat-primary"
           |    fixturechat-primary {
           |      provider = "fixturechat"
           |      model = "fixture-model"
@@ -157,8 +159,8 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "fixturechat-primary"
           |  providers {
-          |    provider = "fixturechat-primary"
           |    fixturechat-primary {
           |      provider = "fixturechat"
           |      model = "fixture-model"
@@ -172,7 +174,7 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
 
       cfg match
         case fixture: FixtureChatConfig =>
-          fixture.model shouldBe "fixture-model"
+          fixture.model.asString shouldBe "fixture-model"
           fixture.apiKey shouldBe "named-fixture-key"
           fixture.baseUrl shouldBe FixtureChatProvider.DefaultBaseUrl
         case other =>
@@ -183,8 +185,8 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "fixturechat-primary"
           |  providers {
-          |    provider = "fixturechat-primary"
           |    fixturechat-primary {
           |      provider = "fixturechat"
           |      model = "fixture-model"
@@ -203,7 +205,7 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
 
       val httpClient = new MockHttpClient(HttpResponse(200, responseBody, Map.empty))
 
-      val result = Llm4sConfig.listModels("fixturechat-primary", ConfigSource.string(hocon), httpClient)
+      val result = Llm4sConfig.listModels(ProviderName("fixturechat-primary"), ConfigSource.string(hocon), httpClient)
 
       result match
         case Right(models) =>
@@ -218,8 +220,8 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
       val hocon =
         """
           |llm4s {
+          |  defaultProvider = "fixturechat-primary"
           |  providers {
-          |    provider = "fixturechat-primary"
           |    fixturechat-primary {
           |      provider = "fixturechat"
           |      model = "fixture-model"
@@ -231,7 +233,7 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
 
       val result =
         Llm4sConfig.listModels(
-          "opneai-main",
+          ProviderName("opneai-main"),
           ConfigSource.string(hocon),
           new MockHttpClient(HttpResponse(200, "{}", Map.empty))
         )
@@ -260,7 +262,7 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
       val result = Llm4sConfig.defaultProviderName(ConfigSource.string(hocon))
       result.isLeft shouldBe true
       result.left.getOrElse(fail("expected Left")).message should include(
-        "No default provider configured under llm4s.providers.provider"
+        "No default provider configured under llm4s.defaultProvider"
       )
     }
 
@@ -281,7 +283,69 @@ class Llm4sConfigProviderSpec extends AnyWordSpec with Matchers:
       val result = Llm4sConfig.defaultProvider(ConfigSource.string(hocon))
       result.isLeft shouldBe true
       result.left.getOrElse(fail("expected Left")).message should include(
-        "No default provider configured under llm4s.providers.provider"
+        "No default provider configured under llm4s.defaultProvider"
       )
+    }
+  }
+
+  "Llm4sConfig's default provider" should {
+
+    def config(defaultProvider: String, providers: String): ConfigSource =
+      ConfigSource.string(
+        s"""
+           |llm4s {
+           |  $defaultProvider
+           |  providers {
+           |    $providers
+           |    main {
+           |      provider = "fixturechat"
+           |      model = "fixture-model"
+           |      apiKey = "fixture-key"
+           |    }
+           |  }
+           |}
+           |""".stripMargin
+      )
+
+    def errorOf[A](result: org.llm4s.types.Result[A]): String =
+      result.fold(_.message, value => fail(s"expected a Left, got $value"))
+
+    "say where a string llm4s.providers.provider moved to" in {
+      val source = config("", """provider = "main"""")
+      Seq(errorOf(Llm4sConfig.defaultProviderName(source)), errorOf(Llm4sConfig.defaultProvider(source))).foreach {
+        message =>
+          message should include("llm4s.providers.provider ('main')")
+          message should include("llm4s.defaultProvider = \"main\"")
+      }
+    }
+
+    "ignore the old key when llm4s.defaultProvider is set" in {
+      val source = config("""defaultProvider = "main"""", """provider = "main"""")
+      Llm4sConfig.defaultProviderName(source) shouldBe Right(ProviderName("main"))
+      Llm4sConfig.defaultProvider(source).map(_.model.asString) shouldBe Right("fixture-model")
+    }
+
+    "not mistake a section named provider for the old key" in {
+      val section =
+        """provider {
+          |      provider = "fixturechat"
+          |      model = "fixture-model"
+          |      apiKey = "fixture-key"
+          |    }""".stripMargin
+      val message = errorOf(Llm4sConfig.defaultProviderName(config("", section)))
+      message should include(ProviderSections.noDefaultMessage)
+      (message should not).include("llm4s.providers.provider")
+    }
+
+    "read a blank llm4s.defaultProvider as no default" in {
+      val message = errorOf(Llm4sConfig.defaultProviderName(config("""defaultProvider = "   """", "")))
+      message should include(ProviderSections.noDefaultMessage)
+      (message should not).include("was not found")
+    }
+
+    "refuse an llm4s.defaultProvider that is not a string" in {
+      val message = errorOf(Llm4sConfig.defaultProviderName(config("defaultProvider = 42", "")))
+      message should include("llm4s.defaultProvider")
+      message should include("must be a string")
     }
   }

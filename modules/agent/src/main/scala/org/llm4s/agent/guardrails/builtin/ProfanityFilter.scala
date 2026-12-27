@@ -1,5 +1,6 @@
 package org.llm4s.agent.guardrails.builtin
 
+import org.llm4s.annotation.Stable
 import org.llm4s.agent.guardrails.{ InputGuardrail, OutputGuardrail }
 import org.llm4s.error.ValidationError
 import org.llm4s.types.Result
@@ -7,7 +8,7 @@ import org.llm4s.types.Result
 /**
  * Rejects text that contains a word from a fixed word list.
  *
- * Works as both an [[InputGuardrail]] and an [[OutputGuardrail]]: the same instance can be passed to either
+ * Works as both an [[org.llm4s.agent.guardrails.InputGuardrail InputGuardrail]] and an [[org.llm4s.agent.guardrails.OutputGuardrail OutputGuardrail]]: the same instance can be passed to either
  * side of an agent run. The check is rule-based, fast and deterministic, and makes no network call.
  *
  * The built-in list is deliberately minimal (two placeholder words, `badword` and `inappropriate`), so a real
@@ -51,7 +52,7 @@ import org.llm4s.types.Result
  * strict.validate("well, heck")  // Left(ValidationError): the token "heck" is in the list
  * strict.validate("well, heck!") // Right("well, heck!"): "heck!" is a different token
  *
- * agent.run(query, tools, inputGuardrails = Seq(strict), outputGuardrails = Seq(strict))
+ * Agent.builder("assistant", client).withInputGuardrails(strict).withOutputGuardrails(strict).build()
  * }}}
  *
  * @param customBadWords Words to reject in addition to the built-in list; empty by default. Single words only
@@ -59,9 +60,10 @@ import org.llm4s.types.Result
  * @param caseSensitive  `false` (the default) compares without regard to case; `true` compares the normalised
  *                       text without case folding.
  */
-class ProfanityFilter(
-  customBadWords: Set[String] = Set.empty,
-  caseSensitive: Boolean = false
+@Stable
+final class ProfanityFilter private (
+  customBadWords: Set[String],
+  caseSensitive: Boolean
 ) extends InputGuardrail
     with OutputGuardrail {
 
@@ -120,18 +122,18 @@ object ProfanityFilter {
   /**
    * Create a profanity filter with the built-in word list, case-insensitive.
    *
-   * @return a filter equivalent to `new ProfanityFilter()`
+   * @return the built-in list, case-insensitive
    */
-  def apply(): ProfanityFilter = new ProfanityFilter()
+  def apply(): ProfanityFilter = new ProfanityFilter(Set.empty, false)
 
   /**
    * Create a case-insensitive profanity filter that also rejects `customWords`.
    *
    * @param customWords single words to reject in addition to the built-in list
-   * @return a filter equivalent to `new ProfanityFilter(customBadWords = customWords)`
+   * @return the built-in list plus `customWords`, case-insensitive
    */
   def withCustomWords(customWords: Set[String]): ProfanityFilter =
-    new ProfanityFilter(customBadWords = customWords)
+    new ProfanityFilter(customWords, false)
 
   /**
    * Create a case-sensitive profanity filter.
@@ -140,8 +142,8 @@ object ProfanityFilter {
    * the lower-case built-in words do not match their upper-case spellings.
    *
    * @param customWords single words to reject in addition to the built-in list; empty by default
-   * @return a filter equivalent to `new ProfanityFilter(customWords, caseSensitive = true)`
+   * @return the built-in list plus `customWords`, case-sensitive
    */
   def caseSensitive(customWords: Set[String] = Set.empty): ProfanityFilter =
-    new ProfanityFilter(customBadWords = customWords, caseSensitive = true)
+    new ProfanityFilter(customWords, true)
 }

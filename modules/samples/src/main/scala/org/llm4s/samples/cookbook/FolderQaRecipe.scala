@@ -6,7 +6,8 @@ import org.llm4s.llmconnect.model.{ AssistantMessage, MessageRole }
 import org.llm4s.llmconnect.spi.ProviderRegistry
 import org.llm4s.model.ModelRegistryService
 import org.llm4s.rag.{ RAG, RAGAnswerResult }
-import org.llm4s.types.{ Result, TryOps }
+import org.llm4s.syntax.toResult
+import org.llm4s.types.Result
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{ Files, Path }
@@ -31,7 +32,11 @@ object FolderQaRecipe extends RecipeApp {
       given ModelRegistryService = models
       config = RAG
         .builder()
-        .withEmbeddings(BagOfWordsEmbeddings.id.asString, BagOfWordsEmbeddings.Model, BagOfWordsEmbeddings.Dimensions)
+        .withEmbeddings(
+          BagOfWordsEmbeddings.id.asString,
+          BagOfWordsEmbeddings.Model.asString,
+          BagOfWordsEmbeddings.Dimensions
+        )
         .withTopK(2)
         .withLLM(client)
       rag <- RAG.build(config, _ => Right(BagOfWordsEmbeddings.config))
@@ -59,8 +64,9 @@ object FolderQaRecipe extends RecipeApp {
 
   /** Answers with the first passage of the context the pipeline put in the prompt. */
   def script: ScriptedClient = new ScriptedClient((conversation, _) => {
-    val prompt = conversation.messages.filter(_.role == MessageRole.User).map(_.content).mkString
-    Right(AssistantMessage(prompt.linesIterator.find(_.startsWith("[1] ")).fold("I do not know.")(_.drop(4))))
+    val prompt       = conversation.messages.filter(_.role == MessageRole.User).map(_.content).mkString
+    val firstPassage = prompt.linesIterator.dropWhile(_ != "[1]").takeWhile(_ != "</context>").toList.lastOption
+    Right(AssistantMessage(firstPassage.getOrElse("I do not know.")))
   })
 
   def demo(client: LLMClient): Result[String] =

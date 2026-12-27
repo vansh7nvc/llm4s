@@ -3,9 +3,10 @@ package org.llm4s.knowledgegraph.storage
 import org.llm4s.knowledgegraph.{ Edge, Graph, Node }
 import org.llm4s.types.Result
 import org.llm4s.error.ProcessingError
-import org.llm4s.types.TryOps
+import org.llm4s.syntax.toResult
 
-import java.nio.file.{ Files, Path }
+import java.nio.file.{ AtomicMoveNotSupportedException, Files, Path, StandardCopyOption }
+import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.charset.StandardCharsets
 import scala.util.Try
 
@@ -14,6 +15,16 @@ import scala.util.Try
  *
  * Thread-safety note: This implementation is NOT thread-safe.
  * For concurrent access, wrap with synchronization or use a thread-safe alternative.
+ *
+ * The store reads the file once and serves later reads from memory, so it assumes it is the file's only writer:
+ * two stores on one path each write their own view. [[load]] re-reads the file and replaces what the store serves.
+ * Every write, [[save]] included, is validated and replaces the file whole: the graph is written to a temporary file
+ * beside it and moved over it, so a crash or a full disk leaves the previous file, never a truncated one (#2968). A
+ * missing file reads as an empty graph; the first write creates it. Since each write rewrites the file, write many
+ * elements with one [[upsertAll]] rather than one [[upsertNode]] or [[upsertEdge]] each (#2976).
+ *
+ * Edges are kept one per [[org.llm4s.knowledgegraph.Edge.key]] (#2977): a graph given to [[save]], or a file that
+ * repeats an edge, has its repeats combined as `Graph.merge` combines them. The file's fields are unchanged.
  *
  * @example
  * {{{
@@ -36,11 +47,7 @@ class JsonGraphStore(path: Path) extends GraphStore {
   private def ensureLoaded(): Result[Graph] =
     cachedGraph match {
       case Some(g) => Right(g)
-      case None =>
-        load().map { g =>
-          cachedGraph = Some(g)
-          g
-        }
+      case None    => load()
     }
 
   override def upsertNode(node: Node): Result[Unit] =
@@ -55,6 +62,7 @@ class JsonGraphStore(path: Path) extends GraphStore {
 
   override def upsertEdge(edge: Edge): Result[Unit] =
     for {
+      _     <- GraphTraversal.checkRelationshipType(edge.relationship)
       graph <- ensureLoaded()
       // Validate both endpoints exist
       _ <-
@@ -79,6 +87,14 @@ class JsonGraphStore(path: Path) extends GraphStore {
       cachedGraph = Some(updated)
       ()
     }
+
+  /** One validated graph, one file write: a `Left` leaves the file and the store as they were (#2976). */
+  override def upsertAll(graph: Graph): Result[Unit] =
+    for {
+      current <- ensureLoaded()
+      updated <- GraphTraversal.upserted(current, graph)
+      _       <- persistGraph(updated)
+    } yield cachedGraph = Some(updated)
 
   override def getNode(id: String): Result[Option[Node]] =
     for {
@@ -105,34 +121,16 @@ class JsonGraphStore(path: Path) extends GraphStore {
 
   override def query(filter: GraphFilter): Result[Graph] =
     for {
+      _     <- GraphTraversal.checkFilter(filter)
       graph <- ensureLoaded()
-    } yield {
-      val nodesByLabel =
-        filter.nodeLabel.map(label => graph.findNodesByLabel(label).map(n => n.id -> n).toMap).getOrElse(graph.nodes)
+    } yield GraphTraversal.filtered(graph, filter)
 
-      val nodesByProperty = (filter.propertyKey, filter.propertyValue) match {
-        case (Some(key), Some(value)) =>
-          graph
-            .findNodesByProperty(key, value)
-            .map(n => n.id -> n)
-            .toMap
-            .view
-            .filterKeys(nodesByLabel.contains)
-            .toMap
-        case _ => nodesByLabel
-      }
-
-      val filteredEdges = filter.relationshipType match {
-        case Some(rel) =>
-          graph.edges.filter(e =>
-            e.relationship == rel && nodesByProperty.contains(e.source) && nodesByProperty.contains(e.target)
-          )
-        case None =>
-          graph.edges.filter(e => nodesByProperty.contains(e.source) && nodesByProperty.contains(e.target))
-      }
-
-      Graph(nodesByProperty.toMap, filteredEdges)
-    }
+  /** One pass over the nodes the store holds in memory (#2985). */
+  override def findByName(lookup: NameLookup): Result[Seq[Seq[Node]]] =
+    for {
+      search <- NameSearch.start(lookup)
+      graph  <- ensureLoaded()
+    } yield search.in(graph.nodes.valuesIterator).result
 
   override def traverse(startId: String, config: TraversalConfig = TraversalConfig()): Result[Seq[Node]] =
     for {
@@ -140,23 +138,12 @@ class JsonGraphStore(path: Path) extends GraphStore {
       traversed <- GraphTraversal.bfs(startId, config)(
         nodeId => Right(graph.nodes.get(nodeId)),
         (currentNodeId, direction) => {
-          val neighbors = direction match {
+          val incident = direction match {
             case Direction.Outgoing => graph.getOutgoingEdges(currentNodeId)
             case Direction.Incoming => graph.getIncomingEdges(currentNodeId)
             case Direction.Both     => graph.getConnectedEdges(currentNodeId)
           }
-
-          val nextIds = neighbors.flatMap { edge =>
-            val targetId = direction match {
-              case Direction.Outgoing => edge.target
-              case Direction.Incoming => edge.source
-              case Direction.Both =>
-                if (edge.source == currentNodeId) edge.target else edge.source
-            }
-            graph.nodes.get(targetId).map(_.id)
-          }
-
-          Right(nextIds)
+          Right(GraphTraversal.otherEnds(currentNodeId, direction, incident).filter(graph.nodes.contains))
         }
       )
     } yield traversed
@@ -186,24 +173,22 @@ class JsonGraphStore(path: Path) extends GraphStore {
       ()
     }
 
+  /** One file write: a `Left` leaves the file and the store as they were (#2979). */
+  override def removeDocument(documentId: String): Result[DocumentRemoval] =
+    for {
+      _     <- DocumentRemovals.checkId(documentId)
+      graph <- ensureLoaded()
+      plan = DocumentRemovals.plan(graph.nodes.values, graph.edges, documentId).resolved
+      _ <- if (plan.isEmpty) Right(()) else replaceWith(DocumentRemovals.applyTo(graph, plan))
+    } yield plan.report(documentId)
+
   override def loadAll(): Result[Graph] =
     ensureLoaded()
 
   override def stats(): Result[GraphStats] =
-    for {
-      graph <- ensureLoaded()
-    } yield {
-      val nodeCount = graph.nodes.size.toLong
-      val edgeCount = graph.edges.size.toLong
-      val avgDegree = if (nodeCount > 0) (edgeCount * 2.0) / nodeCount else 0.0
+    ensureLoaded().map(GraphTraversal.stats)
 
-      val densestNodeId = graph.nodes.keys
-        .maxByOption(nodeId => graph.getConnectedEdges(nodeId).size)
-
-      GraphStats(nodeCount, edgeCount, avgDegree, densestNodeId)
-    }
-
-  /** Persist graph to file */
+  /** Persist graph to file: written beside it, then moved over it, so the file is always whole */
   private def persistGraph(graph: Graph): Result[Unit] = Try {
     val nodesJson = graph.nodes.values.map { node =>
       ujson.Obj(
@@ -227,15 +212,55 @@ class JsonGraphStore(path: Path) extends GraphStore {
       "edges" -> ujson.Arr.from(edgesJson)
     )
 
-    Files.write(path, json.render(indent = 2).getBytes(StandardCharsets.UTF_8))
-    ()
+    writeAtomically(json.render(indent = 2).getBytes(StandardCharsets.UTF_8))
   }.toResult
 
+  private def writeAtomically(bytes: Array[Byte]): Unit = {
+    val target = path.toAbsolutePath
+    // createFile, not createTempFile: a new graph file gets the umask's permissions, as Files.write gave it, rather
+    // than createTempFile's owner-only ones
+    val tmp = Files.createFile(target.resolveSibling(s".${target.getFileName}.${java.util.UUID.randomUUID()}.tmp"))
+    val moved = Try {
+      keepPermissions(target, tmp)
+      Files.write(tmp, bytes)
+      Try(Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)).recover {
+        case _: AtomicMoveNotSupportedException => Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+      }.get
+    }
+    if (moved.isFailure) Files.deleteIfExists(tmp)
+    moved.map(_ => ()).get
+  }
+
+  /** Gives `tmp` the POSIX permissions of an existing `target`, so replacing the file does not change who can read it. */
+  private def keepPermissions(target: Path, tmp: Path): Unit =
+    if (Files.exists(target)) {
+      Option(Files.getFileAttributeView(target, classOf[PosixFileAttributeView])).foreach { view =>
+        Files.setPosixFilePermissions(tmp, view.readAttributes().permissions())
+      }
+    }
+
+  /** Writes `graph` if it is valid, its repeated edges collapsed (#2977), and makes it what the store serves. */
+  private def replaceWith(graph: Graph): Result[Unit] = {
+    val distinct = graph.copy(edges = Graph.distinctEdges(graph.edges))
+    for {
+      _ <- GraphTraversal.checkGraph(distinct)
+      _ <- persistGraph(distinct)
+    } yield cachedGraph = Some(distinct)
+  }
+
+  /**
+   * Reads the file, validates it, and makes it what the store serves. A missing file is an empty graph, and is not
+   * created.
+   */
   def load(): Result[Graph] =
+    readFile().map { g =>
+      cachedGraph = Some(g)
+      g
+    }
+
+  private def readFile(): Result[Graph] =
     if (!Files.exists(path)) {
-      // Initialize with empty graph if file doesn't exist
-      val emptyGraph = Graph(Map.empty, List.empty)
-      persistGraph(emptyGraph).map(_ => emptyGraph)
+      Right(Graph.empty)
     } else {
       Try {
         val content = new String(Files.readAllBytes(path), StandardCharsets.UTF_8)
@@ -267,13 +292,19 @@ class JsonGraphStore(path: Path) extends GraphStore {
           Edge(source, target, rel, props)
         }.toList
 
-        val graph = Graph(nodes, edges)
+        // A file written before #2977 may repeat an edge: it loads as one edge per key, merged in file order
+        val graph = Graph(nodes, Graph.distinctEdges(edges))
 
         // Validate graph integrity at load boundary
         graph.validate().map(_ => graph)
       }.toResult.flatten
     }
 
-  /** Legacy method for backward compatibility */
-  def save(graph: Graph): Result[Unit] = persistGraph(graph)
+  /**
+   * Replaces the stored graph with `graph`, which later reads and writes then build on. A graph that [[load]] would
+   * refuse, such as one with an edge to a missing node, is a `Left`, and nothing is written; so is one with an edge
+   * whose relationship type is empty or whitespace-only, which [[upsertEdge]] refuses (#3334). Repeated edges with one
+   * key are written as one, combined as `Graph.merge` combines them (#2977).
+   */
+  def save(graph: Graph): Result[Unit] = replaceWith(graph)
 }

@@ -15,7 +15,17 @@ import sbt.Keys._
  *  - the keys defined at `ThisBuild` and `Global`, which every project delegates to;
  *  - per project, the keys whose `aggregate` is `false` there;
  *  - the commands sbt and the loaded plugins define, and each command alias with its body;
- *  - each project's `scalaVersion` and `crossScalaVersions`.
+ *  - each project's `scalaVersion` and `crossScalaVersions`;
+ *  - each project's `Compile / scalacOptions` and `Compile / javacOptions`, for the check that every project emits
+ *    the bytecode level of the documented minimum JDK (`-java-output-version` and `--release`, #1493);
+ *  - each project's coverage floor (`coverageFloor(n)` in build.sbt), or null when it has none, for
+ *    scripts/check-coverage-legs.sh to check that every floor is enforced by a leg of CI's coverage job;
+ *  - the modules and suites `sbt testPlatform` runs (project/PlatformTests.scala), for
+ *    scripts/check-platform-tests.sh to check that every platform-sensitive source file is tested on Windows;
+ *  - docs/_data/modules.yml as `generateModulesCatalogue` writes it (project/ModulesCatalogue.scala), for
+ *    scripts/check-modules-catalogue.sh to check that the committed catalogue is current;
+ *  - docs/_data/samples.yml as `generateSamplesCatalogue` writes it (project/SamplesCatalogue.scala), for
+ *    scripts/check-samples-catalogue.sh.
  */
 object BuildModel {
 
@@ -48,17 +58,23 @@ object BuildModel {
     }
 
     /** `[config, task, key]`: the config's ivy name and the task axis's label, empty for Zero. */
-    def keyRow(scope: Scope, key: AttributeKey[_]): String =
+    def keyRow(scope: Scope, key: AttributeKey[?]): String =
       strs(Seq(axisName(scope.config)(_.name), axisName(scope.task)(_.label), key.label))
 
     val byProject = structure.data.scopes.toSeq.groupBy(_.project)
+    // sbt 2: Settings lists every ScopedKey; sbt 1's `keys(scope)` is this map.
+    val keysOf: Map[Scope, Seq[AttributeKey[?]]] = structure.data.keys.toSeq.groupMap(_.scope)(_.key)
     def rows(scopes: Seq[Scope]): Seq[String] =
-      scopes.flatMap(s => structure.data.keys(s).toSeq.map(k => keyRow(s, k))).distinct.sorted
+      scopes.flatMap(s => keysOf.getOrElse(s, Nil).map(k => keyRow(s, k))).distinct.sorted
 
     // The identifier sbt's slash syntax uses for each configuration name, from every project's declarations.
     val allConfigIds: Map[String, String] = (Map("it" -> "IntegrationTest") ++ structure.allProjectRefs.flatMap { ref =>
       extracted.getOpt(ref / ivyConfigurations).getOrElse(Nil).map(c => c.name -> c.id)
     }).toMap
+
+    // Compiler options are tasks: run each (it compiles nothing); a project where it cannot run reports none.
+    def options(key: TaskKey[Seq[String]]): Seq[String] =
+      scala.util.Try(extracted.runTask(key, state)._2).getOrElse(Nil)
 
     val projects = structure.allProjectRefs.sortBy(_.project).map { ref =>
       val resolved = Project.getProject(ref, structure).get
@@ -78,11 +94,11 @@ object BuildModel {
         .map(n => (allConfigIds.getOrElse(n, n.capitalize), n, Seq.empty[String]))
       val configs = (declared ++ undeclared).sortBy(_._2)
       val noAggregate = scopes
-        .filter(s => s.task.isSelect && structure.data.keys(s).exists(_.label == aggregate.key.label))
+        .filter(s => s.task.isSelect && keysOf.getOrElse(s, Nil).exists(_.label == aggregate.key.label))
         .flatMap(s =>
           axisName(s.task)(_.label) match {
             case "" => None
-            case k  => if (structure.data.get(s, aggregate.key).contains(false)) Some(k) else None
+            case k  => if (structure.data.get(Def.ScopedKey(s, aggregate.key)).contains(false)) Some(k) else None
           }
         )
         .distinct
@@ -94,10 +110,24 @@ object BuildModel {
         "configurations" -> arr(configs.map { case (id, name, ext) =>
           obj("id" -> str(id), "name" -> str(name), "extends" -> strs(ext))
         }),
-        "keys"               -> arr(rows(scopes)),
-        "noAggregate"        -> strs(noAggregate),
-        "scalaVersion"       -> str(extracted.getOpt(ref / scalaVersion).getOrElse("")),
-        "crossScalaVersions" -> strs(extracted.getOpt(ref / crossScalaVersions).getOrElse(Nil))
+        "keys"         -> arr(rows(scopes)),
+        "noAggregate"  -> strs(noAggregate),
+        "scalaVersion" -> str(extracted.getOpt(ref / scalaVersion).getOrElse("")),
+        // sbt 2 writes a project's outputs (classes, scoverage reports, test reports) under the root's
+        // `target/out/jvm/scala-<version>/<name>`, not under its base directory (#3191)
+        "crossTarget" -> str(
+          extracted
+            .getOpt(ref / crossTarget)
+            .map(t => rootDir.toPath.relativize(t.getCanonicalFile.toPath).toString.replace('\\', '/'))
+            .getOrElse("")
+        ),
+        "crossScalaVersions" -> strs(extracted.getOpt(ref / crossScalaVersions).getOrElse(Nil)),
+        "scalacOptions"      -> strs(options(ref / Compile / scalacOptions)),
+        "javacOptions"       -> strs(options(ref / Compile / javacOptions)),
+        "coverageFloor" -> (extracted.getOpt(ref / Coverage.coveragePolicy) match {
+          case Some(Coverage.Policy.Floor(pct)) => pct.toString
+          case _                                => "null"
+        })
       )
     }
 
@@ -116,7 +146,23 @@ object BuildModel {
       "buildKeys"  -> arr(rows(buildScopes)),
       "globalKeys" -> arr(rows(globalScopes)),
       "commands"   -> strs(commands),
-      "aliases"    -> arr(aliases.map { case (n, body) => obj("name" -> str(n), "body" -> str(body)) })
+      "aliases"    -> arr(aliases.map { case (n, body) => obj("name" -> str(n), "body" -> str(body)) }),
+      // docs/_data/modules.yml as `sbt generateModulesCatalogue` would write it, or why it cannot be written, for
+      // scripts/check-modules-catalogue.sh (project/ModulesCatalogue.scala)
+      "modulesCatalogue" -> (ModulesCatalogue.render(state) match {
+        case Right(text)  => obj("yaml" -> str(text))
+        case Left(errors) => obj("errors" -> strs(errors))
+      }),
+      // docs/_data/samples.yml as `sbt generateSamplesCatalogue` would write it, or why it cannot be written, for
+      // scripts/check-samples-catalogue.sh (project/SamplesCatalogue.scala)
+      "samplesCatalogue" -> (SamplesCatalogue.render(state) match {
+        case Right(text)  => obj("yaml" -> str(text))
+        case Left(errors) => obj("errors" -> strs(errors))
+      }),
+      "platformTests" -> obj(
+        "modules" -> strs(PlatformTests.wholeModules),
+        "suites"  -> obj(PlatformTests.suites.map { case (m, names) => m -> strs(names) }*)
+      )
     )
     val file = new File(out)
     IO.write(file, json + "\n")

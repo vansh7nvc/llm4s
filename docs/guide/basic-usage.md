@@ -1,8 +1,13 @@
 ---
 layout: page
 title: Basic Usage
-parent: User Guide
-nav_order: 1
+description: "Create an LLM4S client, send a conversation, choose a model and handle the Result and LLMError values that every call returns in Scala."
+search_title: "Call LLMs from Scala with LLM4S: clients and results"
+parent: Calling Models
+nav_order: 101
+grand_parent: User Guide
+type: guide
+module: llm4s-core
 ---
 
 # Basic Usage Guide
@@ -72,16 +77,28 @@ object SimpleExample extends App {
 }
 ```
 
-**Before running, configure a provider** in `src/main/resources/application.conf`:
+The fragments in the rest of this guide use the imports of this example, plus `org.llm4s.types.Result`
+(and `org.llm4s.error.LLMError` where they name it), and a `client` built as above.
+
+**Before running, add a provider module** next to `llm4s-core`: `llm4s-core` ships no provider, and each one is
+its own artifact ([Providers](providers) names them all). For OpenAI:
+
+```sbt
+libraryDependencies ++= Seq(
+  "org.llm4s" %% "llm4s-core"   % "{{ site.data.project.latest_release }}",
+  "org.llm4s" %% "llm4s-openai" % "{{ site.data.project.latest_release }}"
+)
+```
+
+**Then configure a provider** in `src/main/resources/application.conf`:
 
 ```hocon
 llm4s {
+  defaultProvider = "openai-main"          # the default: the name of a section below
   providers {
-    provider = "openai-main"          # the default: the name of a section below
-
     openai-main {
       provider = "openai"
-      model    = "gpt-4o-mini"
+      model    = "gpt-5.6-luna"
     }
   }
 }
@@ -96,14 +113,18 @@ export OPENAI_API_KEY=sk-proj-...
 
 For Anthropic, use a section with `provider = "anthropic"`, export `ANTHROPIC_API_KEY`, and name
 the section in `provider`. llm4s reads no `LLM_MODEL`. See
-[Named provider sections](../getting-started/configuration.md#named-provider-sections) and
-[API keys](../getting-started/configuration.md#api-keys).
+[Named provider sections](../getting-started/configuration#named-provider-sections) and
+[API keys](../getting-started/configuration#api-keys).
 
 ### Multi-Provider Pattern
 
 LLM4S resolves whichever named provider you configure as the default:
 
 ```scala
+// Written against the LLMClient interface, not a provider
+def processWithAnyProvider(client: LLMClient): Result[Completion] =
+  client.complete(Conversation(Seq(UserMessage("What is Scala?"))))
+
 val startup = for {
   providerConfig <- Llm4sConfig.defaultProvider()
   registry       <- Llm4sConfig.modelRegistryService()
@@ -113,12 +134,13 @@ val startup = for {
 ```
 
 The same code works with any configured named provider without modifications: change
-`llm4s.providers.provider`, or load another section with `Llm4sConfig.provider("<name>")`. See
-[Switching providers](../getting-started/configuration.md#switching-providers).
+`llm4s.defaultProvider`, or load another section with `Llm4sConfig.provider(ProviderName("<name>"))`. See
+[Switching providers](../getting-started/configuration#switching-providers).
 
 ### With Explicit Model Selection
 
-If you want to override the configured model:
+The model comes from the section's `model`; to use another one, load a section that names it with
+`Llm4sConfig.provider(ProviderName("<name>"))`. To adjust the generation settings of one call, pass {% include api.html t="org.llm4s.llmconnect.model.CompletionOptions" %}:
 
 ```scala
 val startup = for {
@@ -167,7 +189,7 @@ result match {
   case Right(completion) =>
     // Success! Access the response
     println(s"Content: ${completion.content}")
-    println(s"Stop reason: ${completion.stopReason}")
+    println(s"Model: ${completion.model}")
   case Left(error) =>
     // Handle the error
     println(s"Error: ${error.message}")
@@ -177,14 +199,14 @@ result match {
 
 ### LLM Errors
 
-All LLM operations return an `LLMError` on failure. It is an open trait in `org.llm4s.error`
-with a `message`, an optional `code` and a `context` map, and each subtype is either
-recoverable (worth retrying) or not:
+All LLM operations return an {% include api.html t="org.llm4s.error.LLMError" %} on failure. It is an open trait in `org.llm4s.error`
+with a `message`, an optional `code` and a `context` map, and each error says whether it is
+retryable (the same request is worth sending again) or not:
 
 ```scala
 import org.llm4s.error._
 
-error match {
+def handle(error: LLMError): Unit = error match {
   case _: AuthenticationError => // the key was rejected: fix the credentials
   case _: RateLimitError      => // wait, then retry
   case _: NetworkError        => // transient: retry
@@ -192,14 +214,15 @@ error match {
   case other                  => println(other.formatted)
 }
 
-// true for a RecoverableError (RateLimitError, NetworkError, TimeoutError, ...), false otherwise
-val retryable = LLMError.isRecoverable(error)
+// true for a RateLimitError, a NetworkError, a TimeoutError and a ServiceError with status 408, 429 or 5xx
+def retryable(error: LLMError): Boolean = error.isRetryable
 ```
 
-`isRecoverable` answers for every error. One that carries neither marker (`EmbeddingError`, `RerankError`,
-a custom `LLMError` that does not say) is not recoverable.
+`isRetryable` answers for every error, and is `false` unless the error says otherwise: a custom `LLMError` is not
+retried until it overrides the member. Every error also reports `httpStatus`, `retryAfter` (the delay the server
+asked for) and `requestId`, `None` when it has none.
 
-See the [Error Handling guide](error-handling.md) for every error type, when it is raised, and how
+See the [Error Handling guide](error-handling) for every error type, when it is raised, and how
 to handle, convert and test them.
 
 ### Using For-Comprehensions
@@ -210,6 +233,8 @@ For cleaner code, use Scala's `for` comprehensions:
 val result = for {
   // Configure and create client
   providerConfig <- Llm4sConfig.defaultProvider()
+  registry       <- Llm4sConfig.modelRegistryService()
+  given ModelRegistryService = registry
   client <- LLMConnect.getClient(providerConfig)
   
   // Make the LLM call — complete takes a Conversation and optional CompletionOptions
@@ -232,10 +257,11 @@ This is much cleaner than nested pattern matches!
 
 ### Converting from Try to Result
 
-If you have code using `Try`, convert it with the `TryOps` extension:
+If you have code using `Try`, convert it with the `toResult` extension:
 
 ```scala
-import org.llm4s.types.TryOps
+import org.llm4s.syntax.toResult
+import scala.util.Try
 
 val tryValue = Try("123".toInt)
 val result = tryValue.toResult  // Result[Int]
@@ -270,7 +296,7 @@ val response = client.complete(conversation)
 
 ### System Messages
 
-Prepend a `SystemMessage` to the conversation to set context and behavior:
+Prepend a {% include api.html t="org.llm4s.llmconnect.model.SystemMessage" %} to the conversation to set context and behavior:
 
 ```scala
 val conversation = Conversation(Seq(
@@ -280,6 +306,10 @@ val conversation = Conversation(Seq(
 
 val response = client.complete(conversation)
 ```
+
+To build the messages from typed values, with untrusted text (a document, an email, a tool's result) fenced off from
+your instructions, use the `prompt"..."` and `system"..."` interpolators of `llm4s-prompt`: see
+[Typed Prompts](prompts).
 
 ---
 
@@ -292,12 +322,11 @@ with secrets bound from the environment by `${?VAR}`:
 
 ```hocon
 llm4s {
+  defaultProvider = "openai-main"
   providers {
-    provider = "openai-main"
-
     openai-main {
       provider = "openai"
-      model    = "gpt-4o"
+      model    = "gpt-5.6-terra"
     }
   }
 }
@@ -320,15 +349,15 @@ export EMBEDDING_MODEL=openai/text-embedding-3-small    # llm4s.embeddings.model
 ```
 
 `LLM_MODEL` is **not** among them. See
-[Environment variables llm4s reads](../getting-started/configuration.md#environment-variables-llm4s-reads).
+[Environment variables llm4s reads](../getting-started/configuration#environment-variables-llm4s-reads).
 
 ### System Properties
 
 JVM system properties override `application.conf`, key for key:
 
 ```bash
-java -Dllm4s.providers.provider=claude \
-     -Dllm4s.providers.openai-main.model=gpt-4o-mini \
+java -Dllm4s.defaultProvider=claude \
+     -Dllm4s.providers.openai-main.model=gpt-5.6-luna \
      -jar app.jar
 ```
 
@@ -361,26 +390,20 @@ startup match {
 
 ### Retrying Failed Calls
 
-For transient failures, implement retry logic:
+For transient failures (rate limits, timeouts, server errors), wrap the client in `ReliableClient`, from
+`llm4s-core`. It retries an error that is `isRetryable`, with exponential backoff, and returns any other error at
+once:
 
 ```scala
-def retryWithBackoff[T](maxRetries: Int = 3)(
-  operation: () => Result[T]
-): Result[T] = {
-  (1 until maxRetries).foldLeft(operation()) { (acc, attempt) =>
-    if (acc.isRight) acc
-    else {
-      Thread.sleep(math.pow(2, attempt.toDouble).toLong * 100)
-      operation()
-    }
-  }
-}
+import org.llm4s.llmconnect.LLMClient
+import org.llm4s.llmconnect.model.{ Conversation, UserMessage }
+import org.llm4s.reliability.{ ReliabilityConfig, ReliableClient }
 
-// Usage
-val response = retryWithBackoff(3) { () =>
-  client.complete(Conversation(Seq(UserMessage("Hello!"))))
-}
+val reliable: LLMClient = ReliableClient(client, "openai", ReliabilityConfig.default)
+val response            = reliable.complete(Conversation(Seq(UserMessage("Hello!"))))
 ```
+
+Retry policies, the circuit breaker and deadlines are in [Reliable LLM Calling](reliability).
 
 ### Logging Errors
 
@@ -413,17 +436,19 @@ response match {
 ### "Model not found"
 
 - Verify the model name matches the provider's API
-- Check [MODEL_METADATA.md](/MODEL_METADATA.md) for available models
+- Check the vendor's model list; the [model registry](../reference/model-metadata) shows the models LLM4S has metadata for
 - Some models may not be available in your region or account
 
 ### "Configuration not found"
 
+- Ensure the section's provider module (`llm4s-openai`, `llm4s-anthropic`, ...) is a dependency: without it the
+  error says the provider is not registered and lists the providers that are
 - Ensure `application.conf` (in `src/main/resources`) has a section under `llm4s.providers` and
-  that `llm4s.providers.provider` names it - `LLM_MODEL` is not read
+  that `llm4s.defaultProvider` names it - `LLM_MODEL` is not read
 - Ensure the vendor's variable (or the one the section's own `apiKey` binds) is exported in the
   shell that starts the JVM
 - Check the error names the section you meant to load: `defaultProvider()` loads the one
-  `llm4s.providers.provider` names, and only that section is validated
+  `llm4s.defaultProvider` names, and only that section is validated
 
 ### "Connection timeout"
 

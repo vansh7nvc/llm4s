@@ -1,0 +1,66 @@
+name: Docs Cited Issues
+
+# Keeps docs pages in step with the llm4s issues they cite (#2290, #3714); see scripts/check-cited-issues.sh.
+# A pull request is checked only against the issues it closes, so another issue closing cannot fail it. Drift from
+# issues closed or reopened elsewhere goes to one tracking issue instead. Quick Checks checks the declarations offline.
+
+on:
+  schedule:
+    - cron: '23 6 * * 1'   # weekly: Monday 06:23 UTC
+  issues:
+    types: [closed, reopened]
+  # No paths filter: a pull request that changes only code can close an issue a page lists as open.
+  # `edited` re-runs the check when the description's closing keywords change.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cited-issues:
+    name: Cited issues are in their stated state
+    if: github.event_name == 'pull_request'
+    concurrency:
+      group: docs-cited-issues-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test the check
+        run: scripts/test-check-cited-issues.sh
+
+      - name: Check the issues this pull request closes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: scripts/check-cited-issues.sh --pr "$PR_NUMBER"
+
+  drift:
+    name: Report pages whose cited issues changed
+    concurrency:
+      group: docs-cited-issues-drift
+      queue: max
+    if: github.event_name != 'pull_request' && github.repository == 'llm4s/llm4s'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Check every cited issue and update the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REOPENED: ${{ github.event.action == 'reopened' && github.event.issue.number || '' }}
+        run: scripts/report-cited-issues-drift.sh

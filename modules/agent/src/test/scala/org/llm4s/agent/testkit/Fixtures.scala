@@ -1,11 +1,14 @@
 package org.llm4s.agent.testkit
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.agent.graph.middleware.{ BoundaryResult, ModelContext }
 import java.util.concurrent.{ CountDownLatch, TimeUnit }
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger, AtomicReference }
 import java.util.concurrent.locks.LockSupport
 
 import org.llm4s.agent.{ Agent, AgentBuilder }
-import org.llm4s.agent.graph.{ GraphError, RunContext, ThreadId }
+import org.llm4s.agent.graph.{ EventHandlers, EventType, GraphError, StreamEvent, ThreadId }
+import org.llm4s.agent.graph.tool.{ AgentTool, AgentToolSpec, ToolContent, ToolContext, ToolOutcome, ToolSet }
 import org.llm4s.agent.graph.middleware.{ AgentMiddleware, MiddlewareId }
 import org.llm4s.error.{ CancelledError, LLMError, SimpleError, UnknownError }
 import org.llm4s.llmconnect.LLMClient
@@ -15,19 +18,29 @@ import org.llm4s.llmconnect.model.{
   CompletionOptions,
   Conversation,
   StreamedChunk,
+  ToolCall,
+  ToolCallId,
   UserMessage
 }
+import org.llm4s.toolapi.Schema
 import org.llm4s.types.Result
+import java.time.Instant
 
-/** Shared deterministic fixtures for the concurrency specs: no sleeps, only latches and parking. */
+/**
+ * Shared deterministic fixtures for the concurrency specs: no sleeps, only latches and parking.
+ *
+ * These are this repository's own test sources (`agent % "test->test"`), unpublished. They are not the published
+ * `llm4s-testkit` (package `org.llm4s.testkit`, `ScriptedLLMClient`), which is what a user's tests should depend on;
+ * the two packages share the name `testkit` only.
+ */
 object Fixtures {
 
   val completion: Completion =
-    Completion(id = "id", created = 0L, content = "ok", model = "m", message = AssistantMessage(Some("ok")))
+    Completion(id = "id", created = Instant.EPOCH, model = ModelName("m"), message = AssistantMessage(Some("ok")))
 
   val conversation: Conversation = Conversation(Seq(UserMessage("ping")))
 
-  def chunk(i: Int): StreamedChunk = StreamedChunk(id = s"c$i", content = Some("x"))
+  def chunk(i: Int): StreamedChunk = StreamedChunk(id = s"c$i", contentDelta = Some("x"))
 
   /** Safety deadline for any condition expected to hold; only ever reached by a broken implementation. */
   val DeadlineSeconds: Long = 60L
@@ -63,12 +76,12 @@ object Fixtures {
   ) extends LLMClient {
     val streamCalls: AtomicInteger                                          = new AtomicInteger(0)
     def complete(c: Conversation, o: CompletionOptions): Result[Completion] = onComplete()
-    def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] = {
+    def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] = {
       streamCalls.incrementAndGet()
       onStream(onChunk)
     }
-    def getContextWindow(): Int     = 4096
-    def getReserveCompletion(): Int = 256
+    def contextWindow: Int     = 4096
+    def reserveCompletion: Int = 256
   }
 
   /** Emits `n` chunks, counting entries to and returns from `onChunk`, then finishes with `end`. */
@@ -176,13 +189,83 @@ object Fixtures {
     val thread = new AtomicReference[Option[ThreadId]](None)
     val middleware = new AgentMiddleware {
       val id: MiddlewareId = MiddlewareId("capture")
-      override def beforeAgent(text: String, context: RunContext): Result[String] = {
-        thread.set(Some(context.position.threadId))
-        Right(text)
+      override def beforeAgent(text: String, context: ModelContext): Result[BoundaryResult] = {
+        thread.set(Some(context.run.position.threadId))
+        Right(BoundaryResult(text))
       }
     }
     (middleware, thread)
   }
 
   val boom: Result[Completion] = Left(SimpleError("boom"))
+
+  /** A tool's own typed events, for the typed-stream specs of the effect modules. */
+  object Pings {
+    final case class Ping(n: Int) derives upickle.default.ReadWriter
+    final case class Arg(text: String) derives upickle.default.ReadWriter
+
+    /** Emitted durably by the tools below. */
+    val Pinged: EventType[Ping] = EventType[Ping]("test.pinged", 1)
+
+    /** Sent live by the tools below. */
+    val Progressed: EventType[Ping] = EventType[Ping]("test.progressed", 1)
+
+    /**
+     * An agent whose first `turns` model calls each call the tool `pinger`, which runs `body`, and whose
+     * next call answers "done"; every later call fails.
+     */
+    def agent(body: ToolContext => ToolOutcome, turns: Int = 1): Agent = {
+      val calls = new AtomicInteger(0)
+      val client = new Scripted(
+        onComplete = () => {
+          val n = calls.getAndIncrement()
+          if (n < turns) {
+            val call = ToolCall(ToolCallId(s"call-$n"), "pinger", ujson.Obj("text" -> "x"))
+            Right(Completion(s"c$n", Instant.EPOCH, ModelName("m"), AssistantMessage(None, Seq(call))))
+          } else if (n == turns)
+            Right(Completion(s"c$n", Instant.EPOCH, ModelName("m"), AssistantMessage(Some("done"))))
+          else boom
+        }
+      )
+      val spec =
+        AgentToolSpec[Arg](
+          "pinger",
+          "Pings",
+          Schema.`object`[Arg]("pinger").withRequiredField("text", Schema.string("t"))
+        )
+      val tools = ToolSet.of(AgentTool(spec)((_, context) => body(context))) match {
+        case Right(set) => set
+        case Left(e)    => throw new AssertionError(e.message)
+      }
+      agentOf(client)(_.withToolSet(tools))
+    }
+
+    /**
+     * An agent whose run commits more durable events than a stream holds for a stalled consumer: 25 tool
+     * calls, one per model call, each committing 50 `Pinged` events - each commit small enough to fit a
+     * subscription's queue, all of them together more than `Agent.StreamCapacity`.
+     */
+    def flooding(): Agent =
+      agent(
+        context => {
+          (1 to 50).foreach(i => Pinged.emit(context.run, Ping(i)))
+          ToolOutcome.success(ToolContent.Json(ujson.Str("ok")))
+        },
+        turns = 25
+      )
+
+    /** The `seq` of every durable event, so a spec can tell which the consumer received. */
+    val seqs: EventHandlers[Option[Long]] =
+      EventHandlers.on(Progressed)(_ => Option.empty[Long]).otherwise {
+        case StreamEvent.Durable(record) => Some(record.seq)
+        case _                           => None
+      }
+
+    /** Emits `Pinged(1)` durably and `Progressed(2)` live, then succeeds. */
+    val pinging: ToolContext => ToolOutcome = context => {
+      Pinged.emit(context.run, Ping(1))
+      Progressed.progress(context.run, Ping(2))
+      ToolOutcome.success(ToolContent.Json(ujson.Str("ok")))
+    }
+  }
 }

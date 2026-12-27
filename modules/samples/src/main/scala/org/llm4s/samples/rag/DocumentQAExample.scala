@@ -39,6 +39,11 @@ import java.nio.file.{ Files, Path }
  *   export EMBEDDING_MODEL=openai/text-embedding-3-small
  *   export OPENAI_API_KEY=sk-...
  *   sbt "samples/runMain org.llm4s.samples.rag.DocumentQAExample ./my-docs"
+ *
+ * @needs provider a configured provider for the answers; embeddings are mocked unless `EMBEDDING_MODEL` names a real
+ *   model
+ *
+ * @run sbt "samples/runMain org.llm4s.samples.rag.DocumentQAExample [docs-dir]"
  */
 object DocumentQAExample extends App {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -90,10 +95,11 @@ object DocumentQAExample extends App {
     val embeddingServiceResult: Result[EmbeddingService] =
       Llm4sConfig
         .embeddings()
-        .flatMap { case (provider, cfg) =>
-          val dims     = ModelDimensionRegistry.getDimension(provider, cfg.model).getOrElse(1536)
+        .flatMap { cfg =>
+          val dims =
+            ModelDimensionRegistry.dimension(cfg.providerId, cfg.model).getOrElse(1536)
           val modelCfg = EmbeddingModelConfig(cfg.model, dims)
-          EmbeddingClient.from(provider, cfg).map(client => LLMEmbeddingService(client, modelCfg))
+          EmbeddingClient.from(cfg).map(client => LLMEmbeddingService(client, modelCfg))
         } match {
         case Right(realService) =>
           logger.info("Using LLMEmbeddingService (real embeddings)")

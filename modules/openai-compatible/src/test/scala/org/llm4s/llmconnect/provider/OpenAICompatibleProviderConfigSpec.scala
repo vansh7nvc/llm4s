@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import org.llm4s.error.ConfigurationError
 import org.scalatest.EitherValues
 import org.llm4s.llmconnect.config._
@@ -19,7 +22,8 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   // ============================ fromValues VALIDATION ============================
 
   test("fromValues names the provider and the field, and reports the field as missing") {
-    val error = OpenAIConfig.fromValues("gpt-4o", "   ", None, "https://api.openai.com/v1").left.value
+    val error =
+      OpenAIConfig.fromValues(ModelName("gpt-4o"), Secret("   "), BaseUrl("https://api.openai.com/v1")).left.value
 
     error.message shouldBe "OpenAI apiKey must be non-empty"
     error match {
@@ -29,18 +33,25 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   }
 
   test("fromValues reports the first blank field when several are blank") {
-    DeepSeekConfig.fromValues("deepseek-chat", "", "").left.value.message shouldBe "DeepSeek apiKey must be non-empty"
+    DeepSeekConfig
+      .fromValues(ModelName("deepseek-chat"), Secret(""), BaseUrl(""))
+      .left
+      .value
+      .message shouldBe "DeepSeek apiKey must be non-empty"
   }
 
   test("every fromValues factory returns a Left for a blank required field") {
     val blanks: Seq[(String, Either[org.llm4s.error.LLMError, ProviderConfig])] = Seq(
-      "DeepSeek apiKey"  -> DeepSeekConfig.fromValues("deepseek-chat", " ", DeepSeekConfig.DEFAULT_BASE_URL),
-      "DeepSeek baseUrl" -> DeepSeekConfig.fromValues("deepseek-chat", "key", " "),
-      "Mistral apiKey"   -> MistralConfig.fromValues("mistral-small-latest", " ", MistralConfig.DEFAULT_BASE_URL),
-      "Cohere apiKey"    -> CohereConfig.fromValues("command-r", " ", CohereConfig.DEFAULT_BASE_URL),
-      "Cohere baseUrl"   -> CohereConfig.fromValues("command-r", "key", " "),
-      "OpenAI-compatible model"   -> OpenAICompatibleConfig.fromValues(" ", "http://localhost:8000/v1"),
-      "OpenAI-compatible baseUrl" -> OpenAICompatibleConfig.fromValues("m", " ")
+      "DeepSeek apiKey" -> DeepSeekConfig
+        .fromValues(ModelName("deepseek-chat"), Secret(" "), DeepSeekConfig.DEFAULT_BASE_URL),
+      "DeepSeek baseUrl" -> DeepSeekConfig.fromValues(ModelName("deepseek-chat"), Secret("key"), BaseUrl(" ")),
+      "Mistral apiKey" -> MistralConfig
+        .fromValues(ModelName("mistral-small-latest"), Secret(" "), MistralConfig.DEFAULT_BASE_URL),
+      "Cohere apiKey"  -> CohereConfig.fromValues(ModelName("command-r"), Secret(" "), CohereConfig.DEFAULT_BASE_URL),
+      "Cohere baseUrl" -> CohereConfig.fromValues(ModelName("command-r"), Secret("key"), BaseUrl(" ")),
+      "OpenAI-compatible model" -> OpenAICompatibleConfig
+        .fromValues(ModelName(" "), BaseUrl("http://localhost:8000/v1")),
+      "OpenAI-compatible baseUrl" -> OpenAICompatibleConfig.fromValues(ModelName("m"), BaseUrl(" "))
     )
 
     blanks.foreach { case (field, result) =>
@@ -55,25 +66,25 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   test("OpenAIConfig.fromValues creates config with correct model") {
     val config = OpenAIConfig
       .fromValues(
-        modelName = "gpt-4o",
-        apiKey = "test-key",
+        modelName = ModelName("gpt-4o"),
+        apiKey = Secret("test-key"),
         organization = Some("test-org"),
-        baseUrl = "https://api.openai.com/v1"
+        baseUrl = BaseUrl("https://api.openai.com/v1")
       )
       .value
 
-    config.model shouldBe "gpt-4o"
-    config.apiKey shouldBe "test-key"
+    config.model.asString shouldBe "gpt-4o"
+    config.apiKey.reveal shouldBe "test-key"
     config.organization shouldBe Some("test-org")
   }
 
   test("OpenAIConfig.fromValues sets correct context window for gpt-4o") {
     val config = OpenAIConfig
       .fromValues(
-        modelName = "gpt-4o",
-        apiKey = "test-key",
+        modelName = ModelName("gpt-4o"),
+        apiKey = Secret("test-key"),
         organization = None,
-        baseUrl = "https://api.openai.com/v1"
+        baseUrl = BaseUrl("https://api.openai.com/v1")
       )
       .value
 
@@ -83,10 +94,10 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   test("OpenAIConfig.fromValues sets correct context window for gpt-4") {
     val config = OpenAIConfig
       .fromValues(
-        modelName = "gpt-4",
-        apiKey = "test-key",
+        modelName = ModelName("gpt-4"),
+        apiKey = Secret("test-key"),
         organization = None,
-        baseUrl = "https://api.openai.com/v1"
+        baseUrl = BaseUrl("https://api.openai.com/v1")
       )
       .value
 
@@ -96,10 +107,10 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   test("OpenAIConfig.fromValues fails for empty apiKey") {
     OpenAIConfig
       .fromValues(
-        modelName = "gpt-4o",
-        apiKey = "",
+        modelName = ModelName("gpt-4o"),
+        apiKey = Secret(""),
         organization = None,
-        baseUrl = "https://api.openai.com/v1"
+        baseUrl = BaseUrl("https://api.openai.com/v1")
       )
       .left
       .value shouldBe a[ConfigurationError]
@@ -108,10 +119,10 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   test("OpenAIConfig.fromValues fails for empty baseUrl") {
     OpenAIConfig
       .fromValues(
-        modelName = "gpt-4o",
-        apiKey = "test-key",
+        modelName = ModelName("gpt-4o"),
+        apiKey = Secret("test-key"),
         organization = None,
-        baseUrl = ""
+        baseUrl = BaseUrl("")
       )
       .left
       .value shouldBe a[ConfigurationError]
@@ -122,23 +133,23 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   test("ZaiConfig.fromValues creates config with correct model") {
     val config = ZaiConfig
       .fromValues(
-        modelName = "GLM-4.7",
-        apiKey = "test-key",
-        baseUrl = "https://api.z.ai/api/paas/v4"
+        modelName = ModelName("GLM-4.7"),
+        apiKey = Secret("test-key"),
+        baseUrl = BaseUrl("https://api.z.ai/api/paas/v4")
       )
       .value
 
-    config.model shouldBe "GLM-4.7"
-    config.apiKey shouldBe "test-key"
-    config.baseUrl shouldBe "https://api.z.ai/api/paas/v4"
+    config.model.asString shouldBe "GLM-4.7"
+    config.apiKey.reveal shouldBe "test-key"
+    config.baseUrl shouldBe BaseUrl("https://api.z.ai/api/paas/v4")
   }
 
   test("ZaiConfig.fromValues sets correct context window for GLM-4.7") {
     val config = ZaiConfig
       .fromValues(
-        modelName = "GLM-4.7",
-        apiKey = "test-key",
-        baseUrl = "https://api.z.ai/api/paas/v4"
+        modelName = ModelName("GLM-4.7"),
+        apiKey = Secret("test-key"),
+        baseUrl = BaseUrl("https://api.z.ai/api/paas/v4")
       )
       .value
 
@@ -148,9 +159,9 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   test("ZaiConfig.fromValues sets correct context window for GLM-4.5-air") {
     val config = ZaiConfig
       .fromValues(
-        modelName = "GLM-4.5-air",
-        apiKey = "test-key",
-        baseUrl = "https://api.z.ai/api/paas/v4"
+        modelName = ModelName("GLM-4.5-air"),
+        apiKey = Secret("test-key"),
+        baseUrl = BaseUrl("https://api.z.ai/api/paas/v4")
       )
       .value
 
@@ -160,9 +171,9 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   test("ZaiConfig.fromValues fails for empty apiKey") {
     ZaiConfig
       .fromValues(
-        modelName = "GLM-4.7",
-        apiKey = "",
-        baseUrl = "https://api.z.ai/api/paas/v4"
+        modelName = ModelName("GLM-4.7"),
+        apiKey = Secret(""),
+        baseUrl = BaseUrl("https://api.z.ai/api/paas/v4")
       )
       .left
       .value shouldBe a[ConfigurationError]
@@ -171,72 +182,82 @@ class OpenAICompatibleProviderConfigSpec extends AnyFunSuite with Matchers with 
   test("ZaiConfig.fromValues fails for empty baseUrl") {
     ZaiConfig
       .fromValues(
-        modelName = "GLM-4.7",
-        apiKey = "test-key",
-        baseUrl = ""
+        modelName = ModelName("GLM-4.7"),
+        apiKey = Secret("test-key"),
+        baseUrl = BaseUrl("")
       )
       .left
       .value shouldBe a[ConfigurationError]
   }
 
   test("ZaiConfig.fromValues sets reserveCompletion for all models") {
-    val config = ZaiConfig.fromValues("GLM-4.7", "test-key", "https://api.z.ai/api/paas/v4").value
+    val config =
+      ZaiConfig.fromValues(ModelName("GLM-4.7"), Secret("test-key"), BaseUrl("https://api.z.ai/api/paas/v4")).value
     config.reserveCompletion should be > 0
   }
 
   // ================================= PROVIDER CONFIG TRAIT =================================
 
   test("All config types implement ProviderConfig trait") {
-    val openai: ProviderConfig = OpenAIConfig.fromValues("gpt-4o", "key", None, "https://api.openai.com/v1").value
+    val openai: ProviderConfig =
+      OpenAIConfig.fromValues(ModelName("gpt-4o"), Secret("key"), BaseUrl("https://api.openai.com/v1")).value
     val zai: ProviderConfig =
-      ZaiConfig.fromValues("GLM-4.7", "key", "https://api.z.ai/api/paas/v4").value
+      ZaiConfig.fromValues(ModelName("GLM-4.7"), Secret("key"), BaseUrl("https://api.z.ai/api/paas/v4")).value
 
-    openai.model shouldBe "gpt-4o"
-    zai.model shouldBe "GLM-4.7"
+    openai.model.asString shouldBe "gpt-4o"
+    zai.model.asString shouldBe "GLM-4.7"
   }
 
   // ============================ OpenAICompatibleConfig ============================
 
   test("OpenAICompatibleConfig.fromValues needs no API key, and treats a blank one as none") {
-    OpenAICompatibleConfig.fromValues("m", "http://localhost:8000/v1").value.apiKey shouldBe None
-    OpenAICompatibleConfig.fromValues("m", "http://localhost:8000/v1", apiKey = Some("  ")).value.apiKey shouldBe None
-    OpenAICompatibleConfig.fromValues("m", "http://h/v1", apiKey = Some(" k ")).value.apiKey shouldBe Some("k")
+    OpenAICompatibleConfig.fromValues(ModelName("m"), BaseUrl("http://localhost:8000/v1")).value.apiKey shouldBe None
+    OpenAICompatibleConfig
+      .fromValues(ModelName("m"), BaseUrl("http://localhost:8000/v1"), apiKey = Some(Secret("  ")))
+      .value
+      .apiKey shouldBe None
+    OpenAICompatibleConfig
+      .fromValues(ModelName("m"), BaseUrl("http://h/v1"), apiKey = Some(Secret(" k ")))
+      .value
+      .apiKey shouldBe Some(
+      Secret("k")
+    )
   }
 
   test("OpenAICompatibleConfig.fromValues defaults the window and reserve conservatively") {
-    val cfg = OpenAICompatibleConfig.fromValues("m", "http://localhost:8000/v1/").value
+    val cfg = OpenAICompatibleConfig.fromValues(ModelName("m"), BaseUrl("http://localhost:8000/v1/")).value
     cfg.contextWindow shouldBe OpenAICompatibleConfig.DEFAULT_CONTEXT_WINDOW
     cfg.reserveCompletion shouldBe OpenAICompatibleConfig.DEFAULT_RESERVE_COMPLETION
-    cfg.baseUrl shouldBe "http://localhost:8000/v1"
+    cfg.baseUrl shouldBe BaseUrl("http://localhost:8000/v1")
   }
 
   test("OpenAICompatibleConfig.fromValues keeps the default reserve below a small configured window") {
     OpenAICompatibleConfig
-      .fromValues("m", "http://h/v1", contextWindow = Some(4096))
+      .fromValues(ModelName("m"), BaseUrl("http://h/v1"), contextWindow = Some(4096))
       .value
       .reserveCompletion shouldBe 1024
   }
 
   test("OpenAICompatibleConfig.fromValues takes a configured window, reserve and headers") {
     val cfg = OpenAICompatibleConfig
-      .fromValues("m", "http://h/v1", None, Some(131072), Some(8192), Map("X-Team" -> "search"))
+      .fromValues(ModelName("m"), BaseUrl("http://h/v1"), None, Some(131072), Some(8192), Map("X-Team" -> "search"))
       .value
     (cfg.contextWindow, cfg.reserveCompletion, cfg.headers) shouldBe (131072, 8192, Map("X-Team" -> "search"))
   }
 
   test("OpenAICompatibleConfig.fromValues rejects a non-positive window or an impossible reserve") {
     OpenAICompatibleConfig
-      .fromValues("m", "http://h/v1", contextWindow = Some(0))
+      .fromValues(ModelName("m"), BaseUrl("http://h/v1"), contextWindow = Some(0))
       .left
       .value
       .message should include("contextWindow must be positive")
     OpenAICompatibleConfig
-      .fromValues("m", "http://h/v1", contextWindow = Some(1000), reserveCompletion = Some(1000))
+      .fromValues(ModelName("m"), BaseUrl("http://h/v1"), contextWindow = Some(1000), reserveCompletion = Some(1000))
       .left
       .value
       .message should include("reserveCompletion must be at least 0 and less than contextWindow (1000)")
     OpenAICompatibleConfig
-      .fromValues("m", "http://h/v1", reserveCompletion = Some(-1))
+      .fromValues(ModelName("m"), BaseUrl("http://h/v1"), reserveCompletion = Some(-1))
       .isLeft shouldBe true
   }
 }

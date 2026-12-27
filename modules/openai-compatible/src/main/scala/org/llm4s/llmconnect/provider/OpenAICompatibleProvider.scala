@@ -1,14 +1,23 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.{ ModelName, ProviderId }
 import org.llm4s.annotation.Stable
-import org.llm4s.config.ProvidersConfigModel.NamedProviderConfig
+import org.llm4s.model.ModelRegistryService
+import org.llm4s.security.Secret
+import org.llm4s.config.NamedProviderConfig
 import org.llm4s.config.{ OpenAICompatibleConfigKeys, OpenAICompatibleModelLister, ProviderModelLister }
 import org.llm4s.llmconnect.config.{ ContextWindowResolver, OpenAICompatibleConfig, ProviderConfig }
 import org.llm4s.error.ConfigurationError
-import org.llm4s.llmconnect.spi.{ ProviderConfigKey, ProviderConfigSpec, ProviderDescriptor }
-import org.llm4s.llmconnect.{ LLMClient, LlmClientOptions }
-import org.llm4s.model.ModelRegistryService
-import org.llm4s.types.ProviderModelTypes.ProviderId
+import org.llm4s.llmconnect.auth.{ AuthConfig, TokenExchangeConfig }
+import org.llm4s.llmconnect.spi.{
+  ProviderBuildContext,
+  ProviderConfigContext,
+  ProviderConfigKey,
+  ProviderConfigSpec,
+  ProviderDescriptor,
+  ProviderFeatures
+}
+import org.llm4s.llmconnect.LLMClient
 import org.llm4s.types.Result
 import org.slf4j.LoggerFactory
 
@@ -49,6 +58,17 @@ import scala.util.Try
  *
  * {{{
  * llm4s.providers {
+ *   databricks {
+ *     provider = "openai-compatible"
+ *     baseUrl  = "https://ws.cloud.databricks.com/serving-endpoints"
+ *     model    = "databricks-meta-llama-3-3-70b-instruct"
+ *     auth {   // workload identity: no apiKey
+ *       identityTokenFile = "/var/run/secrets/spiffe/svid.jwt"
+ *       tokenUrl          = "https://ws.cloud.databricks.com/oidc/v1/token"
+ *       clientId          = "<service principal UUID>"
+ *       scope             = "all-apis"
+ *     }
+ *   }
  *   groq-main {
  *     provider = "openai-compatible"
  *     baseUrl  = "https://api.groq.com/openai/v1"
@@ -70,6 +90,10 @@ import scala.util.Try
  */
 @Stable
 object OpenAICompatibleProvider extends ProviderDescriptor:
+
+  /** Sends its requests through `LlmClientOptions.httpClient` when one is supplied (#2341). */
+  override def features: ProviderFeatures = ProviderFeatures.default.withCustomHttpClient(true)
+
   val id: ProviderId = ProviderId(OpenAICompatibleConfig.ProviderIdName)
 
   /** The key that turns `stream_options.include_usage` off for a server that rejects it. */
@@ -83,6 +107,18 @@ object OpenAICompatibleProvider extends ProviderDescriptor:
 
   /** The key giving the tokens held back for the reply; a field of `NamedProviderConfig` until #1133. */
   val ReserveCompletionKey: String = "reserveCompletion"
+
+  /** `auth` keys: the RFC 8693 token endpoint (required), and the optional exchange parameters. */
+  private[llm4s] val TokenUrlKey: String = "tokenUrl"
+  private[llm4s] val ClientIdKey: String = "clientId"
+  private[llm4s] val ScopeKey: String    = "scope"
+  private[llm4s] val AudienceKey: String = "audience"
+
+  /** Each `tokenExchange` field a config refusal names, as the `auth` key the section spells it with. */
+  private val AuthSectionKeys: Map[String, String] =
+    (Seq(TokenUrlKey, ClientIdKey, ScopeKey, AudienceKey) ++ AuthConfig.ReservedKeys)
+      .map(key => s"${OpenAICompatibleConfig.TokenExchangePrefix}$key" -> s"auth.$key")
+      .toMap
 
   /**
    * The key naming the model registry provider (`groq`, `together_ai`, `fireworks_ai`, `xai`, `perplexity`,
@@ -151,30 +187,94 @@ object OpenAICompatibleProvider extends ProviderDescriptor:
           default = Some("true")
         )
       )
+    ).withAuthExtras(
+      Seq(
+        ProviderConfigKey.required(
+          TokenUrlKey,
+          "the RFC 8693 token endpoint, e.g. https://<workspace>/oidc/v1/token for Databricks"
+        ),
+        ProviderConfigKey.optional(
+          ClientIdKey,
+          "the client id sent with the exchange, e.g. a Databricks service principal's UUID"
+        ),
+        ProviderConfigKey.optional(ScopeKey, "the scope requested, e.g. all-apis for Databricks"),
+        ProviderConfigKey.optional(AudienceKey, "the RFC 8693 audience parameter, if the token endpoint needs one")
+      )
     )
 
   override val modelLister: Option[ProviderModelLister] = Some(OpenAICompatibleModelLister)
 
-  def buildConfig(providerName: String, section: NamedProviderConfig)(using
+  def buildConfig(section: NamedProviderConfig, context: ProviderConfigContext): Result[ProviderConfig] =
+    given ContextWindowResolver = context.contextWindows
+    configOf(context.providerName, section)
+
+  /**
+   * [[buildConfig]], typed: the config a section describes, its context window from the model registry when the
+   * section sets none. `llm4s-java-api`'s `openAiCompatible()` builder makes its config here, so it gives exactly what
+   * the same values in `application.conf` give.
+   */
+  private[llm4s] def configOf(providerName: String, section: NamedProviderConfig)(using
     ContextWindowResolver
-  ): Result[ProviderConfig] =
+  ): Result[OpenAICompatibleConfig] =
+    validatedConfig(providerName, section)(baseUrl =>
+      registryWindow(providerName, section.model.asString, baseUrl, section.extra(RegistryProviderKey))
+    )
+
+  /**
+   * The validated [[org.llm4s.llmconnect.config.OpenAICompatibleConfig OpenAICompatibleConfig]] a section describes - through
+   * [[org.llm4s.llmconnect.config.OpenAICompatibleConfig.fromValues]], so every rule of
+   * `OpenAICompatibleConfig.validate` holds. Chat ([[buildConfig]]) and [[org.llm4s.config.OpenAICompatibleModelLister OpenAICompatibleModelLister]] both
+   * build their config here, so neither can reach the network with a config the other would refuse; in
+   * particular no token is exchanged, or sent, for a section whose `baseUrl` or `auth.tokenUrl` is not
+   * `https`. `registryWindow` gives the model registry's context window for the resolved base URL, used when
+   * the section sets no `contextWindow`.
+   */
+  private[llm4s] def validatedConfig(providerName: String, section: NamedProviderConfig)(
+    registryWindow: String => Option[Int]
+  ): Result[OpenAICompatibleConfig] =
     for
       baseUrl           <- ProviderDescriptor.resolveBaseUrl(providerName, section, configSpec)
       streamUsage       <- parseStreamUsage(providerName, section.extra(StreamUsageKey))
       contextWindow     <- parseCount(providerName, section, ContextWindowKey, min = 1, "a positive whole number")
       reserveCompletion <- parseCount(providerName, section, ReserveCompletionKey, min = 0, "a whole number, 0 or more")
-      config <- OpenAICompatibleConfig.fromValues(
-        model = section.model.asString,
-        baseUrl = baseUrl,
-        apiKey = section.apiKey.map(_.asKey),
-        contextWindow = contextWindow.orElse(
-          registryWindow(providerName, section.model.asString, baseUrl, section.extra(RegistryProviderKey))
-        ),
-        reserveCompletion = reserveCompletion,
-        headers = section.headers,
-        streamUsage = streamUsage
-      )
+      tokenExchange     <- tokenExchangeOf(providerName, section)
+      config <- OpenAICompatibleConfig
+        .fromValues(
+          model = section.model,
+          baseUrl = baseUrl,
+          apiKey = section.apiKey.map(k => Secret(k.asKey)),
+          contextWindow = contextWindow.orElse(registryWindow(baseUrl.asUrl)),
+          reserveCompletion = reserveCompletion,
+          headers = section.headers,
+          streamUsage = streamUsage,
+          tokenExchange = tokenExchange
+        )
+        .left
+        .map(ProviderConfig.inSection(providerName, AuthSectionKeys))
     yield config
+
+  /** The exchange a section's `auth` block describes, if it has one; unvalidated - see [[validatedConfig]]. */
+  private def tokenExchangeOf(
+    providerName: String,
+    section: NamedProviderConfig
+  ): Result[Option[TokenExchangeConfig]] =
+    section.auth match
+      case None       => Right(None)
+      case Some(auth) =>
+        // The https rule on `tokenUrl` is `OpenAICompatibleConfig.validate`'s, applied by `fromValues`.
+        ProviderDescriptor
+          .requireAuthExtra(providerName, auth, TokenUrlKey)
+          .map(tokenUrl =>
+            Some(
+              TokenExchangeConfig(
+                auth.identityToken,
+                tokenUrl,
+                auth.extra(ClientIdKey),
+                auth.extra(ScopeKey),
+                auth.extra(AudienceKey)
+              )
+            )
+          )
 
   // The context window the model registry gives `model`, under the explicit `registryProvider` or, when the
   // section names none, the provider inferred from the `baseUrl` host. `None` when there is no provider to ask,
@@ -188,7 +288,7 @@ object OpenAICompatibleProvider extends ProviderDescriptor:
     explicit: Option[String]
   )(using resolver: ContextWindowResolver): Option[Int] =
     explicit.orElse(inferRegistryProvider(baseUrl)).flatMap { registryProvider =>
-      resolver.strictContextWindow(registryProvider, model) match
+      resolver.strictContextWindow(ProviderId(registryProvider), ModelName(model)) match
         case Some(window) if window < OpenAICompatibleConfig.DEFAULT_CONTEXT_WINDOW =>
           val message =
             s"Configured provider '$providerName': ignoring the model registry's contextWindow $window for " +
@@ -250,9 +350,8 @@ object OpenAICompatibleProvider extends ProviderDescriptor:
           )
         )
 
-  def buildClient(config: ProviderConfig, options: LlmClientOptions)(using
-    ModelRegistryService
-  ): Result[LLMClient] =
+  def build(config: ProviderConfig, context: ProviderBuildContext): Result[LLMClient] =
+    given ModelRegistryService = context.modelRegistry
     ProviderDescriptor
       .expectConfig[OpenAICompatibleConfig](id, config)
-      .flatMap(OpenAICompatibleClient(_, options.metrics, options.exchangeLogging))
+      .flatMap(OpenAICompatibleClient(_, context.options))

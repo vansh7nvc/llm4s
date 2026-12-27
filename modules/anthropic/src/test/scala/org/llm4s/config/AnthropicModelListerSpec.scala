@@ -1,6 +1,6 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.*
+import org.llm4s.types.ProviderModelTypes.*
 import org.llm4s.http.{ HttpResponse, Llm4sHttpClient, MockHttpClient }
 import org.llm4s.llmconnect.spi.ProviderRegistry
 import org.llm4s.types.ProviderModelTypes.ModelName
@@ -113,6 +113,21 @@ class AnthropicModelListerSpec extends AnyFunSuite with Matchers:
     mockHttp.lastHeaders.get should contain("x-api-key" -> "sk-ant-test")
   }
 
+  test("Anthropic lister removes every trailing slash from a configured baseUrl (#4087)") {
+    List("https://api.anthropic.com/", "https://api.anthropic.com///").foreach { baseUrl =>
+      val config = namedConfig(
+        ProviderId("anthropic"),
+        "claude-sonnet-4-20250514",
+        baseUrl = Some(baseUrl),
+        apiKey = Some("sk-ant-test")
+      )
+      val mockHttp = MockHttpClient(HttpResponse(200, """{ "data": [] }""", Map.empty))
+
+      AnthropicModelLister.listModels(config, mockHttp) shouldBe Right(Nil)
+      mockHttp.lastUrl shouldBe Some("https://api.anthropic.com/v1/models")
+    }
+  }
+
   test("Anthropic lister skips entries without an id and rejects a payload without data") {
     val config = namedConfig(ProviderId("anthropic"), "claude-sonnet-4-20250514", apiKey = Some("sk-ant-test"))
 
@@ -148,7 +163,22 @@ class AnthropicModelListerSpec extends AnyFunSuite with Matchers:
   }
 
   test("the registered Anthropic provider exposes its model lister") {
-    ProviderRegistry.default.get(ProviderId("anthropic")) match
+    ProviderRegistry.default.resolve(ProviderId("anthropic")) match
       case Right(descriptor) => descriptor.modelLister shouldBe Some(AnthropicModelLister)
       case Left(err)         => fail(s"Expected the Anthropic provider to be registered, got error: ${err.message}")
+  }
+
+  test("Anthropic lister keeps a failed listing's request id and Retry-After on its ServiceError (#2266)") {
+    val config = namedConfig(ProviderId("anthropic"), "claude-sonnet-4-20250514", apiKey = Some("sk-ant-test"))
+    val response = HttpResponse(
+      503,
+      """{"error":"overloaded"}""",
+      Map("request-id" -> Seq("req-2266"), "retry-after" -> Seq("12"))
+    )
+    AnthropicModelLister.listModels(config, MockHttpClient(response)) match
+      case Left(err: org.llm4s.error.ServiceError) =>
+        err.status shouldBe 503
+        err.requestId shouldBe Some("req-2266")
+        err.retryAfter shouldBe Some(scala.concurrent.duration.DurationInt(12).seconds)
+      case other => fail(s"Expected a ServiceError, got $other")
   }

@@ -11,13 +11,24 @@
 #
 #   1. Scala  - every project has the same `scalaVersion`. A `Scala N[.N[.N]]` in the docs must agree with it
 #               as far as it goes, unless the same clause says it is not supported (`Scala 2.13 support is
-#               deferred`, `no Scala 2.13 artifact`). `scalaVersion := "..."` in a snippet must equal it, an
+#               deferred`, `no Scala 2.13 artifact`), or the version is a Scala 2.13 and the line names the TASTy
+#               reader (`Scala 2.13: call-only, via the TASTy reader`, #2301) or the page's front matter declares
+#               `scala_2_13: tasty-reader` (a page about that route): a 2.13 project calls the Scala 3 artifacts
+#               with `-Ytasty-reader`, which docs/design/scala-2.13-interop/run-probes.sh checks in CI. A line that
+#               names Scalafix may also name Scala 2.13, and `llm4s-scalafix_2.13` is the one `_2.13` artifact: the
+#               migration rules are a Scala 2.13 build-tool artifact (#2330).
+#               A Markdown link's target (`](scala-2-13)`) is a path, not a claim.
+#               `scalaVersion := "..."` in a snippet must equal it (or be a 2.13 on such a line), an
 #               `llm4s-*_<binary>` artifact must be the build's binary version, and `crossScalaVersions` or
 #               `sbt +task` may appear only if some project cross-builds. docs/reference/v1-scope.md must
 #               state the version.
 #   2. JDK    - the JDKs CI runs are the literal `java-version:` values and inline `java: [..]` matrix lists
-#               in .github/workflows/ci.yml. Every `JDK N` / `Java N` in the docs must be one of them, and a
+#               in .github/workflows/ci.yml. Every `JDK N` / `Java N` / `JDK (N` in the docs must be one of them, and a
 #               floor (`JDK N+`, `JDK N or newer/later`, `requires JDK N`) must be the oldest of them.
+#               That floor is also the bytecode level (#1493): every project with Scala or Java sources must pass
+#               the Scala compiler `-java-output-version <floor>` (or `-release`) and `javac` `--release <floor>`
+#               in Compile, and every Gradle build under modules/ (`*.gradle.kts`) that sets a Java release,
+#               a Kotlin `JvmTarget.JVM_N` or a toolchain must set the floor.
 #   3. Module - every module in CLAUDE.md's repository-structure block is a directory, and every project
 #               base directory under modules/ is named there (itself or through a parent directory).
 #   4. sbt    - every documented `sbt` command line, and every alias body, is replayed against the model:
@@ -39,7 +50,7 @@
 #   - version grammar: lists (`Scala 3.7.1 and 2.13`), ranges and ceilings (`JDK 21-25`, `JDK 25 or older`),
 #     comparisons (`at least JDK 21`, `JDK >= 21`), patch versions (`JDK 21.0.2`), and a denial in another
 #     clause or sentence (`Scala 2.13, which is not supported`);
-#   - the JVM release target in scalacOptions/javacOptions, and workflows other than ci.yml.
+#   - workflows other than ci.yml, and text outside CLAUDE.md, README.md, docs/ and the modules' README.md files.
 #
 # Usage: scripts/check-doc-support.sh [--model FILE] [REPO_ROOT]
 #   --model FILE   a model written by `sbt "dumpBuildModel FILE"` (also $DOC_SUPPORT_MODEL). Without one the
@@ -87,7 +98,7 @@ import re
 import shlex
 import sys
 
-SKIP_DIRS = ("docs/migrations/", "docs/design/", "docs/_data/", "docs/_site/", "docs/superpowers/")
+SKIP_DIRS = ("docs/migrations/", "docs/design/", "docs/_data/", "docs/superpowers/")
 SKIP_FILES = {"docs/reference/migration.md", "docs/reference/release.md", "CHANGELOG.md"}
 UNDOCUMENTED_MODULE_PREFIXES = ("modules/relocations/",)   # coordinate-forwarding stubs
 IGNORE_MARKER = "doc-support: ignore"
@@ -120,6 +131,7 @@ def read(rel):
 
 
 FILES = [p for p in [pathlib.Path("CLAUDE.md"), pathlib.Path("README.md")] + sorted(pathlib.Path("docs").rglob("*.md"))
+         + sorted(p for p in pathlib.Path("modules").rglob("README.md") if not {"target", "build", "node_modules"} & set(p.parts))
          if p.exists() and p.as_posix() not in SKIP_FILES and not p.as_posix().startswith(SKIP_DIRS)]
 TEXTS = {p: p.read_text(encoding="utf-8") for p in FILES}
 
@@ -143,6 +155,8 @@ class Project:
         self.no_aggregate = set(raw.get("noAggregate", []))
         self.scala = raw.get("scalaVersion", "")
         self.cross = list(raw.get("crossScalaVersions", []))
+        self.scalac = list(raw.get("scalacOptions", []))
+        self.javac = list(raw.get("javacOptions", []))
 
     def config_name(self, ident):
         """The configuration `ident` names here (`Test` or, old syntax, `test`), or None."""
@@ -171,7 +185,10 @@ ALL_KEYS = set(SHARED_KEYS).union(*(p.keys for p in PROJECTS.values()))
 ALL_CONFIG_IDS = set().union(*(p.config_by_id for p in PROJECTS.values()))
 SCOPE_AXES = {"ThisBuild", "Global", "Zero"}
 
-scala_versions = sorted({p.scala for p in PROJECTS.values() if p.scala})
+# The Scalafix migration rules (#2330) compile against scalafix-core, which is Scala 2.13 only: a build-tool module
+# that never enters a user's classpath, so its Scala version is not the one the docs document.
+SCALAFIX_213_PROJECTS = {"scalafixRules", "scalafixTests", "scalafixTests05", "scalafixTests06", "scalafixTests07", "scalafixTests10"}
+scala_versions = sorted({p.scala for p in PROJECTS.values() if p.scala and p.id not in SCALAFIX_213_PROJECTS})
 SCALA = scala_versions[0] if len(scala_versions) == 1 else None
 if SCALA is None:
     fail(MODEL_NAME, 1, f"projects must share one scalaVersion to be documented, found: {', '.join(scala_versions) or 'none'}")
@@ -181,6 +198,33 @@ CROSS_BUILDS = any(set(p.cross) - {p.scala} for p in PROJECTS.values())
 CLAUSE_BREAK = re.compile(r"\.(?!\d)|[;,|()—–:!?]| - |\bbut\b|\bwhile\b|\bwhereas\b", re.I)
 DENIAL = re.compile(r"\b(?:not|no|never|nor|without|cannot|can't|don't|doesn't|isn't|aren't|won't|deferred"
                     r"|unsupported|planned|post-1\.0|after 1\.0)\b", re.I)
+
+
+# A Scala 2.13 caller reads the Scala 3 artifacts through the TASTy reader (#2301): a line that says so may name 2.13,
+# and so may a page whose front matter declares `scala_2_13: tasty-reader`.
+TASTY_READER = re.compile(r"TASTy reader|-Ytasty-reader|for2_13Use3", re.I)
+TASTY_READER_PAGE = re.compile(r"\A---\n(?:(?!---\n).*\n)*?scala_2_13:\s*tasty-reader\s*\n")
+
+
+# The Scalafix migration rules are published as `llm4s-scalafix_2.13` (#2330): a line that names Scalafix may say the
+# rules are Scala 2.13, and that one artifact may carry the suffix. Nothing else may.
+SCALAFIX_LINE = re.compile(r"scalafix", re.I)
+SCALAFIX_ARTIFACT = "llm4s-scalafix_2.13"
+
+
+def scalafix_rules(text, start, version):
+    return re.match(r"2\.13(\.|$)", version) is not None and SCALAFIX_LINE.search(line_at(text, start)[0]) is not None
+
+
+def in_link_target(text, start):
+    """[start] is inside a Markdown link's target, `](scala-2-13)`: a page's path, not a claim."""
+    line, ls = line_at(text, start)
+    return line.rfind("](", 0, start - ls) > line.rfind(")", 0, start - ls)
+
+
+def via_tasty_reader(text, start, version):
+    return re.match(r"2\.13(\.|$)", version) is not None and (
+        TASTY_READER.search(line_at(text, start)[0]) is not None or TASTY_READER_PAGE.match(text) is not None)
 
 
 def denied(text, start, end):
@@ -203,13 +247,16 @@ for p, text in TEXTS.items() if SCALA else ():
             continue                                     # `the Scala 2.13 scala-library` Scala 3 runs on
         parts = m.group(1).split(".")
         agrees = all(x == "x" or (i < len(PARTS) and x == PARTS[i]) for i, x in enumerate(parts))
-        if not agrees and not denied(text, m.start(), m.end()):
+        if (not agrees and not denied(text, m.start(), m.end()) and not via_tasty_reader(text, m.start(), m.group(1))
+                and not scalafix_rules(text, m.start(), m.group(1)) and not in_link_target(text, m.start())):
             fail(rel, line_of(text, m.start()), f"documents Scala {m.group(1)}, but the build is Scala {SCALA}")
     for m in re.finditer(r'\bscalaVersion\s*:=\s*"([^"]+)"', text):
-        if m.group(1) != SCALA and not exempt(line_at(text, m.start())[0]):
+        if (m.group(1) != SCALA and not exempt(line_at(text, m.start())[0])
+                and not via_tasty_reader(text, m.start(), m.group(1))):
             fail(rel, line_of(text, m.start()), f"pins Scala {m.group(1)}, but the build is Scala {SCALA}")
     for m in re.finditer(r"\bllm4s[\w-]*_(\d+(?:\.\d+)?)(?![\w.])", text):
-        if m.group(1) != BINARY and not exempt(line_at(text, m.start())[0]) and not denied(text, m.start(), m.end()):
+        if (m.group(1) != BINARY and m.group(0) != SCALAFIX_ARTIFACT and not exempt(line_at(text, m.start())[0])
+                and not denied(text, m.start(), m.end())):
             fail(rel, line_of(text, m.start()), f"documents a `_{m.group(1)}` artifact, but the build publishes `_{BINARY}`")
     if not CROSS_BUILDS:
         for m in re.finditer(r"\bcrossScalaVersions\b", text):
@@ -228,7 +275,7 @@ if not ci_jdks:
     fail(CI_WORKFLOW, 1, "no literal java-version or `java: [..]` matrix found; cannot establish the JDK CI runs")
 FLOOR = min(ci_jdks) if ci_jdks else None
 RUNS = ", ".join(str(j) for j in sorted(ci_jdks))
-JDK_RE = re.compile(r"(?:(?P<req>\brequires?\s+)|(?<![\w./-]))(?:OpenJDK|JDK|JRE|Java)[ -]?(?P<n>\d{1,2})(?![\d\w]|\.\d)"
+JDK_RE = re.compile(r"(?:(?P<req>\brequires?\s+)|(?<![\w./-]))(?:OpenJDK|JDK|JRE|Java)(?:[ -]|\s\()?(?P<n>\d{1,2})(?![\d\w]|\.\d)"
                     r"(?P<floor>\+|\s+or\s+(?:newer|later|above|higher))?", re.I)
 for p, text in TEXTS.items() if ci_jdks else ():
     for m in JDK_RE.finditer(text):
@@ -239,6 +286,49 @@ for p, text in TEXTS.items() if ci_jdks else ():
             fail(p.as_posix(), line, f"gives JDK {n} as the minimum, but the oldest JDK CI runs is {FLOOR}")
         elif n not in ci_jdks:
             fail(p.as_posix(), line, f"documents JDK {n}, but CI runs JDK {RUNS}")
+
+
+def option_value(options, names):
+    """The value of the last of `names` in `options`, given as `-name value`, `-name:value` or `-name=value`."""
+    found = None
+    for i, opt in enumerate(options):
+        for name in names:
+            if opt == name and i + 1 < len(options):
+                found = options[i + 1]
+            elif opt.startswith((name + ":", name + "=")):
+                found = opt[len(name) + 1:]
+    return found
+
+
+def has_sources(base, suffix):
+    root = pathlib.Path(base) / "src"
+    return root.is_dir() and any(f.is_file() for f in root.rglob("*" + suffix))
+
+
+for proj in sorted(PROJECTS.values(), key=lambda q: q.id) if FLOOR else ():
+    if has_sources(proj.base, ".scala") or has_sources(proj.base, ".java"):
+        level = option_value(proj.scalac, ("-java-output-version", "-release", "--release"))
+        if level != str(FLOOR):
+            fail(MODEL_NAME, 1, f"project `{proj.id}` compiles Scala for JDK {level or 'the compiler default'} "
+                                f"(`-java-output-version`), but the documented minimum is JDK {FLOOR}")
+    if has_sources(proj.base, ".java"):
+        level = option_value(proj.javac, ("--release", "-release"))
+        if level != str(FLOOR):
+            fail(MODEL_NAME, 1, f"project `{proj.id}` compiles Java for JDK {level or 'the building JDK'} "
+                                f"(`javac --release`), but the documented minimum is JDK {FLOOR}")
+
+GRADLE_TARGETS = re.compile(r"\brelease\.set\(\s*(\d+)\s*\)|\brelease\s*=\s*(\d+)\b|JvmTarget\.JVM_(\d+)\b"
+                            r"|\bjvmToolchain\(\s*(\d+)\s*\)|JavaLanguageVersion\.of\(\s*(\d+)\s*\)"
+                            r"|JavaVersion\.VERSION_(\d+)\b")
+for gradle in sorted(pathlib.Path("modules").rglob("*.gradle.kts")) if FLOOR else ():
+    if {"build", ".gradle"} & set(gradle.parts):
+        continue
+    text = gradle.read_text(encoding="utf-8")
+    for m in GRADLE_TARGETS.finditer(text):
+        n = int(next(g for g in m.groups() if g))
+        if n != FLOOR and not exempt(line_at(text, m.start())[0]):
+            fail(gradle.as_posix(), line_of(text, m.start()),
+                 f"targets JDK {n} (`{m.group(0)}`), but the documented minimum is JDK {FLOOR}")
 
 # ---------------------------------------------------------------- 3. modules
 claude = read("CLAUDE.md")
@@ -503,6 +593,6 @@ if errors:
           f"build is regenerated by running this script without --model. A line that describes the past may be "
           f"marked `doc-support: ignore`.", file=sys.stderr)
     sys.exit(1)
-print(f"Support matrix verified: Scala {SCALA}, JDK {RUNS} (floor {FLOOR}), {len(doc_paths)} documented modules, "
+print(f"Support matrix verified: Scala {SCALA}, JDK {RUNS} (floor {FLOOR}, also the bytecode level), {len(doc_paths)} documented modules, "
       f"{len(PROJECTS)} projects, {len(ALIASES)} aliases, {len(COMMANDS)} commands and {len(ALL_KEYS)} keys known.")
 PYEOF

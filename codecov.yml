@@ -1,5 +1,6 @@
 ignore:
   - "modules/benchmarks/**"
+  - "modules/benchmarks-comparative/**"
 
 coverage:
   status:
@@ -26,15 +27,50 @@ coverage:
 #
 # Only main source code is tracked (not tests or resources).
 # `carryforward: true` keeps the last known coverage for a flag when a CI run does not
-# upload that module (CI runs coverage for the modules listed in ci.yml's coverage job).
+# upload that module (CI runs coverage for the modules listed in the legs of ci.yml's coverage-leg job; each
+# leg uploads the flags of its own modules, and scripts/check-coverage-legs.sh checks each flag's `paths` here).
+# The integration-tests job uploads a second report for the flags of the modules its Docker-tier suites measure
+# (its COVERAGE_MODULES); Codecov merges the uploads of a flag on one commit (#2349).
 flags:
   core:
     paths:
       - modules/core/src/main/scala
     carryforward: true
-  rag:
+  rag-core:
     paths:
-      - modules/rag/src/main/scala
+      - modules/rag-core/src/main/scala
+    carryforward: true
+  rag-loader-api:
+    paths:
+      - modules/rag-loader-api/src/main/scala
+    carryforward: true
+  rag-loader-testkit:
+    paths:
+      - modules/rag-loader-testkit/src/main/scala
+    carryforward: true
+  rag-documents:
+    paths:
+      - modules/rag-documents/src/main/scala
+    carryforward: true
+  rag-s3:
+    paths:
+      - modules/rag-s3/src/main/scala
+    carryforward: true
+  rag-testkit:
+    paths:
+      - modules/rag-testkit/src/main/scala
+    carryforward: true
+  eval:
+    paths:
+      - modules/eval/src/main/scala
+    carryforward: true
+  vectorstore-elasticsearch:
+    paths:
+      - modules/vectorstore-elasticsearch/src/main/scala
+    carryforward: true
+  vectorstore-redis:
+    paths:
+      - modules/vectorstore-redis/src/main/scala
     carryforward: true
   knowledgegraph:
     paths:
@@ -47,6 +83,10 @@ flags:
   memory-postgres:
     paths:
       - modules/memory-postgres/src/main/scala
+    carryforward: true
+  memory-testkit:
+    paths:
+      - modules/memory-testkit/src/main/scala
     carryforward: true
   mcp:
     paths:
@@ -71,6 +111,14 @@ flags:
   llm4s-zio:
     paths:
       - modules/llm4s-zio/src/main/scala
+    carryforward: true
+  llm4s-pekko:
+    paths:
+      - modules/llm4s-pekko/src/main/scala
+    carryforward: true
+  llm4s-ox:
+    paths:
+      - modules/llm4s-ox/src/main/scala
     carryforward: true
   ollama:
     paths:
@@ -99,23 +147,86 @@ flags:
   bedrock:
     paths:
       - modules/providers/bedrock/src/main/scala
+    carryforward: true
+  spiffe:
+    paths:
+      - modules/spiffe/src/main/scala
+    carryforward: true
+  azure-identity:
+    paths:
+      - modules/providers/azure-identity/src/main/scala
+    carryforward: true
   jina:
     paths:
       - modules/providers/jina/src/main/scala
+    carryforward: true
+  jev:
+    paths:
+      - modules/providers/jev/src/main/scala
+    carryforward: true
+  secrets-vault:
+    paths:
+      - modules/secrets-vault/src/main/scala
+    carryforward: true
+  secrets-aws:
+    paths:
+      - modules/secrets-aws/src/main/scala
+    carryforward: true
   cohere:
     paths:
       - modules/providers/cohere/src/main/scala
+    carryforward: true
   watsonx:
     paths:
       - modules/providers/watsonx/src/main/scala
+    carryforward: true
+  perplexity:
+    paths:
+      - modules/providers/perplexity/src/main/scala
+    carryforward: true
+  jlama:
+    paths:
+      - modules/providers/jlama/src/main/scala
     carryforward: true
   provider-testkit:
     paths:
       - modules/provider-testkit/src/main/scala
     carryforward: true
+  schema-derivation:
+    paths:
+      - modules/schema-derivation/src/main/scala
+    carryforward: true
+  schema-iron:
+    paths:
+      - modules/schema-iron/src/main/scala
+    carryforward: true
+  prompt:
+    paths:
+      - modules/prompt/src/main/scala
+    carryforward: true
+  testkit:
+    paths:
+      - modules/testkit/src/main/scala
+    carryforward: true
+  capabilities:
+    paths:
+      - modules/capabilities/src/main/scala
+    carryforward: true
+  doctor:
+    paths:
+      - modules/doctor/src/main/scala
+    carryforward: true
+  repl:
+    paths:
+      - modules/repl/src/main/scala
+    carryforward: true
   knowledgegraph-neo4j:
     paths:
       - modules/knowledgegraph-neo4j/src/main/scala
+    carryforward: true
+  knowledgegraph-postgres:
+    paths:
+      - modules/knowledgegraph-postgres/src/main/scala
     carryforward: true
   observability:
     paths:
@@ -125,21 +236,73 @@ flags:
     paths:
       - modules/observability-prometheus/src/main/scala
     carryforward: true
+  observability-micrometer:
+    paths:
+      - modules/observability-micrometer/src/main/scala
+    carryforward: true
   agent-tools:
     paths:
       - modules/agent-tools/src/main/scala
+    carryforward: true
+  tapir:
+    paths:
+      - modules/tapir/src/main/scala
+    carryforward: true
+  sttp:
+    paths:
+      - modules/sttp/src/main/scala
     carryforward: true
   agent:
     paths:
       - modules/agent/src/main/scala
     carryforward: true
+  agent-testkit:
+    paths:
+      - modules/agent-testkit/src/main/scala
+    carryforward: true
+  agent-checkpoint-sqlite:
+    paths:
+      - modules/agent-checkpoint-sqlite/src/main/scala
+    carryforward: true
+  agent-checkpoint-postgres:
+    paths:
+      - modules/agent-checkpoint-postgres/src/main/scala
+    carryforward: true
+  agent-memory:
+    paths:
+      - modules/agent-memory/src/main/scala
+    carryforward: true
+  agent-a2a:
+    paths:
+      - modules/agent-a2a/src/main/scala
+    carryforward: true
+  agent-agui:
+    paths:
+      - modules/agent-agui/src/main/scala
+    carryforward: true
   java-api:
     paths:
       - modules/java-api/src/main/scala
     carryforward: true
+  java-rag:
+    paths:
+      - modules/java-rag/src/main/scala
+    carryforward: true
+  reactor:
+    paths:
+      - modules/reactor/src/main/scala
+    carryforward: true
+  spring-ai:
+    paths:
+      - modules/spring-ai/src/main/scala
+    carryforward: true
   deploy-service:
     paths:
       - modules/deploy-service/src/main/scala
+    carryforward: true
+  examples-http:
+    paths:
+      - modules/examples-http/src/main/scala
     carryforward: true
   spring-boot-starter:
     paths:

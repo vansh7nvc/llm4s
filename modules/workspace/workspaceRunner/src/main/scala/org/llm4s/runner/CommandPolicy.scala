@@ -26,7 +26,8 @@ import scala.util.{ Try, Using }
  *     options that write a file or run a program; `uniq` takes at most one operand; `hostname` takes none. Options
  *     are matched the way the program parses them, erring towards refusal:
  *     - every argument is scanned, including those after `--`, because an option that takes a value may consume
- *       the `--` itself (`sort -k -- -o out`);
+ *       the `--` itself (`sort -k -- -o out`), and on POSIX a `sort` operand after `--` starting with `-t` is refused,
+ *       since uutils sort reads it as `--field-separator=` (see [[sortSeparatorOperandRefusal]], #1774);
  *     - a short option is refused anywhere in a cluster (`-ro out`), attached value or not;
  *     - a long option is refused under any abbreviation of at least one letter (`--outp`), since GNU programs and
  *       `git` accept an unambiguous prefix, and with or without `=value`.
@@ -57,7 +58,9 @@ import scala.util.{ Try, Using }
  *     with each such character replaced by `_`, it leads outside. An argument holding a NUL character, or on Windows a
  *     `"` (which the argv parser and cmd.exe delete, so `"..\x` opens `..\x`), or, for a built-in run through
  *     `cmd.exe /c`, a character cmd.exe splits the argument at (`a.txt,..\x`, see [[cmdSyntaxRefusal]]), is refused
- *     (`ARGUMENT_NOT_ALLOWED`), and
+ *     (`ARGUMENT_NOT_ALLOWED`). A built-in's argument is also judged by each name cmd.exe may read in it: the parts
+ *     `copy` concatenates at `+` and the part before a `/` that starts a switch ([[cmdNames]], #3052). On Windows a
+ *     string starting with two separators (UNC, `\\?\`) is refused without being looked up. And
  *     a check that fails with an exception refuses the command rather than throwing it. A wildcard in the last
  *     component (`.*`, `.?`) can match the `..` entry, but `dir` only lists that entry and `type` / `findstr` cannot
  *     read a directory, so it is not refused; a wildcard is not allowed in an earlier component.
@@ -157,11 +160,45 @@ private[runner] object CommandPolicy {
     // Follow links met inside the tree (`-L`) or on the command line (`-H`) and change what they point at.
     "chmod" -> Options(short = Set('L', 'H'), long = Set("--dereference")),
     // Sets the host name.
-    "hostname" -> Options(short = Set('F', 'b'), long = Set("--file", "--boot"))
+    "hostname" -> Options(short = Set('F', 'b'), long = Set("--file", "--boot")),
+    // Not on any built-in list, but common additions with WORKSPACE_EXTRA_COMMANDS whose options run a program (#1805).
+    // tar: `--to-command`, `-I` / `--use-compress-program`, `--checkpoint-action=exec=`, `-F` / `--info-script` /
+    // `--new-volume-script`, and the remote-archive helpers `--rsh-command` and `--rmt-command`.
+    "tar" -> Options(
+      short = Set('I', 'F'),
+      long = Set(
+        "--to-command",
+        "--use-compress-program",
+        "--checkpoint-action",
+        "--info-script",
+        "--new-volume-script",
+        "--rsh-command",
+        "--rmt-command"
+      )
+    ),
+    // zip: `-TT` / `--unzip-command` runs the command that tests the archive (`-T` is refused with it).
+    "zip" -> Options(short = Set('T'), long = Set("--unzip-command")),
+    // rsync: `-e` / `--rsh` and `--rsync-path` name the program it starts. `--daemon` starts a server that detaches
+    // and outlives the command, and `--config` / `--dparam` / `-M` set its parameters, some of which run a command
+    // (`pre-xfer exec`, `post-xfer exec`); `-M` / `--remote-option` passes options to the other side (#1845).
+    "rsync" -> Options(
+      short = Set('e', 'M'),
+      long = Set("--rsh", "--rsync-path", "--daemon", "--config", "--dparam", "--remote-option")
+    ),
+    // scp and sftp: `-S` names the ssh program, `-o ProxyCommand=` and a `-F` configuration file run a command, and
+    // `-D` starts a local sftp server program. sftp's `-b` batch file runs sftp commands, whose `!command` runs a
+    // local shell (#1845).
+    "scp"  -> Options(short = Set('S', 'o', 'F', 'D')),
+    "sftp" -> Options(short = Set('S', 'o', 'F', 'D', 'b'))
   )
 
-  /** `find`'s leading options in one cluster (`-HL` on BSD); one with `L` follows every link. */
-  private val FindFollowCluster = "-[HLPEXdsx]*L[HLPEXdsx]*".r
+  /**
+   * `find`'s leading options in one cluster (`-HL` on BSD); one with `L` follows every link. Only flags may stand
+   * before the `L` (after BSD's `-f`, the rest of the cluster is a path), and anything may follow it: `-Lf.` has set
+   * `-L` before `-f` takes `.` as a starting point. No primary of GNU or BSD find starts this way, but a value that
+   * does (`-name -Lx`) is refused too (over-blocking accepted): write it `-name '[-]Lx'`.
+   */
+  private val FindFollowCluster = "(?s)-[HLPEXdsx]*L.*".r
 
   /** Programs whose arguments are not file names, so the path rule is not applied. */
   private val PrintOnly: Set[String] = Set("echo", "pwd", "whoami", "hostname")
@@ -177,6 +214,15 @@ private[runner] object CommandPolicy {
   /** Global options git may be given before the subcommand; everything else (`-c`, `-C`, `--git-dir`, ...) is refused. */
   private val GitGlobalAllowed: Set[String] =
     Set("--version", "--no-pager", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects")
+
+  /**
+   * The options that ask a git subcommand for its help. `--help` first after the subcommand makes git run `git help
+   * <subcommand>`, which starts the manual viewer the repository's configuration names (`man.viewer` with
+   * `man.<tool>.cmd`, run by a shell), and the runner injects no option before it for `ls-files`, `ls-tree` and
+   * `rev-parse`. Each is refused wherever it appears, for every subcommand, so a change to the injected options cannot
+   * reopen the route; `-h` and `--help-all` only print usage, and are refused with it (#3047).
+   */
+  private val GitHelpOptions: Set[String] = Set("--help", "-h", "--help-all")
 
   /** The git subcommands that only read. `branch` only lists (see [[gitBranchRefusal]]). */
   val GitReadSubcommands: Set[String] =
@@ -316,6 +362,9 @@ private[runner] object CommandPolicy {
    * Every check here reads the arguments as UTF-16, so an argument (`ARGUMENT_NOT_ALLOWED`), the working directory
    * below the workspace root (`ARGUMENT_NOT_ALLOWED`; the root itself is the operator's) or an environment value
    * (`ENVIRONMENT_NOT_ALLOWED`) holding such a character is refused, for every program (see [[WindowsBestFit]]).
+   * On a double-byte ANSI host (code pages 932, 936, 950), an argument the JDK puts in quotes is also refused when it
+   * holds a character whose second byte is 0x5C (`\`), which a byte-wise parser reads as escaping the closing quote
+   * (`ARGUMENT_NOT_ALLOWED`, [[WindowsBestFit.quotedTrailByteRefusal]], #1807).
    */
   private def bestFitRefusal(
     program: String,
@@ -330,7 +379,9 @@ private[runner] object CommandPolicy {
     val belowRoot = spelledRoot.filter(workDir.startsWith).fold(workDir.toString)(_.relativize(workDir).toString)
     args.iterator
       .flatMap(arg =>
-        why(arg, WindowsBestFit.isOptionLike(arg)).map(reason => notAllowed(program, arg, s"it holds $reason."))
+        why(arg, WindowsBestFit.isOptionLike(arg))
+          .orElse(WindowsBestFit.quotedTrailByteRefusal(arg, ansiCodePage))
+          .map(reason => notAllowed(program, arg, s"it holds $reason."))
       )
       .nextOption()
       .orElse(
@@ -544,7 +595,7 @@ private[runner] object CommandPolicy {
     }
 
     runtimeForm.orElse(
-      candidates(args, options, switches)
+      candidates(program, args, options, switches, builtin)
         .flatMap { case (arg, candidate) =>
           candidateForm(candidate).map(notAllowed(program, arg, _))
         }
@@ -573,10 +624,16 @@ private[runner] object CommandPolicy {
       case "git"                  => gitRefusal(args)
       case "uniq"                 => uniqRefusal(args)
       case "sort" if isWindows    => windowsSortRefusal(args).orElse(refusedOption(program, args))
+      case "sort"                 => sortSeparatorOperandRefusal(args).orElse(refusedOption(program, args))
       case "findstr" if isWindows => findstrRefusal(args)
       case "hostname"             => hostnameRefusal(args).orElse(refusedOption(program, args))
       case "find"                 => findFollowRefusal(args).orElse(refusedOption(program, args))
-      case _                      => refusedOption(program, args)
+      case "tar" =>
+        tarTraditionalRefusal(args)
+          .orElse(refusedOption(program, args))
+          .orElse(remoteOperandRefusal(program, args, isWindows))
+      case "rsync" => refusedOption(program, args).orElse(remoteOperandRefusal(program, args, isWindows))
+      case _       => refusedOption(program, args)
     }
 
   private def notAllowed(program: String, arg: String, why: String): Refusal =
@@ -606,8 +663,65 @@ private[runner] object CommandPolicy {
       else false
     }
 
+  /**
+   * tar reads a first argument without a leading `-` as a cluster of option letters (`tar xIf prog a.tar`, the
+   * traditional form), so the refused letters are looked for there too (#1805).
+   */
+  private def tarTraditionalRefusal(args: Seq[String]): Option[Refusal] =
+    args.headOption
+      .filter(first => !first.startsWith("-") && first.exists(ProgramOptions("tar").short.contains))
+      .map(notAllowed("tar", _, WritesOrRuns))
+
+  private val ReachesNetwork =
+    "it names a file on another host, which the program reaches through the system's ssh or rsh, outside the " +
+      "workspace. Write a local name with a '/' before its ':' (`./a:b`)."
+
+  /**
+   * An argument `tar` or `rsync` reads as a file on another host (#1845): one with a `:` after a non-empty part that
+   * holds no `/` - `host:path`, `user@host:path`, rsync's `host::module` and `rsync://host/module`, GNU tar's remote
+   * archive `-f host:a.tar` (glued, `-fhost:a.tar`, or traditional, `cf host:a.tar`). Both programs then start the
+   * system's ssh or rsh, which reaches the network and reads the user's ssh configuration. The value of a
+   * `--name=value` option is judged on its own (`--file=host:a.tar`, rsync's `--files-from=host:list`); every other
+   * argument whole, so an option value holding such a `:` is refused too (over-blocking accepted). On Windows a drive
+   * letter (`C:\x`, `--file=C:/x`) is not a host.
+   */
+  private[runner] def remoteOperandRefusal(program: String, args: Seq[String], isWindows: Boolean): Option[Refusal] =
+    args.find(arg => namesRemoteFile(arg, isWindows)).map(notAllowed(program, _, ReachesNetwork))
+
+  private def namesRemoteFile(arg: String, isWindows: Boolean): Boolean = {
+    val candidate =
+      if (arg.startsWith("--") && arg.contains('=')) arg.substring(arg.indexOf('=') + 1)
+      else arg
+    val colon = candidate.indexOf(':')
+    val drive = isWindows && colon == 1 && candidate.charAt(0).isLetter
+    colon > 0 && !candidate.substring(0, colon).contains('/') && !drive
+  }
+
   private def findFollowRefusal(args: Seq[String]): Option[Refusal] =
     args.find(arg => FindFollowCluster.matches(arg)).map(notAllowed("find", _, "it follows every link it meets."))
+
+  private val SeparatorOperand =
+    "after '--' it names a file to GNU sort, but uutils sort (the Rust coreutils of Ubuntu 25.10 and later), in " +
+      "its development line, reads every argument starting with '-t' as '--field-separator=<rest>', even after '--', and opens a file of that " +
+      "name, which is not path-checked. Name the file './-t...' instead."
+
+  /**
+   * An operand after `--` that starts with `-t` (#1774). uutils `sort` (on its main branch, not yet in 0.8.0 or 0.10.0)
+   * rewrites every argument starting with `-t` into
+   * `--field-separator=<rest>` before it parses its options - after `--` too - so `sort -- -tNAME` would open a file
+   * literally named `--field-separator=NAME`, a name the path rule never sees (GNU and BSD sort open `-tNAME`). Every
+   * such argument after the first `--` is refused, even when that `--` is another option's value
+   * (`sort -k -- -t,`, over-blocking accepted): write the file as `./-tNAME`, or put `-t` before the `--`. The other
+   * option-looking operands after `--` need no rule of their own: the refused options (`-o`, `--output`,
+   * `--compress-program`, `--files0-from`) are refused after `--` as before it, and every other operand is path-checked
+   * as the file every sort opens for it ([[sortCandidates]]).
+   */
+  private def sortSeparatorOperandRefusal(args: Seq[String]): Option[Refusal] =
+    args
+      .dropWhile(_ != "--")
+      .drop(1)
+      .find(_.startsWith("-t"))
+      .map(notAllowed("sort", _, SeparatorOperand))
 
   /**
    * Windows `sort.exe` writes its output with `/O[UTPUT] file` and its temporary files with `/T[EMPORARY] dir`;
@@ -712,10 +826,25 @@ private[runner] object CommandPolicy {
    * `uniq` writes its second operand, so it may have at most one. `-f`, `-s` and `-w` (and their long forms) take
    * a value, which is not an operand; after `--`, for `-` alone, and after the first operand (BSD uniq does not
    * permute, so `uniq a.txt -s` writes a file named `-s`), every argument is one.
+   *
+   * A long option takes the next argument only when every option it abbreviates, in any implementation, does: `--c`
+   * is ambiguous to GNU uniq, but BSD uniq, which has no `--check-chars`, reads it as `--count`, so the argument
+   * after it is an operand.
    */
   private def uniqRefusal(args: Seq[String]): Option[Refusal] = {
     val valueShort = Set('f', 's', 'w')
     val valueLong  = Seq("--skip-fields", "--skip-chars", "--check-chars")
+    val flagLong = Seq(
+      "--count",
+      "--repeated",
+      "--all-repeated",
+      "--group",
+      "--ignore-case",
+      "--unique",
+      "--zero-terminated",
+      "--help",
+      "--version"
+    )
 
     @tailrec
     def operands(rest: List[String], afterDashes: Boolean, found: List[String]): List[String] =
@@ -727,7 +856,8 @@ private[runner] object CommandPolicy {
         case "--" :: tail                  => operands(tail, afterDashes = true, found)
         case "-" :: tail                   => operands(tail, afterDashes, "-" :: found)
         case arg :: tail if arg.startsWith("--") =>
-          val takesNext = !arg.contains('=') && valueLong.exists(_.startsWith(arg))
+          val takesNext =
+            !arg.contains('=') && valueLong.exists(_.startsWith(arg)) && !flagLong.exists(_.startsWith(arg))
           operands(if (takesNext) tail.drop(1) else tail, afterDashes, found)
         case arg :: tail if arg.startsWith("-") =>
           val cluster   = arg.drop(1)
@@ -768,6 +898,17 @@ private[runner] object CommandPolicy {
                 GitReadSubcommands.toSeq.sorted.mkString(", ") + "."
             )
           )
+        else if (subArgs.exists(GitHelpOptions.contains))
+          subArgs
+            .find(GitHelpOptions.contains)
+            .map(
+              notAllowed(
+                s"git $subcommand",
+                _,
+                "git's help runs the manual viewer, which the repository's configuration may name (man.viewer, " +
+                  "man.<tool>.cmd); use the documentation outside the workspace (#3047)."
+              )
+            )
         else if (subcommand == "branch") gitBranchRefusal(subArgs)
         else if (subArgs.exists(_.startsWith(":")))
           subArgs
@@ -866,28 +1007,33 @@ private[runner] object CommandPolicy {
 
   /**
    * `git branch` creates, renames, copies or deletes a branch unless it is listing, so only listing options are
-   * allowed, and a name only when `--list` / `-l` makes it a pattern.
+   * allowed, and a name only when `--list` / `-l` makes it a pattern. Whether it is listing is decided as git parses
+   * the arguments: a `--list` or `-l` that a value-taking option consumes (`--format --list name`), or that follows
+   * `--`, is not the option.
    */
   private def gitBranchRefusal(args: Seq[String]): Option[Refusal] = {
-    val listing = args.exists(a => a == "--list" || (a.startsWith("-") && !a.startsWith("--") && a.contains('l')))
 
-    /** The first argument that is neither a listing option, an option's value, nor a `--list` pattern. */
+    /** The first argument that is neither a listing option nor an option's value; a name, unless `listing`. */
     @tailrec
-    def firstRefused(rest: List[String]): Option[String] =
+    def firstRefused(rest: List[String], listing: Boolean, name: Option[String], literal: Boolean): Option[String] =
       rest match {
-        case Nil          => None
-        case "--" :: tail => firstRefused(tail)
+        case Nil                    => if (listing) None else name
+        case arg :: tail if literal => firstRefused(tail, listing, name.orElse(Some(arg)), literal)
+        case "--" :: tail           => firstRefused(tail, listing, name, literal = true)
         case arg :: tail if arg.startsWith("--") =>
-          val name = arg.takeWhile(_ != '=')
-          if (!GitBranchLong.contains(name)) Some(arg)
-          else if (!arg.contains('=') && GitBranchValueLong.contains(name)) firstRefused(tail.drop(1))
-          else firstRefused(tail)
+          val option = arg.takeWhile(_ != '=')
+          if (!GitBranchLong.contains(option)) Some(arg)
+          else if (!arg.contains('=') && GitBranchValueLong.contains(option))
+            firstRefused(tail.drop(1), listing, name, literal)
+          else firstRefused(tail, listing || option == "--list", name, literal)
         case arg :: tail if arg.startsWith("-") && arg.length > 1 =>
-          if (arg.drop(1).forall(GitBranchShort.contains)) firstRefused(tail) else Some(arg)
-        case arg :: tail => if (listing) firstRefused(tail) else Some(arg)
+          if (arg.drop(1).forall(GitBranchShort.contains))
+            firstRefused(tail, listing || arg.contains('l'), name, literal)
+          else Some(arg)
+        case arg :: tail => firstRefused(tail, listing, name.orElse(Some(arg)), literal)
       }
 
-    firstRefused(args.toList)
+    firstRefused(args.toList, listing = false, name = None, literal = false)
       .map(
         notAllowed(
           "git branch",
@@ -980,7 +1126,8 @@ private[runner] object CommandPolicy {
     else {
       val budget   = new Budget(MaxPathSteps)
       val switches = isWindows && WindowsSwitchPrograms.contains(program)
-      indexedCandidates(args, ProgramOptions.getOrElse(program, Options()), switches)
+      val builtin  = isWindows && WindowsBuiltins.contains(program)
+      indexedCandidates(program, args, ProgramOptions.getOrElse(program, Options()), switches, builtin)
         .map { case (_, arg, candidate) => arg -> namesGitMetadata(base, candidate, realRoot, budget) }
         .collectFirst {
           case (_, Left(_))       => tooCostly(program)
@@ -1066,7 +1213,8 @@ private[runner] object CommandPolicy {
       val options  = ProgramOptions.getOrElse(program, Options())
       val switches = isWindows && WindowsSwitchPrograms.contains(program)
       val strings =
-        if (program == "sort" && !isWindows) sortCandidates(args) else indexedCandidates(args, options, switches)
+        if (program == "sort" && !isWindows) sortCandidates(args)
+        else indexedCandidates(program, args, options, switches, isWindows && WindowsBuiltins.contains(program))
       // An operand that names a link itself is judged by the directory holding it, not by where the link leads.
       val links: Set[Int] =
         if (isWindows) Set.empty
@@ -1075,7 +1223,8 @@ private[runner] object CommandPolicy {
         .collect { case (i, arg, candidate) if !links.contains(i) => (arg, candidate) }
         .map { case (arg, candidate) =>
           val judged =
-            verdict(workDir, candidate, realRoot, budget)
+            (if (isWindows && isUncForm(candidate)) Some(Outside) else None)
+              .orElse(verdict(workDir, candidate, realRoot, budget))
               .orElse(unparseableVerdict(workDir, candidate, isWindows, realRoot, budget))
               .orElse(
                 if (isWindows) msysDrivePath(candidate).flatMap(verdict(workDir, _, realRoot, budget)) else None
@@ -1089,6 +1238,17 @@ private[runner] object CommandPolicy {
         .orElse(if (program == "cp") cpDestinationRefusal(args, isWindows, workDir, realRoot, budget) else None)
         .orElse(sequenceRefusal(program, args, isWindows, workDir, budget))
     }
+
+  /**
+   * On Windows, a string starting with two separators (`\\server\share\x`, `//server/share/x`, `\\?\C:\x`,
+   * `\\.\C:\x`): a UNC path on another machine, or a name in the device namespace. It is outside the workspace,
+   * and the path rule refuses it without looking it up, so checking a command never makes the runner connect to a
+   * host the argument names (#3052).
+   */
+  private def isUncForm(candidate: String): Boolean = {
+    def separator(c: Char) = c == '\\' || c == '/'
+    candidate.length >= 2 && separator(candidate.charAt(0)) && separator(candidate.charAt(1))
+  }
 
   /**
    * The strings in `args` that the program might open as a path, each with the argument it came from.
@@ -1107,21 +1267,32 @@ private[runner] object CommandPolicy {
    * No argument is exempt here: an option's value given as the next argument is a plain argument, whatever the
    * option. POSIX `sort`, whose `-t` value is a separator, is parsed instead by [[sortCandidates]] (#1763).
    */
-  private def candidates(args: Seq[String], options: Options, switches: Boolean): Iterator[(String, String)] =
-    indexedCandidates(args, options, switches).map { case (_, arg, candidate) => (arg, candidate) }
+  private def candidates(
+    program: String,
+    args: Seq[String],
+    options: Options,
+    switches: Boolean,
+    builtin: Boolean
+  ): Iterator[(String, String)] =
+    indexedCandidates(program, args, options, switches, builtin).map { case (_, arg, candidate) => (arg, candidate) }
 
   /** [[candidates]], each with the index in `args` of the argument it came from. */
   private def indexedCandidates(
+    program: String,
     args: Seq[String],
     options: Options,
-    switches: Boolean
+    switches: Boolean,
+    builtin: Boolean
   ): Iterator[(Int, String, String)] = {
     // In `/G:file` the `G:` names the switch, so the first tail `G:file` is not a path on drive G: (`file`, the
-    // next-but-one tail, is checked; so is `D:file` in `/G:D:file`).
+    // next-but-one tail, is checked; so is `D:file` in `/G:D:file`). For a validated native findstr switch,
+    // flags may precede that letter: `/IC:file` must not contribute the artificial drive path `C:file` either.
     def plain(arg: String): Iterator[String] =
-      if (switches && arg.length > 1 && arg.startsWith("/"))
-        tails(arg).filterNot(tail => tail.length == arg.length - 1 && SwitchWithValue.matches(tail))
-      else Iterator.single(arg)
+      if (switches && arg.length > 1 && arg.startsWith("/")) {
+        val valueSwitchIndex =
+          if (program == "findstr" && isNativeFindstrSwitch(arg)) arg.indexOf(':') - 1 else 1
+        tails(arg).filterNot(tail => tail.length == arg.length - valueSwitchIndex && SwitchWithValue.matches(tail))
+      } else Iterator.single(arg)
     def textLong(name: String): Boolean = name.length > 3 && options.textLong.exists(_.startsWith(name))
 
     @tailrec
@@ -1148,8 +1319,27 @@ private[runner] object CommandPolicy {
       }
 
     loop(args.toList.zipWithIndex, afterDashes = false, Nil).iterator.flatMap { case (i, arg, all) =>
-      all().map(candidate => (i, arg, candidate))
+      val strings = if (builtin) all().flatMap(c => Iterator.single(c) ++ cmdNames(c)) else all()
+      strings.map(candidate => (i, arg, candidate))
     }
+  }
+
+  /**
+   * The other names cmd.exe may read in a built-in's argument `arg`, besides `arg` itself (#3052). `copy` splits a
+   * source at `+` and concatenates the parts (`copy a.txt+\Windows\win.ini out.txt` reads `\Windows\win.ini`), so
+   * every part between `+` signs is a name; this is applied to every built-in, which refuses only a part that leads
+   * outside. A built-in also reads an unquoted `/` inside an argument as the start of a switch (`dir ../w` lists `..`
+   * wide), so the part before an argument's (or a part's) first `/`, when it is not at the start, is a name too.
+   */
+  private[runner] def cmdNames(arg: String): Seq[String] = {
+    val parts = arg +: arg.split('+').toSeq.filter(_.nonEmpty)
+    parts
+      .flatMap { part =>
+        val slash = part.indexOf('/')
+        if (slash > 0) Seq(part, part.substring(0, slash)) else Seq(part)
+      }
+      .distinct
+      .filterNot(_ == arg)
   }
 
   /**

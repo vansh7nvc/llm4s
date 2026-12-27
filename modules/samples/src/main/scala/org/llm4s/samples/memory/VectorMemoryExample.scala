@@ -20,6 +20,8 @@ import java.nio.file.{ Files, Path }
  * In production, wire LLMEmbeddingService using Llm4sConfig + EmbeddingClient.from(...)
  *
  * Run with: sbt "samples/runMain org.llm4s.samples.memory.VectorMemoryExample"
+ *
+ * @needs none
  */
 object VectorMemoryExample {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -308,9 +310,8 @@ object VectorMemoryExample {
         |To use real embeddings in production:
         |
         |  // 1. Configure embeddings provider and model in application.conf / reference.conf:
-        |  //    llm4s.embeddings.provider = "openai"        # or "voyage"
+        |  //    llm4s.embeddings.model = "openai/text-embedding-3-small"   # or "voyage/voyage-3"
         |  //    llm4s.embeddings.openai.baseUrl = "https://api.openai.com/v1"
-        |  //    llm4s.embeddings.openai.model   = "text-embedding-3-small"
         |  //
         |  // 2. Load typed config and wire the client + service explicitly:
         |  //
@@ -320,7 +321,7 @@ object VectorMemoryExample {
         |  //
         |  //  val result = for {
         |  //    (providerName, providerCfg) <- Llm4sConfig.embeddings()
-        |  //    client                      <- EmbeddingClient.from(providerName, providerCfg)
+        |  //    client                      <- EmbeddingClient.from(providerCfg)
         |  //    textModelSettings           <- Llm4sConfig.textEmbeddingModel()
         |  //    modelConfig = EmbeddingModelConfig(
         |  //                     name = textModelSettings.modelName,

@@ -1,5 +1,6 @@
 package org.llm4s.speech.tts
 
+import org.llm4s.security.Secret
 import org.llm4s.error.ValidationError
 import org.llm4s.speech.{ AudioFormat, StubHttpClient }
 import org.llm4s.speech.config.TTSConfig
@@ -13,7 +14,7 @@ class AzureTTSClientSpec extends AnyFlatSpec with Matchers {
     "azure",
     "en-US-JennyNeural",
     "en-US-JennyNeural",
-    "azure-key",
+    Secret("azure-key"),
     "https://westus.tts.speech.microsoft.com",
     Some("westus")
   )
@@ -88,6 +89,24 @@ class AzureTTSClientSpec extends AnyFlatSpec with Matchers {
     new AzureTTSClient(cfg, http).synthesize("Hi", TTSOptions(voice = Some("custom")))
 
     http.only.text should include("xml:lang='en-US'")
+  }
+
+  it should "take the locale of a voice whose language has three letters (#3649)" in {
+    val http   = new StubHttpClient(body = Array[Byte](1))
+    val client = new AzureTTSClient(cfg, http)
+
+    Seq("fil-PH-AngeloNeural", "yue-CN-XiaoMinNeural", "custom", "en-US-JennyNeural").foreach(voice =>
+      client.synthesize("Hi", TTSOptions(voice = Some(voice)))
+    )
+    client.synthesize("Hi", TTSOptions(voice = Some("fil-PH-AngeloNeural"), language = Some("en-PH")))
+
+    http.requests.map(r => "xml:lang='([^']*)'".r.findFirstMatchIn(r.text).map(_.group(1))) shouldBe Seq(
+      Some("fil-PH"),
+      Some("yue-CN"),
+      Some("en-US"),
+      Some("en-US"),
+      Some("en-PH")
+    )
   }
 
   it should "reject blank text without sending a request" in {

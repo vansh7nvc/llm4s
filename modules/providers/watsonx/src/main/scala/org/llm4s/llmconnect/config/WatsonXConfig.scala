@@ -1,9 +1,11 @@
 package org.llm4s.llmconnect.config
 
 import org.llm4s.error.ConfigurationError
-import org.llm4s.types.ProviderModelTypes.ProviderId
+import org.llm4s.http.HttpNetworkSettings
+import org.llm4s.llmconnect.auth.ApiKeyProvider
+import org.llm4s.security.Secret
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ModelName, ProviderId }
 import org.llm4s.types.Result
-import org.llm4s.util.Redaction
 
 /**
  * Configuration for IBM watsonx.ai.
@@ -16,49 +18,67 @@ import org.llm4s.util.Redaction
  * @param apiKey        IBM Cloud API key exchanged for IAM bearer tokens; redacted in `toString`.
  * @param projectId     watsonx project ID; may be empty only when `spaceId` is set.
  * @param spaceId       Optional watsonx deployment space ID, used in place of the project (never together with it).
- * @param model         Model identifier, e.g. `"ibm/granite-13b-instruct-v2"`.
+ * @param model         Model identifier, e.g. `"ibm/granite-4-h-small"`.
  * @param baseUrl       watsonx.ai ML API base URL, e.g. `"https://us-south.ml.cloud.ibm.com"`.
- * @param apiVersion    watsonx API version date, e.g. `"2024-05-31"`.
+ * @param apiVersion    watsonx API version date sent as the `version` query parameter, e.g. `"2026-09-25"`.
  * @param iamUrl        IBM Cloud IAM token endpoint.
  * @param contextWindow Model's total token capacity (prompt + completion combined).
  * @param reserveCompletion Tokens held back from prompt history for the completion.
  * @param timeouts      how long a request and a stream may take: the section's `timeouts` block. An absent
  *                      value keeps the client's own default ([[ProviderTimeouts]]).
+ * @param apiKeyProvider asked for the API key on every request instead of exchanging `apiKey`, so a rotated key
+ *                      is exchanged for a new IAM token without rebuilding the client (#2477): a section's
+ *                      `apiKeyFile` sets one.
  */
 final case class WatsonXConfig(
-  apiKey: String,
+  apiKey: Secret,
   projectId: String,
   spaceId: Option[String],
-  model: String,
-  baseUrl: String,
+  model: ModelName,
+  baseUrl: BaseUrl,
   apiVersion: String,
   iamUrl: String,
   contextWindow: Int,
   reserveCompletion: Int,
-  override val timeouts: ProviderTimeouts = ProviderTimeouts.default
+  override val timeouts: ProviderTimeouts = ProviderTimeouts.default,
+  override val network: HttpNetworkSettings = HttpNetworkSettings.default,
+  override val apiKeyProvider: Option[ApiKeyProvider] = None
 ) extends ProviderConfig:
-  override val providerId: ProviderId                                  = ProviderId("watsonx")
-  override def endpointUrl: Option[String]                             = Some(baseUrl)
-  override def withModel(model: String): WatsonXConfig                 = copy(model = model)
-  override def withTimeouts(timeouts: ProviderTimeouts): WatsonXConfig = copy(timeouts = timeouts)
+  override val providerId: ProviderId                                   = ProviderId("watsonx")
+  override def endpointUrl: Option[BaseUrl]                             = Some(baseUrl)
+  override def withModel(model: ModelName): WatsonXConfig               = copy(model = model)
+  override def withTimeouts(timeouts: ProviderTimeouts): WatsonXConfig  = copy(timeouts = timeouts)
+  override def withNetwork(network: HttpNetworkSettings): WatsonXConfig = copy(network = network)
+  override def withApiKeyProvider(provider: ApiKeyProvider): Result[WatsonXConfig] = Right(
+    copy(apiKeyProvider = Some(provider))
+  )
+  def withApiKeyProvider(provider: Option[ApiKeyProvider]): WatsonXConfig = copy(apiKeyProvider = provider)
   override def toString: String =
-    s"WatsonXConfig(apiKey=${Redaction.secret(apiKey)}, projectId=$projectId, spaceId=$spaceId, model=$model, " +
+    s"WatsonXConfig(apiKey=$apiKey, projectId=$projectId, spaceId=$spaceId, model=$model, " +
       s"baseUrl=$baseUrl, apiVersion=$apiVersion, iamUrl=$iamUrl, contextWindow=$contextWindow, " +
-      s"reserveCompletion=$reserveCompletion, timeouts=$timeouts)"
+      s"reserveCompletion=$reserveCompletion, timeouts=$timeouts${apiKeyProvider.fold("")(p => s", apiKeyProvider=$p")})"
 
 object WatsonXConfig:
-  val DEFAULT_BASE_URL: String    = "https://us-south.ml.cloud.ibm.com"
-  val DEFAULT_API_VERSION: String = "2024-05-31"
-  val DEFAULT_IAM_URL: String     = "https://iam.cloud.ibm.com/identity/token"
+  val DEFAULT_BASE_URL: BaseUrl = BaseUrl("https://us-south.ml.cloud.ibm.com")
+
+  /**
+   * The `version` date sent when a section sets no `apiVersion`: the one IBM's Python SDK, `ibm-watsonx-ai`
+   * 1.8.0, sends (its `utils/API_VERSION_PARAM` file). watsonx.ai serves the API as of that date, so a date from
+   * before the chat API and tool calling existed asks for an older API than this client speaks. Override it
+   * with the section's `apiVersion`.
+   */
+  val DEFAULT_API_VERSION: String = "2026-09-25"
+
+  val DEFAULT_IAM_URL: String = "https://iam.cloud.ibm.com/identity/token"
 
   private val DefaultContextWindow     = 8192
   private val DefaultReserveCompletion = 4096
 
-  private def watsonxFallback(modelName: String): (Int, Int) =
-    modelName match
-      case name if name.contains("mistral-large") => (32768, DefaultReserveCompletion)
-      case name if name.contains("llama-2")       => (4096, DefaultReserveCompletion)
-      case _                                      => (DefaultContextWindow, DefaultReserveCompletion)
+  private def watsonxFallback(modelName: ModelName): ContextLimits =
+    modelName.asString match
+      case name if name.contains("mistral-large") => ContextLimits(32768, DefaultReserveCompletion)
+      case name if name.contains("llama-2")       => ContextLimits(4096, DefaultReserveCompletion)
+      case _                                      => ContextLimits(DefaultContextWindow, DefaultReserveCompletion)
 
   private val LocalHosts = Set("localhost", "127.0.0.1", "::1", "[::1]")
 
@@ -84,18 +104,18 @@ object WatsonXConfig:
    * `::1`), neither a `projectId` nor a `spaceId`, or both, is a `ConfigurationError`.
    */
   def fromValues(
-    modelName: String,
-    apiKey: String,
+    modelName: ModelName,
+    apiKey: Secret,
     projectId: Option[String],
     spaceId: Option[String] = None,
-    baseUrl: String = DEFAULT_BASE_URL,
+    baseUrl: BaseUrl = DEFAULT_BASE_URL,
     apiVersion: String = DEFAULT_API_VERSION,
     iamUrl: String = DEFAULT_IAM_URL
   )(using resolver: ContextWindowResolver): Result[WatsonXConfig] =
     // A trailing slash would put `//` in every endpoint (`$baseUrl/ml/v1/...`); stray whitespace
     // would make the URL unparseable.
-    val key     = apiKey.trim
-    val base    = baseUrl.trim.replaceAll("/+$", "")
+    val key     = apiKey.reveal.trim
+    val base    = baseUrl.asUrl.trim.replaceAll("/+$", "")
     val version = apiVersion.trim
     val iam     = iamUrl.trim
     val project = projectId.map(_.trim).filter(_.nonEmpty)
@@ -118,19 +138,19 @@ object WatsonXConfig:
         ConfigurationError("watsonx needs a projectId or a spaceId", List("projectId", "spaceId"))
       )
     yield
-      val (cw, rc) = resolver.resolve(
-        lookupProviders = Seq("watsonx"),
+      val ContextLimits(cw, rc) = resolver.resolve(
+        lookupProviders = Seq(ProviderId("watsonx")),
         modelName = modelName,
         defaultContextWindow = DefaultContextWindow,
         defaultReserve = DefaultReserveCompletion,
         fallbackResolver = watsonxFallback
       )
       WatsonXConfig(
-        apiKey = key,
+        apiKey = Secret(key),
         projectId = project.getOrElse(""),
         spaceId = space,
         model = modelName,
-        baseUrl = base,
+        baseUrl = BaseUrl(base),
         apiVersion = version,
         iamUrl = iam,
         contextWindow = cw,

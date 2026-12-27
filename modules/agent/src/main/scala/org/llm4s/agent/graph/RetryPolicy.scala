@@ -1,5 +1,6 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.annotation.Experimental
 import org.llm4s.error.{ CancelledError, LLMError, ValidationError }
 import org.llm4s.types.Result
 
@@ -28,6 +29,7 @@ import scala.concurrent.duration.*
  * @param maxBackoff the longest wait
  * @param retryOn whether an error is worth another attempt
  */
+@Experimental
 final case class RetryPolicy private (
   maxAttempts: Int,
   initialBackoff: FiniteDuration,
@@ -54,14 +56,14 @@ final case class RetryPolicy private (
   private[graph] def retries(error: LLMError, failedAttempts: Int): Boolean =
     failedAttempts < maxAttempts && !error.isInstanceOf[CancelledError] && retryOn(error)
 
+@Experimental
 object RetryPolicy:
 
   /**
-   * Retry what the library's one retry rule retries, so a node and an LLM call agree about an error: a recoverable
-   * error, except a client-error response and an optimistic-lock failure. See
-   * `org.llm4s.reliability.RetryPolicy.isRetryable`.
+   * Retry what the library's one retry rule retries, so a node and an LLM call agree about an error: an error
+   * that is `isRetryable` (`org.llm4s.error.LLMError.isRetryable`).
    */
-  val transientOnly: LLMError => Boolean = error => org.llm4s.reliability.RetryPolicy.isTransient(error)
+  val transientOnly: LLMError => Boolean = _.isRetryable
 
   private def problems(
     maxAttempts: Int,

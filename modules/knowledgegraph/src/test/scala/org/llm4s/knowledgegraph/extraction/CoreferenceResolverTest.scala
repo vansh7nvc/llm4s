@@ -1,20 +1,20 @@
 package org.llm4s.knowledgegraph.extraction
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalamock.scalatest.MockFactory
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.Completion
 import org.llm4s.error.ProcessingError
+import java.time.Instant
 
 class CoreferenceResolverTest extends AnyFunSuite with Matchers with MockFactory {
 
   private def makeCompletion(content: String): Completion = Completion(
     id = "test-id",
-    content = content,
-    model = "test-model",
-    toolCalls = Nil,
-    created = 1234567890L,
+    model = ModelName("test-model"),
+    created = Instant.ofEpochSecond(1234567890L),
     message = org.llm4s.llmconnect.model.AssistantMessage(Some(content), Nil),
     usage = None
   )
@@ -66,13 +66,11 @@ class CoreferenceResolverTest extends AnyFunSuite with Matchers with MockFactory
     result.left.toOption.get shouldBe a[ProcessingError]
   }
 
-  test("CoreferenceResolver should handle empty text") {
+  test("CoreferenceResolver returns empty text without calling the model") {
     val llmClient = mock[LLMClient]
     val resolver  = new CoreferenceResolver(llmClient)
 
-    (llmClient.complete _)
-      .expects(*, *)
-      .returning(Right(makeCompletion("")))
+    (llmClient.complete _).expects(*, *).never()
 
     val result = resolver.resolve("")
 

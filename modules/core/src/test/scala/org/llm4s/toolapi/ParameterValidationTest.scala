@@ -11,14 +11,14 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
   case class TestResult(message: String)
   implicit val testResultRW: ReadWriter[TestResult] = macroRW[TestResult]
 
-  def createTestTool(name: String = "test_tool"): Result[ToolFunction[Map[String, Any], TestResult]] = {
+  def createTestTool(name: String = "test_tool"): Result[ToolFunction[TestResult]] = {
     val schema = Schema
       .`object`[Map[String, Any]]("Test parameters")
       .withProperty(Schema.property("requiredString", Schema.string("A required string parameter")))
       .withProperty(Schema.property("requiredNumber", Schema.number("A required number parameter")))
       .withProperty(Schema.property("optionalBool", Schema.boolean("An optional boolean parameter")))
 
-    ToolBuilder[Map[String, Any], TestResult](
+    ToolBuilder[TestResult](
       name,
       "Test tool for parameter validation",
       schema
@@ -28,7 +28,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
         num <- extractor.getDouble("requiredNumber")
         bool = extractor.getBoolean("optionalBool").toOption
       } yield TestResult(s"Got string: $str, number: $num, bool: $bool")
-    }.buildSafe()
+    }.build()
   }
 
   "ToolFunction" should "provide clear error message for null arguments" in {
@@ -38,7 +38,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
         val result = tool.execute(ujson.Null)
         (result should be).a(Symbol("left"))
         val error   = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
-        val message = error.getFormattedMessage
+        val message = error.formatted
         message should include("inventory_tool")
         message should include("null arguments")
         message should include("expected an object")
@@ -58,7 +58,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
         )
         (result should be).a(Symbol("left"))
         val error   = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
-        val message = error.getMessage
+        val message = error.message
         message should include("requiredNumber")
         message should include("missing")
         message should include("available:")
@@ -79,7 +79,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
         )
         (result should be).a(Symbol("left"))
         val error   = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
-        val message = error.getMessage
+        val message = error.message
         // Should report the first error encountered
         message should include("has wrong type")
         message should (include("expected string").or(include("expected number")))
@@ -99,7 +99,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
         )
         (result should be).a(Symbol("left"))
         val error   = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
-        val message = error.getMessage
+        val message = error.message
         message should include("requiredString")
         message should include("null")
         message should include("required but value was null")
@@ -118,7 +118,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
     val result = extractor.getString("user.name") // Trying to access .name on a string
 
     (result should be).a(Symbol("left"))
-    val error = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
+    val error = result.left.map(_.message).fold(identity, v => fail(s"Expected Left but got Right: $v"))
 
     error should include("cannot access parameter")
     error should include("name")
@@ -140,7 +140,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
     val result = extractor.getString("user.username") // username doesn't exist
 
     (result should be).a(Symbol("left"))
-    val error = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
+    val error = result.left.map(_.message).fold(identity, v => fail(s"Expected Left but got Right: $v"))
 
     error should include("username")
     error should include("missing")
@@ -166,7 +166,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
     val result = extractor.getString("country") // country doesn't exist at root
 
     (result should be).a(Symbol("left"))
-    val error = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
+    val error = result.left.map(_.message).fold(identity, v => fail(s"Expected Left but got Right: $v"))
 
     error should include("country")
     error should include("missing")
@@ -188,7 +188,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
     val result = extractor.getString("user.name")
 
     (result should be).a(Symbol("left"))
-    val error = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
+    val error = result.left.map(_.message).fold(identity, v => fail(s"Expected Left but got Right: $v"))
 
     error should include("cannot access parameter")
     error should include("name")
@@ -214,7 +214,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
     // Test missing parameter at different nesting levels
     val result1 = extractor.getString("user.profile.settings.language")
     (result1 should be).a(Symbol("left"))
-    val error1 = result1.fold(identity, v => fail(s"Expected Left but got Right: $v"))
+    val error1 = result1.left.map(_.message).fold(identity, v => fail(s"Expected Left but got Right: $v"))
     error1 should include("available:")
     error1 should include("theme")
     error1 should include("notifications")
@@ -222,7 +222,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
 
     val result2 = extractor.getString("user.profile.email")
     (result2 should be).a(Symbol("left"))
-    val error2 = result2.fold(identity, v => fail(s"Expected Left but got Right: $v"))
+    val error2 = result2.left.map(_.message).fold(identity, v => fail(s"Expected Left but got Right: $v"))
     error2 should include("available:")
     error2 should include("firstName")
     error2 should include("lastName")
@@ -256,13 +256,13 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
         )
       )
 
-    ToolBuilder[Map[String, Any], TestResult](
+    ToolBuilder[TestResult](
       "complex_tool",
       "Tool with nested parameters",
       schema
     ).withHandler { extractor =>
       extractor.getString("user.profile.settings.theme").map(theme => TestResult(s"Theme: $theme"))
-    }.buildSafe()
+    }.build()
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         tool => {
@@ -278,7 +278,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
           )
           (result should be).a(Symbol("left"))
           val error   = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
-          val message = error.getMessage
+          val message = error.message
           message should include("settings")
           message should include("missing")
           message should include("user.profile.settings")
@@ -296,7 +296,7 @@ class ParameterValidationTest extends AnyFlatSpec with Matchers {
       )
     )
 
-    val message = error.getFormattedMessage
+    val message = error.formatted
 
     message should include("Tool call 'test_tool' has parameter issues:")
     message should include("- required parameter 'name' (type: string) is missing")

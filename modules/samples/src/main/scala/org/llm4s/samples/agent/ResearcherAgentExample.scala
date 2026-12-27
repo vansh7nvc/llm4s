@@ -32,6 +32,8 @@ import pureconfig.ConfigSource
  * export BRAVE_SEARCH_API_KEY=your-brave-api-key
  * sbt "samples/runMain org.llm4s.samples.agent.ResearcherAgentExample"
  * }}}
+ *
+ * @needs api-key `BRAVE_SEARCH_API_KEY` for Brave Search, and a configured provider
  */
 
 object ResearcherAgentExample {
@@ -75,14 +77,16 @@ object ResearcherAgentExample {
         val tools = createResearchTools(braveConfig)
         logger.info("✓ Research tools initialized: {}", tools.map(_.name).mkString(", "))
 
-        val registry = new ToolRegistry(tools)
-
         // Execute research workflow
-        Agent
-          .builder("researcher", client)
-          .withTools(registry)
-          .withSystemPrompt(createResearchSystemPrompt())
-          .build() match {
+        ToolRegistry
+          .of(tools)
+          .flatMap { registry =>
+            Agent
+              .builder("researcher", client)
+              .withTools(registry)
+              .withSystemPrompt(createResearchSystemPrompt())
+              .build()
+          } match {
           case Left(error)  => logger.error("Failed to build the research agent: {}", error.formatted)
           case Right(agent) => executeResearch(agent, researchTopic)
         }
@@ -101,7 +105,7 @@ object ResearcherAgentExample {
    */
   private def createResearchTools(
     braveConfig: org.llm4s.config.BraveSearchToolConfig
-  ): Seq[org.llm4s.toolapi.ToolFunction[_, _]] = {
+  ): Seq[org.llm4s.toolapi.ToolFunction[_]] = {
     val tools = for {
       web  <- BraveSearchTool.create(braveConfig, BraveSearchCategory.Web, Some(BraveSearchConfig(count = 10)))
       news <- BraveSearchTool.create(braveConfig, BraveSearchCategory.News, Some(BraveSearchConfig(count = 10)))

@@ -1,5 +1,6 @@
 package org.llm4s.reliability
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.error.{ RateLimitError, TimeoutError }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
@@ -25,17 +26,17 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
       result
     }
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
-  private def ok: Result[Completion] = Right(Completion("id", 0L, "content", "model", AssistantMessage("content")))
+  private def ok: Result[Completion] = Right(
+    Completion("id", Instant.EPOCH, ModelName("model"), AssistantMessage("content"))
+  )
 
   private def timingOut: Result[Completion] = Left(TimeoutError("slow", 1.second, "complete"))
 
@@ -46,7 +47,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     val config = ReliabilityConfig.default
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 0, burstCapacity = 1))
       .withRetryPolicy(noRetry)
-    val client = new ReliableClient(underlying, "test-provider", config)
+    val client = ReliableClient(underlying, "test-provider", config)
 
     client.complete(conversation).isRight shouldBe true
     client.complete(conversation).left.toOption.get shouldBe a[RateLimitError]
@@ -60,7 +61,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     val config = ReliabilityConfig.default
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 0, burstCapacity = 1))
       .withRetryPolicy(RetryPolicy.exponentialBackoff(maxAttempts = 3, baseDelay = 1.millis))
-    val client = new ReliableClient(underlying, "test-provider", config)
+    val client = ReliableClient(underlying, "test-provider", config)
 
     client.complete(conversation).isLeft shouldBe true
     underlying.callCount.get() shouldBe 1
@@ -70,7 +71,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     val underlying = new CountingClient(timingOut)
     val config = ReliabilityConfig.default
       .withRetryPolicy(RetryPolicy.exponentialBackoff(maxAttempts = 3, baseDelay = 1.millis))
-    val client = new ReliableClient(underlying, "test-provider", config)
+    val client = ReliableClient(underlying, "test-provider", config)
 
     client.complete(conversation).isLeft shouldBe true
     underlying.callCount.get() shouldBe 3
@@ -81,26 +82,26 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     val config = ReliabilityConfig.default
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 0, burstCapacity = 1))
       .withRetryPolicy(noRetry)
-    val client = new ReliableClient(underlying, "test-provider", config)
+    val client = ReliableClient(underlying, "test-provider", config)
 
-    client.streamComplete(conversation, CompletionOptions(), _ => ()).isRight shouldBe true
-    client.streamComplete(conversation, CompletionOptions(), _ => ()).isLeft shouldBe true
+    client.streamComplete(conversation, CompletionOptions())(_ => ()).isRight shouldBe true
+    client.streamComplete(conversation, CompletionOptions())(_ => ()).isLeft shouldBe true
     underlying.callCount.get() shouldBe 1
   }
 
   it should "record a rate-limit metric when it rejects a call" in {
     val errors = mutable.Buffer.empty[(ErrorKind, String)]
-    val metrics = new MetricsCollector {
+    val metrics = new MetricsCollector with ReliabilityRecordings {
       override def observeRequest(provider: String, model: String, outcome: Outcome, duration: FiniteDuration): Unit =
         ()
       override def addTokens(provider: String, model: String, inputTokens: Long, outputTokens: Long): Unit = ()
       override def recordCost(provider: String, model: String, costUsd: Double): Unit                      = ()
-      override def recordError(kind: ErrorKind, provider: String): Unit = errors += (kind -> provider)
+      override def onError(kind: ErrorKind, provider: String): Unit = errors += (kind -> provider)
     }
     val config = ReliabilityConfig.default
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 0, burstCapacity = 1))
       .withRetryPolicy(noRetry)
-    val client = new ReliableClient(new CountingClient(ok), "test-provider", config, Some(metrics))
+    val client = ReliableClient(new CountingClient(ok), "test-provider", config).withMetrics(metrics)
 
     client.complete(conversation)
     client.complete(conversation)
@@ -112,8 +113,8 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     val underlying = new CountingClient(ok)
     val config = ReliabilityConfig.default
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 0, burstCapacity = 1))
-      .disabled
-    val client = new ReliableClient(underlying, "test-provider", config)
+      .withEnabled(false)
+    val client = ReliableClient(underlying, "test-provider", config)
 
     (1 to 3).foreach(_ => client.complete(conversation).isRight shouldBe true)
     underlying.callCount.get() shouldBe 3
@@ -125,7 +126,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 0, burstCapacity = 1))
       .withRetryPolicy(noRetry)
       .withCircuitBreaker(CircuitBreakerConfig(failureThreshold = 2))
-    val client = new ReliableClient(underlying, "test-provider", config)
+    val client = ReliableClient(underlying, "test-provider", config)
 
     client.complete(conversation).isRight shouldBe true
     (1 to 5).foreach(_ => client.complete(conversation).left.toOption.get shouldBe a[RateLimitError])
@@ -142,7 +143,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 0, burstCapacity = 1))
       .withRetryPolicy(noRetry)
       .withCircuitBreaker(CircuitBreakerConfig(failureThreshold = 1, recoveryTimeout = 1.second))
-    val client = new ReliableClient(underlying, "test-provider", config, None, () => Instant.ofEpochMilli(now))
+    val client = ReliableClient(underlying, "test-provider", config).withClock(() => Instant.ofEpochMilli(now))
 
     client.complete(conversation).isLeft shouldBe true
     client.currentCircuitState shouldBe CircuitState.Open
@@ -160,14 +161,15 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     val config = ReliabilityConfig.default
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 600, burstCapacity = 1))
       .withRetryPolicy(RetryPolicy.exponentialBackoff(maxAttempts = 3, baseDelay = 1.millis))
-      .withoutDeadline
+      .withDeadline(None)
     val waits = scala.collection.mutable.Buffer.empty[Duration]
-    val client = new ReliableClient(
+    val client = ReliableClient(
       underlying,
       "test-provider",
-      config,
-      sleep = delay => { waits += delay; Thread.sleep(delay.toMillis) }
-    )
+      config
+    ).withSleep { delay =>
+      waits += delay; Thread.sleep(delay.toMillis)
+    }
 
     client.complete(conversation).isRight shouldBe true
     // The bucket is now empty: the client waits for the next token (~100ms, rounded up to whole
@@ -183,8 +185,8 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     val config = ReliabilityConfig.default
       .withRateLimit(RateLimitConfig(enabled = true, requestsPerMinute = 0, burstCapacity = 1))
       .withRetryPolicy(RetryPolicy.exponentialBackoff(maxAttempts = 3, baseDelay = 1.millis))
-      .withoutDeadline
-    val client = new ReliableClient(underlying, "test-provider", config)
+      .withDeadline(None)
+    val client = ReliableClient(underlying, "test-provider", config)
 
     client.complete(conversation).isRight shouldBe true
     val start = System.nanoTime()
@@ -201,7 +203,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
       .withRetryPolicy(RetryPolicy.exponentialBackoff(maxAttempts = 3, baseDelay = 1.millis))
       .withCircuitBreaker(CircuitBreakerConfig(failureThreshold = 1))
       .withDeadline(200.millis)
-    val client = new ReliableClient(underlying, "test-provider", config)
+    val client = ReliableClient(underlying, "test-provider", config)
 
     client.complete(conversation).isRight shouldBe true
     client.complete(conversation).left.toOption.get shouldBe a[RateLimitError]
@@ -213,12 +215,11 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
   ): (Result[Completion], Boolean, CircuitState) = {
     val underlying = new CountingClient(ok)
     // The wait for the next token is interrupted.
-    val client = new ReliableClient(
+    val client = ReliableClient(
       underlying,
       "test-provider",
-      config,
-      sleep = _ => throw new InterruptedException("cancelled")
-    )
+      config
+    ).withSleep(_ => throw new InterruptedException("cancelled"))
     client.complete(conversation).isRight shouldBe true // spend the only token
 
     val result      = client.complete(conversation)
@@ -231,13 +232,12 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     val underlying = new CountingClient(timingOut)
     val config = ReliabilityConfig.default
       .withRetryPolicy(RetryPolicy.exponentialBackoff(maxAttempts = 3, baseDelay = 1.millis))
-      .withoutDeadline
-    val client = new ReliableClient(
+      .withDeadline(None)
+    val client = ReliableClient(
       underlying,
       "test-provider",
-      config,
-      sleep = _ => throw new InterruptedException("cancelled")
-    )
+      config
+    ).withSleep(_ => throw new InterruptedException("cancelled"))
     val result = client.complete(conversation)
     Thread.interrupted() shouldBe true
     result.left.toOption.get shouldBe a[org.llm4s.error.CancelledError]
@@ -249,7 +249,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     .withCircuitBreaker(CircuitBreakerConfig(failureThreshold = 1))
 
   it should "report an interrupted wait for a local token as a cancellation, out of the circuit, keeping the interrupt" in {
-    val (result, interrupted, state) = interruptedWhileWaitingForToken(waitsForToken.withoutDeadline)
+    val (result, interrupted, state) = interruptedWhileWaitingForToken(waitsForToken.withDeadline(None))
     result.left.toOption.get shouldBe a[org.llm4s.error.CancelledError]
     interrupted shouldBe true
     state shouldBe CircuitState.Closed
@@ -275,7 +275,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
     cancelled: Boolean = false
   ) = {
     val underlying = new CountingClient(timingOut)
-    val client     = new ReliableClient(underlying, "test-provider", config, sleep = sleep)
+    val client     = ReliableClient(underlying, "test-provider", config).withSleep(sleep)
     val result     = client.complete(conversation)
     underlying.callCount.get() shouldBe 1
     if (cancelled) result.left.toOption.get shouldBe a[org.llm4s.error.CancelledError]
@@ -284,7 +284,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "count a provider failure whose retry is then throttled locally" in {
-    circuitAfterProviderFailure(providerFailsThenThrottled(0).withoutDeadline) shouldBe CircuitState.Open
+    circuitAfterProviderFailure(providerFailsThenThrottled(0).withDeadline(None)) shouldBe CircuitState.Open
   }
 
   it should "count it when the deadline then cuts off the wait for a token" in {
@@ -295,7 +295,7 @@ class ReliableClientRateLimitSpec extends AnyFlatSpec with Matchers {
   it should "count it when the wait for a token is then interrupted" in {
     // The provider backoff (1ms) sleeps; the ~1s wait for a token is interrupted
     val state = circuitAfterProviderFailure(
-      providerFailsThenThrottled(60).withoutDeadline,
+      providerFailsThenThrottled(60).withDeadline(None),
       sleep = delay => if (delay > 100.millis) throw new InterruptedException("cancelled"),
       cancelled = true
     )

@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Evaluate an answer with a judge
+description: "Grade an LLM answer against a reference with a judge model from 1 to 5, to check whether a prompt or model change made answers better."
+search_title: "Evaluate LLM answers with an LLM judge in Scala"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 10
+type: recipe
 ---
 
 # Evaluate an answer with a judge
@@ -54,7 +57,7 @@ object JudgeRecipe extends RecipeApp {
 
   val verdictSchema = Schema
     .`object`[Verdict]("A grade for one answer")
-    .withRequiredField("score", Schema.integer("The grade from the rubric, 1 to 5").withRange(Some(1), Some(5)))
+    .withRequiredField("score", Schema.integer("The grade from the rubric, 1 to 5").withMinimum(1).withMaximum(5))
     .withRequiredField("reason", Schema.string("One sentence explaining the grade"))
 
   def judge(judgeModel: LLMClient, question: String, reference: String, answer: String): Result[Verdict] = {
@@ -106,14 +109,14 @@ sbt "samples/runMain org.llm4s.samples.cookbook.JudgeRecipe"          # scripted
 sbt "samples/runMain org.llm4s.samples.cookbook.JudgeRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 
 ## Use a real provider
 
 Run with `--live`, which uses one provider as both model and judge. In an evaluation, make the judge a separate,
-strong model, from a second named section (`Llm4sConfig.provider("judge")`), and run `evaluate` over a set of
+strong model, from a second named section (`Llm4sConfig.provider(ProviderName("judge"))`), and run `evaluate` over a set of
 questions with reference answers. For RAG pipelines, the RAGAS metrics in `llm4s-rag` (faithfulness, answer
 relevancy, context precision) are judges of this kind; see [RAG evaluation](../../guide/rag-evaluation).
 

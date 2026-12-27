@@ -2,6 +2,7 @@ package org.llm4s.samples.basic
 
 import org.llm4s.config.{ DiscoveredModel, Llm4sConfig }
 import org.llm4s.llmconnect.config.ProviderConfig
+import org.llm4s.types.ProviderModelTypes.ProviderName
 import org.llm4s.types.Result
 import org.slf4j.LoggerFactory
 
@@ -18,6 +19,8 @@ import scala.concurrent.{ Await, ExecutionContext, Future }
  *
  * To run:
  *   sbt "samples/runMain org.llm4s.samples.basic.ParallelNamedProviderModelListingExample"
+ *
+ * @needs provider the sections under `llm4s.providers`; one that fails to load is reported and the others are listed
  */
 object ParallelNamedProviderModelListingExample:
   private given ExecutionContext = ExecutionContext.global
@@ -31,10 +34,9 @@ object ParallelNamedProviderModelListingExample:
       case Left(err) =>
         logger.error("Could not read llm4s.providers: {}", err.formatted)
 
-      case Right((errors, configs)) =>
+      case Right(loaded) =>
         val sections: List[(String, Result[ProviderConfig])] =
-          (errors.toList.map((name, err) => name.asName -> Left(err)) ++
-            configs.toList.map((name, config) => name.asName -> Right(config))).sortBy(_._1)
+          loaded.toList.map((name, section) => name.asName -> section).sortBy(_._1)
         logger.info("Configured sections: {}", sections.map(_._1).mkString(", "))
 
         val blocksFuture: Future[Seq[String]] =
@@ -59,7 +61,7 @@ object ParallelNamedProviderModelListingExample:
     Future:
       for
         config <- section
-        models <- Llm4sConfig.listModels(providerName)
+        models <- Llm4sConfig.listModels(ProviderName(providerName))
       yield (config, models)
 
   private def formatProviderBlock(

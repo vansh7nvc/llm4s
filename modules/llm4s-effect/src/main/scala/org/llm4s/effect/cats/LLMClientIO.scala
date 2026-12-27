@@ -7,11 +7,14 @@ import cats.syntax.flatMap.*
 import fs2.Stream
 import org.llm4s.agent.{ Agent, AgentBuilder }
 import org.llm4s.config.Llm4sConfig
+import org.llm4s.llmconnect.config.ProviderConfig
+import org.llm4s.types.ProviderModelTypes.ProviderName
+import org.llm4s.types.Result
 import org.llm4s.llmconnect.{ LLMClient, LLMConnect }
 import org.llm4s.llmconnect.model.{ Completion, CompletionOptions, Conversation, StreamedChunk }
 
 /**
- * cats-effect wrapper for [[LLMClient]].
+ * cats-effect wrapper for [[org.llm4s.llmconnect.LLMClient LLMClient]].
  *
  * All blocking LLM calls are shifted to the blocking thread pool via
  * `Async[F].interruptible`, keeping the compute pool free for fibers. Cancelling the fiber (or a
@@ -27,7 +30,7 @@ trait LLMClientIO[F[_]] {
   ): F[Completion]
 
   /**
-   * Streams chunks incrementally as an fs2 [[Stream]].
+   * Streams chunks incrementally as an fs2 `Stream`.
    *
    * The underlying blocking call runs on an interruptible blocking thread and pushes each chunk
    * into a bounded queue (backpressure: the provider thread blocks while the consumer lags).
@@ -50,24 +53,38 @@ trait LLMClientIO[F[_]] {
 
 object LLMClientIO {
 
-  /** Capacity of the bounded buffer between the provider thread and the consumer. */
+  /**
+   * Capacity of the bounded buffer between the provider thread and the consumer. This buffer
+   * applies backpressure - a slow consumer stalls the producer, it never drops a chunk - so a
+   * small size costs nothing.
+   */
   private val StreamBufferSize = 64
 
-  /** Wraps an already-constructed [[LLMClient]]. Does not manage its lifecycle. */
+  /** Wraps an already-constructed [[org.llm4s.llmconnect.LLMClient LLMClient]]. Does not manage its lifecycle. */
   def apply[F[_]: Async](underlying: LLMClient): LLMClientIO[F] =
     new Impl[F](underlying)
 
   /**
-   * Creates a [[Resource]] that acquires an [[LLMClient]] from the environment
-   * (via [[Llm4sConfig]]) on the blocking thread pool and releases it on scope exit.
+   * Creates a `Resource` that acquires an [[org.llm4s.llmconnect.LLMClient LLMClient]] from the environment
+   * (via [[org.llm4s.config.Llm4sConfig Llm4sConfig]]) on the blocking thread pool and releases it on scope exit.
    */
   def resource[F[_]](using F: Async[F]): Resource[F, LLMClientIO[F]] =
+    resourceOf(Llm4sConfig.defaultProvider())
+
+  /**
+   * As [[resource]], for the provider section `llm4s.providers.<provider>` rather than the default (#3159), so an
+   * application holds a client per configured provider: `LLMClientIO.resourceFor[IO](ProviderName("anthropic-main"))`.
+   */
+  def resourceFor[F[_]](provider: ProviderName)(using F: Async[F]): Resource[F, LLMClientIO[F]] =
+    resourceOf(Llm4sConfig.provider(provider))
+
+  private def resourceOf[F[_]](config: => Result[ProviderConfig])(using F: Async[F]): Resource[F, LLMClientIO[F]] =
     Resource
       .fromAutoCloseable {
         F.blocking {
           for {
             registry <- Llm4sConfig.modelRegistryService()
-            config   <- Llm4sConfig.defaultProvider()
+            config   <- config
             client   <- LLMConnect.getClient(config)(using registry)
           } yield client
         }.flatMap {
@@ -101,9 +118,8 @@ object LLMClientIO {
             F.interruptible {
               underlying.streamComplete(
                 conversation,
-                options,
-                chunk => dispatcher.unsafeRunSync(queue.offer(Some(Right(chunk))))
-              )
+                options
+              )(chunk => dispatcher.unsafeRunSync(queue.offer(Some(Right(chunk)))))
             }.attempt
               .flatMap { outcome =>
                 val terminal: Option[Throwable] = outcome match {
@@ -115,9 +131,10 @@ object LLMClientIO {
               }
 
           // `concurrently` cancels the producer (interrupting the blocking thread) when the
-          // consumer stops early, fails, or is cancelled.
+          // consumer stops early, fails, or is cancelled. The limit bounds each pull: without one it keeps taking while
+          // the provider keeps offering, each take freeing a slot, so the queue would not hold the provider back.
           Stream
-            .fromQueueNoneTerminated(queue)
+            .fromQueueNoneTerminated(queue, StreamBufferSize)
             .flatMap {
               case Right(chunk) => Stream.emit(chunk)
               case Left(t)      => Stream.raiseError[F](t)

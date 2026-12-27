@@ -126,7 +126,12 @@ class HttpRedirectAllowlistSpec extends AnyFlatSpec with Matchers with BeforeAnd
     body.foreach(b => params("body") = b)
     contentType.foreach(ct => params("content_type") = ct)
     val result =
-      HTTPTool.createSafe(cfg).fold(e => fail(e.formatted), identity).handler(SafeParameterExtractor(params))
+      HTTPTool
+        .createSafe(cfg)
+        .fold(e => fail(e.formatted), identity)
+        .handler(SafeParameterExtractor(params))
+        .left
+        .map(_.message)
     val json = ujson.read(result.fold(e => fail(e), _.body))
     (json("headers").obj.map { case (k, v) => k -> v.str }.toMap, json("body").str)
   }
@@ -177,6 +182,37 @@ class HttpRedirectAllowlistSpec extends AnyFlatSpec with Matchers with BeforeAnd
     val cfg = config.copy(redirectSafeHeaders = credentials.keys.toSeq ++ Seq("Proxy-Authorization", "Cookie2"))
     val (received, _) = echoed(via(originA, s"$originB/echo"), credentials, cfg)
     received.keySet.intersect(credentials.keySet.map(_.toLowerCase(Locale.ROOT))) shouldBe Set("x-custom")
+  }
+
+  it should "never forward an assertion header, bare or compound, even one the allowlist names (#1818)" in {
+    // An RFC 7521 / 7523 bearer assertion sent as a header is a credential, whatever Redaction leaves readable in
+    // a log line: the header name alone decides, so a cross-origin hop never carries it.
+    val assertions = Map(
+      "Assertion"        -> "PHNhbWwyOkFzc2VydGlvbiB4bWxucz0idXJuIj4",
+      "Client-Assertion" -> "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln",
+      "X-Saml-Assertion" -> "PHNhbWwyOkFzc2VydGlvbj4"
+    )
+    val cfg           = config.copy(redirectSafeHeaders = assertions.keys.toSeq)
+    val (received, _) = echoed(via(originA, s"$originB/echo"), assertions, cfg)
+    received.keySet.intersect(assertions.keySet.map(_.toLowerCase(Locale.ROOT))) shouldBe empty
+    val (sameOrigin, _) = echoed(via(originA, s"$originA/echo"), assertions, cfg)
+    sameOrigin.get("assertion") shouldBe Some("PHNhbWwyOkFzc2VydGlvbiB4bWxucz0idXJuIj4")
+  }
+
+  it should "never forward a plural credential header, even one the allowlist names (#1646)" in {
+    // Redaction reads `secrets`, `passwords` and `apikeys` as credentials in a log line; a header so named is one too.
+    // `tokens` is not one: it is a count (`X-Tokens`, `max_tokens`), and an allowlisted one is still forwarded.
+    val plurals = Map(
+      "X-Api-Keys"     -> "k1,k2",
+      "Client-Secrets" -> "s1",
+      "Db-Passwords"   -> "p1"
+    )
+    val cfg           = config.copy(redirectSafeHeaders = plurals.keys.toSeq :+ "X-Tokens")
+    val (received, _) = echoed(via(originA, s"$originB/echo"), plurals + ("X-Tokens" -> "3"), cfg)
+    received.keySet.intersect(plurals.keySet.map(_.toLowerCase(Locale.ROOT))) shouldBe empty
+    received.get("x-tokens") shouldBe Some("3")
+    val (sameOrigin, _) = echoed(via(originA, s"$originA/echo"), plurals, cfg)
+    sameOrigin.get("x-api-keys") shouldBe Some("k1,k2")
   }
 
   it should "forward Content-Type with a body a 307 re-sends, and drop it when a 302 drops the body" in {
@@ -286,7 +322,10 @@ class HttpRedirectAllowlistSpec extends AnyFlatSpec with Matchers with BeforeAnd
       "X-CSRF-Token",
       "Ocp-Apim-Subscription-Key",
       "Cookie2",
-      "proxy-authorization"
+      "proxy-authorization",
+      "X_API_KEYS",
+      "x-client-secrets",
+      "Db-Passwords"
     )
     val (sent, _) = HTTPTool.headersForHop(
       Some(names.map(_ -> "v").toMap),
@@ -350,6 +389,8 @@ class HttpRedirectAllowlistSpec extends AnyFlatSpec with Matchers with BeforeAnd
       .createSafe(config.withAllMethods)
       .fold(e => fail(e.formatted), identity)
       .handler(SafeParameterExtractor(params))
+      .left
+      .map(_.message)
     result.map(_.method) shouldBe Right("OPTIONS")
   }
 }

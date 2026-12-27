@@ -35,11 +35,11 @@ class OpenAIEmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with Ei
       val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
       result.isRight shouldBe true
-      val (provider, cfg) = result.value
-      provider shouldBe "openai"
-      cfg.model shouldBe "text-embedding-3-small"
-      cfg.apiKey shouldBe "sk-test-embedding"
-      cfg.baseUrl shouldBe "https://api.openai.com/v1"
+      val cfg = result.value
+      cfg.providerId.asString shouldBe "openai"
+      cfg.model.asString shouldBe "text-embedding-3-small"
+      cfg.apiKey.map(_.reveal) shouldBe Some("sk-test-embedding")
+      cfg.baseUrl.asUrl shouldBe "https://api.openai.com/v1"
     }
 
     "use custom baseUrl when provided for OpenAI embeddings" in {
@@ -60,32 +60,8 @@ class OpenAIEmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with Ei
       val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
       result.isRight shouldBe true
-      val (_, cfg) = result.value
-      cfg.baseUrl shouldBe "https://custom-openai.proxy.com/v1"
-    }
-
-    "successfully load OpenAI embeddings via legacy provider setting" in {
-      val hocon =
-        """
-          |llm4s {
-          |  llm { model = "openai/gpt-4o" }
-          |  embeddings {
-          |    provider = "openai"
-          |    openai {
-          |      model = "text-embedding-ada-002"
-          |      apiKey = "sk-legacy-test"
-          |    }
-          |  }
-          |}
-          |""".stripMargin
-
-      val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
-
-      result.isRight shouldBe true
-      val (provider, cfg) = result.value
-      provider shouldBe "openai"
-      cfg.model shouldBe "text-embedding-ada-002"
-      cfg.apiKey shouldBe "sk-legacy-test"
+      val cfg = result.value
+      cfg.baseUrl.asUrl shouldBe "https://custom-openai.proxy.com/v1"
     }
 
     "fail with clear error when OpenAI API key is missing for embeddings" in {
@@ -112,28 +88,6 @@ class OpenAIEmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with Ei
       error.message should include("set OPENAI_API_KEY, or set apiKey under llm4s.embeddings.openai")
     }
 
-    "fail with clear error when OpenAI embeddings model is missing in legacy mode" in {
-      val hocon =
-        """
-          |llm4s {
-          |  embeddings {
-          |    provider = "openai"
-          |    openai {
-          |      baseUrl = "https://api.openai.com/v1"
-          |      apiKey = "sk-test"
-          |    }
-          |  }
-          |}
-          |""".stripMargin
-
-      val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
-
-      result.isLeft shouldBe true
-      val error = result.left.value
-      error.message should include("Missing openai embeddings model")
-      error.message should include("OPENAI_EMBEDDING_MODEL")
-    }
-
     "use default baseUrl for OpenAI when not specified" in {
       val hocon =
         """
@@ -149,7 +103,7 @@ class OpenAIEmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with Ei
       val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
       result.isRight shouldBe true
-      result.value._2.baseUrl shouldBe "https://api.openai.com/v1"
+      result.value.baseUrl.asUrl shouldBe "https://api.openai.com/v1"
     }
   }
 }

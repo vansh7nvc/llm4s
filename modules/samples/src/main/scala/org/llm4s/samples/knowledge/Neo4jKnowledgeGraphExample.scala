@@ -6,15 +6,23 @@ import org.llm4s.knowledgegraph.{ Edge, Node }
 import org.llm4s.knowledgegraph.storage.Direction
 import org.llm4s.llmconnect.LLMConnect
 import org.llm4s.llmconnect.model.{ Conversation, SystemMessage, UserMessage }
+import org.llm4s.security.Secret
 import org.slf4j.LoggerFactory
 
 import scala.util.Using
 
+/**
+ * Builds a small knowledge graph of people, a company and a city in Neo4j, walks it from one node to build a context,
+ * and asks the configured model a question answered from that context.
+ *
+ * @needs service Neo4j at `bolt://localhost:7687` with the password `password` (for example
+ *   `docker run -p 7687:7687 -e NEO4J_AUTH=neo4j/password neo4j:5`), and a configured provider
+ */
 object Neo4jKnowledgeGraphExample {
   private val logger = LoggerFactory.getLogger(getClass)
 
   def main(args: Array[String]): Unit = {
-    val neo4jConfig = Neo4jGraphStore.Config(password = "password")
+    val neo4jConfig = Neo4jGraphStore.Config(password = Secret("password"))
 
     Neo4jGraphStore(neo4jConfig) match {
       case Left(error) =>

@@ -1,49 +1,50 @@
 package org.llm4s.javaapi
 
-import org.llm4s.error.{ APIError, LLMError }
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+import org.llm4s.types.ProviderModelTypes.ProviderId
+
+import org.llm4s.error.{ ServiceError, LLMError }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import java.time.Instant
 
-class JLlmClientSpec extends AnyFlatSpec with Matchers {
+class JLlmClientSpec extends AnyFlatSpec with TestTimeLimit with Matchers {
 
   private def successClient(content: String): LLMClient = new LLMClient {
     override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
-      Right(Completion("id", 0L, content, "test-model", AssistantMessage(content)))
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+      Right(Completion("id", Instant.EPOCH, ModelName("test-model"), AssistantMessage(content)))
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
   private def errorClient(error: LLMError): LLMClient = new LLMClient {
     override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
       Left(error)
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = Left(error)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
-  private val apiError: LLMError = APIError("test-provider", "service unavailable")
+  private val apiError: LLMError = ServiceError(503, ProviderId("test-provider"), "service unavailable")
 
   "complete(String)" should "return the assistant text on success" in {
-    val client = new JLlmClient(successClient("4"))
+    val client = Llm4s.wrapClient(successClient("4"))
     val result = client.complete("What is 2+2?")
     result.isSuccess shouldBe true
     result.get() shouldBe "4"
   }
 
   it should "return a failure result when the underlying client fails" in {
-    val client = new JLlmClient(errorClient(apiError))
+    val client = Llm4s.wrapClient(errorClient(apiError))
     val result = client.complete("hello")
     result.isFailure shouldBe true
     result.getError().error shouldBe apiError
@@ -51,7 +52,7 @@ class JLlmClientSpec extends AnyFlatSpec with Matchers {
 
   "complete(Conversation)" should "return the assistant text on success" in {
     val conv   = ConversationBuilder.create().user("ping").build()
-    val client = new JLlmClient(successClient("pong"))
+    val client = Llm4s.wrapClient(successClient("pong"))
     val result = client.complete(conv)
     result.isSuccess shouldBe true
     result.get() shouldBe "pong"
@@ -59,7 +60,7 @@ class JLlmClientSpec extends AnyFlatSpec with Matchers {
 
   it should "return a failure result when the underlying client fails" in {
     val conv   = ConversationBuilder.create().user("ping").build()
-    val client = new JLlmClient(errorClient(apiError))
+    val client = Llm4s.wrapClient(errorClient(apiError))
     val result = client.complete(conv)
     result.isFailure shouldBe true
   }
@@ -72,20 +73,18 @@ class JLlmClientSpec extends AnyFlatSpec with Matchers {
         options: CompletionOptions
       ): Result[Completion] = {
         capturedOptions = Some(options)
-        Right(Completion("id", 0L, "ok", "test-model", AssistantMessage("ok")))
+        Right(Completion("id", Instant.EPOCH, ModelName("test-model"), AssistantMessage("ok")))
       }
-      override def streamComplete(
-        conversation: Conversation,
-        options: CompletionOptions,
+      override def streamComplete(conversation: Conversation, options: CompletionOptions)(
         onChunk: StreamedChunk => Unit
       ): Result[Completion] = complete(conversation, options)
-      override def getContextWindow(): Int     = 4096
-      override def getReserveCompletion(): Int = 512
+      override def contextWindow: Int     = 4096
+      override def reserveCompletion: Int = 512
     }
 
-    val options = CompletionOptions(temperature = 0.5)
+    val options = CompletionOptions(temperature = Some(0.5))
     val conv    = ConversationBuilder.create().user("test").build()
-    val client  = new JLlmClient(capturingClient)
+    val client  = Llm4s.wrapClient(capturingClient)
     client.complete(conv, options)
 
     capturedOptions shouldBe Some(options)
@@ -95,18 +94,16 @@ class JLlmClientSpec extends AnyFlatSpec with Matchers {
     var closed = false
     val trackingClient = new LLMClient {
       override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
-        Right(Completion("id", 0L, "", "m", AssistantMessage("")))
-      override def streamComplete(
-        conversation: Conversation,
-        options: CompletionOptions,
+        Right(Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage("")))
+      override def streamComplete(conversation: Conversation, options: CompletionOptions)(
         onChunk: StreamedChunk => Unit
       ): Result[Completion] = complete(conversation, options)
-      override def getContextWindow(): Int     = 4096
-      override def getReserveCompletion(): Int = 512
-      override def close(): Unit               = closed = true
+      override def contextWindow: Int     = 4096
+      override def reserveCompletion: Int = 512
+      override def close(): Unit          = closed = true
     }
 
-    val client = new JLlmClient(trackingClient)
+    val client = Llm4s.wrapClient(trackingClient)
     client.close()
     closed shouldBe true
   }

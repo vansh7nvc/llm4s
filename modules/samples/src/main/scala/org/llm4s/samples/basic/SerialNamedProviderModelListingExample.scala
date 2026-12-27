@@ -1,6 +1,7 @@
 package org.llm4s.samples.basic
 
 import org.llm4s.config.Llm4sConfig
+import org.llm4s.types.ProviderModelTypes.ProviderName
 import org.slf4j.LoggerFactory
 
 /**
@@ -13,6 +14,8 @@ import org.slf4j.LoggerFactory
  *
  * To run:
  *   sbt "samples/runMain org.llm4s.samples.basic.SerialNamedProviderModelListingExample"
+ *
+ * @needs provider the sections under `llm4s.providers`; one that fails to load is reported and the others are listed
  */
 object SerialNamedProviderModelListingExample:
   def main(args: Array[String]): Unit =
@@ -24,10 +27,9 @@ object SerialNamedProviderModelListingExample:
       case Left(err) =>
         logger.error("Could not read llm4s.providers: {}", err.formatted)
 
-      case Right((errors, configs)) =>
+      case Right(loaded) =>
         val sections =
-          (errors.toList.map((name, err) => name.asName -> Left(err)) ++
-            configs.toList.map((name, config) => name.asName -> Right(config))).sortBy(_._1)
+          loaded.toList.map((name, section) => name.asName -> section).sortBy(_._1)
         logger.info("Configured sections: {}", sections.map(_._1).mkString(", "))
 
         sections.foreach: (providerName, section) =>
@@ -40,7 +42,7 @@ object SerialNamedProviderModelListingExample:
               logger.error("Error: {}", err.formatted)
 
             case Right(config) =>
-              Llm4sConfig.listModels(providerName) match
+              Llm4sConfig.listModels(ProviderName(providerName)) match
                 case Left(err) =>
                   logger.error("Status: FAILED - model listing")
                   logger.error("Error: {}", err.formatted)

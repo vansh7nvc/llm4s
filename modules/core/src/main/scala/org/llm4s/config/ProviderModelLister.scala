@@ -3,22 +3,6 @@ package org.llm4s.config
 import org.llm4s.annotation.Stable
 import org.llm4s.http.Llm4sHttpClient
 import org.llm4s.types.Result
-import org.llm4s.types.ProviderModelTypes.ModelName
-import org.llm4s.config.ProvidersConfigModel.{ NamedProviderConfig, ProviderId }
-
-/**
- * A model discovered from a provider's live model-listing endpoint.
- *
- *  @param name     the model identifier as reported by the provider
- *  @param provider the `ProviderId` that owns this model
- *  @param metadata optional key/value pairs of additional model metadata (e.g. display name, token limits)
- */
-@Stable
-final case class DiscoveredModel(
-  name: ModelName,
-  provider: ProviderId,
-  metadata: Map[String, String] = Map.empty
-)
 
 /**
  * Discovers available models from a provider's live API endpoint.

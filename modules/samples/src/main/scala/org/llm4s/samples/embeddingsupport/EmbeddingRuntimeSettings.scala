@@ -15,10 +15,9 @@ object EmbeddingRuntimeSettings {
   def apply(): Result[EmbeddingRuntimeSettings] =
     for {
       emb      <- Llm4sConfig.embeddings()
-      chunking <- Llm4sConfig.embeddingsChunking()
-      (prov, _) = emb
+      chunking <- EmbeddingSampleConfig.chunking()
     } yield EmbeddingRuntimeSettings(
-      provider = prov,
+      provider = emb.providerId.asString,
       chunkingEnabled = chunking.enabled,
       chunkSize = chunking.size,
       chunkOverlap = chunking.overlap

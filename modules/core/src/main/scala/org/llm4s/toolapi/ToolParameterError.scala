@@ -3,15 +3,71 @@ package org.llm4s.toolapi
 import org.llm4s.annotation.Stable
 
 /**
+ * What a tool's handler returns when it cannot do what was asked: a [[ToolParameterError]] when the call's arguments
+ * are at fault, which is what [[SafeParameterExtractor]]'s getters return, or a [[ToolHandlerError.Failed]] when the
+ * tool itself says no. A handler reads its arguments and reports its own failures in one `for` comprehension:
+ * {{{
+ * .withHandler { args =>
+ *   for {
+ *     city    <- args.getString("city")                    // Left(ToolParameterError) when missing or mistyped
+ *     _       <- Either.cond(city.nonEmpty, (), ToolHandlerError.failed("city is empty"))
+ *     weather <- lookup(city).toRight(ToolHandlerError.failed(s"no such city: $city")) // the tool's own failure
+ *   } yield weather
+ * }
+ * }}}
+ * [[ToolFunction.execute]] turns the first into [[ToolCallError.InvalidArguments]], with every parameter error in
+ * its `parameterErrors`, and the second into [[ToolCallError.HandlerError]].
+ *
+ * A `String` is not a `ToolHandlerError`: write `Left(ToolHandlerError.failed("message"))`, and turn a helper's
+ * `Either[String, A]` into a handler's with `.left.map(ToolHandlerError.failed)`.
+ *
+ * It is a sealed trait and not a union of `String` and `ToolParameterError`, so that Java and Scala 2.13 callers can
+ * read the signatures that name it ([[ToolFunction]], and through it `CompletionOptions`).
+ */
+@Stable
+sealed trait ToolHandlerError {
+
+  /** The error as text: the handler's own message, or what is wrong with the arguments. */
+  def message: String
+}
+
+object ToolHandlerError {
+
+  /**
+   * The tool itself refused or failed, the arguments being readable: [[ToolFunction.execute]] reports it as a
+   * [[ToolCallError.HandlerError]] carrying `message`.
+   *
+   * @param message what went wrong, as the model is told it
+   */
+  final case class Failed private (message: String) extends ToolHandlerError {
+
+    /** Replace the message. */
+    def withMessage(message: String): Failed = copy(message = message)
+  }
+
+  object Failed {
+
+    /** Creates a [[Failed]]. */
+    def apply(message: String): Failed = new Failed(message)
+  }
+
+  /**
+   * The tool's own failure, typed as a [[ToolHandlerError]] so that it sits beside a getter's
+   * [[ToolParameterError]] in one `for` comprehension without a type annotation.
+   */
+  def failed(message: String): ToolHandlerError = Failed(message)
+}
+
+/**
  * Structured error information for tool parameter validation.
  *
  * Represents specific validation failures when parsing tool call arguments,
  * including missing parameters, type mismatches, null values, and invalid nesting.
  */
 @Stable
-sealed trait ToolParameterError {
+sealed trait ToolParameterError extends ToolHandlerError {
   def parameterName: String
-  def getMessage: String
+  def message: String
 }
 
 object ToolParameterError {
@@ -23,17 +79,38 @@ object ToolParameterError {
    * @param expectedType the expected type of the parameter
    * @param availableParameters list of parameter names that were provided (hint for self-correction)
    */
-  case class MissingParameter(
+  final case class MissingParameter private (
     parameterName: String,
     expectedType: String,
-    availableParameters: List[String] = Nil
+    availableParameters: Seq[String]
   ) extends ToolParameterError {
-    def getMessage: String = {
+    def message: String = {
       val available = if (availableParameters.nonEmpty) {
         s" (available: ${availableParameters.mkString(", ")})"
       } else ""
       s"required parameter '$parameterName' (type: $expectedType) is missing$available"
     }
+
+    /** Replace the name of the missing parameter. */
+    def withParameterName(parameterName: String): MissingParameter = copy(parameterName = parameterName)
+
+    /** Replace the expected type of the missing parameter. */
+    def withExpectedType(expectedType: String): MissingParameter = copy(expectedType = expectedType)
+
+    /** Replace the names of the parameters that were provided (a hint for self-correction). */
+    def withAvailableParameters(availableParameters: Seq[String]): MissingParameter =
+      copy(availableParameters = availableParameters)
+  }
+
+  object MissingParameter {
+
+    /** Creates a [[MissingParameter]]; `availableParameters` defaults to none. */
+    def apply(
+      parameterName: String,
+      expectedType: String,
+      availableParameters: Seq[String] = Nil
+    ): MissingParameter =
+      new MissingParameter(parameterName, expectedType, availableParameters)
   }
 
   /**
@@ -46,7 +123,7 @@ object ToolParameterError {
     parameterName: String,
     expectedType: String
   ) extends ToolParameterError {
-    def getMessage: String =
+    def message: String =
       s"parameter '$parameterName' (type: $expectedType) is required but value was null"
   }
 
@@ -62,7 +139,7 @@ object ToolParameterError {
     expectedType: String,
     actualType: String
   ) extends ToolParameterError {
-    def getMessage: String =
+    def message: String =
       s"parameter '$parameterName' has wrong type - expected $expectedType but got $actualType"
   }
 
@@ -78,7 +155,7 @@ object ToolParameterError {
     parentPath: String,
     parentType: String
   ) extends ToolParameterError {
-    def getMessage: String =
+    def message: String =
       s"cannot access parameter '$parameterName' because parent '$parentPath' is $parentType, not an object"
   }
 
@@ -88,29 +165,35 @@ object ToolParameterError {
    * @param errors the individual parameter errors
    */
   case class MultipleErrors(
-    errors: List[ToolParameterError]
+    errors: Seq[ToolParameterError]
   ) extends ToolParameterError {
     def parameterName: String = errors.map(_.parameterName).mkString(", ")
-    def getMessage: String =
+    def message: String =
       if (errors.size == 1) {
-        errors.head.getMessage
+        errors.head.message
       } else {
-        s"multiple parameter issues:\n${errors.map(e => s"  - ${e.getMessage}").mkString("\n")}"
+        s"multiple parameter issues:\n${errors.map(e => s"  - ${e.message}").mkString("\n")}"
       }
   }
 }
 
 /**
- * Enhanced tool call errors with consistent formatting.
+ * Why a tool call did not return a result.
  *
  * Covers the full lifecycle of a tool invocation: unknown function, null arguments,
- * invalid arguments, handler errors, and execution exceptions.
+ * invalid arguments, handler errors, execution exceptions, a timeout and a cancellation.
+ *
+ * A `ToolCallError` is not an [[org.llm4s.error.LLMError]], on purpose. An `LLMError` is a call into llm4s that
+ * failed, for the program to handle. A tool call's failure is a result: it is sent back to the model, which reads
+ * it and tries again ([[formatted]] as text, [[ToolCallErrorJson.toJson]] as JSON), and the conversation goes on.
+ * Code that must stop on one maps it at that point, for example
+ * `result.left.map(e => ProcessingError("tool", e.formatted))`.
  */
 @Stable
 sealed trait ToolCallError {
   def toolName: String
-  def getMessage: String
-  def getFormattedMessage: String = s"Tool call '$toolName' ${getMessage}"
+  def message: String
+  def formatted: String = s"Tool call '$toolName' $message"
 }
 
 object ToolCallError {
@@ -134,21 +217,34 @@ object ToolCallError {
   /**
    * Tool function doesn't exist
    */
-  case class UnknownFunction(
+  final case class UnknownFunction private (
     toolName: String,
-    availableTools: Seq[String] = Seq.empty
+    availableTools: Seq[String]
   ) extends ToolCallError {
-    def getMessage: String = {
+    def message: String = {
       val toolsInfo = if (availableTools.nonEmpty) s" Available tools: [${availableTools.mkString(", ")}]." else ""
       s"is not a recognized tool.$toolsInfo Check the tool name matches exactly (case-sensitive)."
     }
+
+    /** Replace the name of the tool that was not found. */
+    def withToolName(toolName: String): UnknownFunction = copy(toolName = toolName)
+
+    /** Replace the names of the tools that are registered (a hint for self-correction). */
+    def withAvailableTools(availableTools: Seq[String]): UnknownFunction = copy(availableTools = availableTools)
+  }
+
+  object UnknownFunction {
+
+    /** Creates an [[UnknownFunction]]; `availableTools` defaults to none. */
+    def apply(toolName: String, availableTools: Seq[String] = Seq.empty): UnknownFunction =
+      new UnknownFunction(toolName, availableTools)
   }
 
   /**
    * Tool received null arguments when it expected an object
    */
   case class NullArguments(toolName: String) extends ToolCallError {
-    def getMessage: String = "received null arguments - expected an object with required parameters"
+    def message: String = "received null arguments - expected an object with required parameters"
   }
 
   /**
@@ -156,13 +252,13 @@ object ToolCallError {
    */
   case class InvalidArguments(
     toolName: String,
-    parameterErrors: List[ToolParameterError]
+    parameterErrors: Seq[ToolParameterError]
   ) extends ToolCallError {
-    def getMessage: String = {
+    def message: String = {
       val errorMessages = parameterErrors match {
-        case single :: Nil => single.getMessage
+        case Seq(single) => single.message
         case multiple =>
-          s"has parameter issues:\n${multiple.map(e => s"  - ${e.getMessage}").mkString("\n")}"
+          s"has parameter issues:\n${multiple.map(e => s"  - ${e.message}").mkString("\n")}"
       }
       errorMessages
     }
@@ -175,7 +271,7 @@ object ToolCallError {
     toolName: String,
     cause: Throwable
   ) extends ToolCallError {
-    def getMessage: String = s"failed during execution: ${cause.getMessage}"
+    def message: String = s"failed during execution: ${cause.getMessage}"
   }
 
   /**
@@ -185,7 +281,7 @@ object ToolCallError {
     toolName: String,
     error: String
   ) extends ToolCallError {
-    def getMessage: String = s"failed with error: $error"
+    def message: String = s"failed with error: $error"
   }
 
   /**
@@ -198,12 +294,12 @@ object ToolCallError {
     toolName: String,
     duration: scala.concurrent.duration.FiniteDuration
   ) extends ToolCallError {
-    def getMessage: String = s"$toolName timed out after $duration"
+    def message: String = s"$toolName timed out after $duration"
   }
 
   /** The call was cancelled by interrupting its thread; the interrupt flag is kept. */
   case class Cancelled(toolName: String) extends ToolCallError {
-    def getMessage: String = "was cancelled"
+    def message: String = "was cancelled"
   }
 }
 
@@ -229,8 +325,7 @@ object ToolCallError {
  *       "receivedType": "<string|null>",
  *       "availableParameters": ["<string>", ...]  // optional hint
  *     }
- *   ],
- *   "error": "<legacy error string for older consumers>"
+ *   ]
  * }
  * }}}
  */
@@ -288,29 +383,23 @@ object ToolCallErrorJson {
   /**
    * Flatten MultipleErrors into a list of individual errors
    */
-  def flattenErrors(errors: List[ToolParameterError]): List[ToolParameterError] =
+  def flattenErrors(errors: Seq[ToolParameterError]): Seq[ToolParameterError] =
     errors.flatMap {
       case ToolParameterError.MultipleErrors(nested) => flattenErrors(nested)
-      case single                                    => List(single)
+      case single                                    => Seq(single)
     }
 
   /**
    * Convert a ToolCallError to structured JSON for ToolMessage.content.
    *
-   * Always includes the legacy "error" field for backward compatibility
-   * with older consumers that expect the escaped string format.
-   *
    * @param error The tool call error to serialize
    * @return ujson.Obj containing structured error information
    */
   def toJson(error: ToolCallError): ujson.Obj = {
-    val legacyError = error.getFormattedMessage
-
     val base = ujson.Obj(
       "isError"  -> true,
       "toolName" -> error.toolName,
-      "message"  -> error.getMessage,
-      "error"    -> legacyError // Legacy field for backward compatibility
+      "message"  -> error.message
     )
 
     error match {

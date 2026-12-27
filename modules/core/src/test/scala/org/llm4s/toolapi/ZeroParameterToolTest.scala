@@ -29,13 +29,13 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
    */
   def createZeroParameterTool(
     name: String = "list_inventory"
-  ): Result[ToolFunction[Map[String, Any], InventoryResult]] = {
+  ): Result[ToolFunction[InventoryResult]] = {
     // Schema with no properties = zero parameters
     val schema = Schema
       .`object`[Map[String, Any]]("Tool with no parameters")
     // Note: No .withProperty() calls - this tool takes no parameters
 
-    ToolBuilder[Map[String, Any], InventoryResult](
+    ToolBuilder[InventoryResult](
       name,
       "Returns the current inventory items",
       schema
@@ -43,7 +43,7 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
       // Handler doesn't extract any parameters
       // Just returns the inventory
       Right(InventoryResult(List("sword", "shield", "potion"), 3))
-    }.buildSafe()
+    }.build()
   }
 
   "Zero-parameter tool" should "work with empty object arguments" in {
@@ -52,7 +52,7 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
       tool => {
         val result = tool.execute(ujson.Obj())
         (result should be).a(Symbol("right"))
-        val jsonResult = result.fold(e => fail(s"Expected Right but got Left: ${e.getMessage}"), identity)
+        val jsonResult = result.fold(e => fail(s"Expected Right but got Left: ${e.message}"), identity)
         val inventory  = read[InventoryResult](jsonResult)
         inventory.items should contain theSameElementsAs List("sword", "shield", "potion")
         inventory.count shouldBe 3
@@ -67,7 +67,7 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
         val result = tool.execute(ujson.Null)
         // For zero-parameter tools, null should be treated as {}
         (result should be).a(Symbol("right"))
-        val jsonResult = result.fold(e => fail(s"Expected Right but got Left: ${e.getMessage}"), identity)
+        val jsonResult = result.fold(e => fail(s"Expected Right but got Left: ${e.message}"), identity)
         val inventory  = read[InventoryResult](jsonResult)
         inventory.items should contain theSameElementsAs List("sword", "shield", "potion")
         inventory.count shouldBe 3
@@ -79,7 +79,7 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
     createZeroParameterTool().fold(
       e => fail(s"Tool creation failed: ${e.formatted}"),
       tool => {
-        val openAITool  = tool.toOpenAITool(strict = true)
+        val openAITool  = tool.toolDefinition(strict = true)
         val functionObj = openAITool("function").obj
         functionObj("name").str shouldBe "list_inventory"
         functionObj("description").str shouldBe "Returns the current inventory items"
@@ -95,17 +95,17 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
   "Multiple zero-parameter tools" should "work correctly" in {
     // Define a few different zero-parameter tools via for-comprehension
     val result = for {
-      statusTool <- ToolBuilder[Map[String, Any], StatusResult](
+      statusTool <- ToolBuilder[StatusResult](
         "get_status",
         "Returns the player's current status",
         Schema.`object`[Map[String, Any]]("No parameters required")
-      ).withHandler(_ => Right(StatusResult(health = 100, mana = 50))).buildSafe()
+      ).withHandler(_ => Right(StatusResult(health = 100, mana = 50))).build()
 
-      timeTool <- ToolBuilder[Map[String, Any], TimeResult](
+      timeTool <- ToolBuilder[TimeResult](
         "get_game_time",
         "Returns the current in-game time",
         Schema.`object`[Map[String, Any]]("No parameters")
-      ).withHandler(_ => Right(TimeResult(hour = 14, minute = 30, dayOfWeek = "Monday"))).buildSafe()
+      ).withHandler(_ => Right(TimeResult(hour = 14, minute = 30, dayOfWeek = "Monday"))).build()
     } yield {
       // Both should work with empty objects
       (statusTool.execute(ujson.Obj()) should be).a(Symbol("right"))
@@ -115,7 +115,7 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
   }
 
   "Zero-parameter tool handler" should "not attempt to extract any parameters" in {
-    ToolBuilder[Map[String, Any], SimpleResult](
+    ToolBuilder[SimpleResult](
       "simple_tool",
       "A simple tool with no parameters",
       Schema.`object`[Map[String, Any]]("No parameters needed")
@@ -123,28 +123,28 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
       // The handler should not try to extract anything
       // Just return a result directly
       Right(SimpleResult("Success"))
-    }.buildSafe()
+    }.build()
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         tool => {
           val result = tool.execute(ujson.Obj())
           (result should be).a(Symbol("right"))
           val output =
-            read[SimpleResult](result.fold(e => fail(s"Expected Right but got Left: ${e.getMessage}"), identity))
+            read[SimpleResult](result.fold(e => fail(s"Expected Right but got Left: ${e.message}"), identity))
           output.message shouldBe "Success"
         }
       )
   }
 
   "Tool with required parameters" should "still reject null arguments" in {
-    ToolBuilder[Map[String, Any], TestResult](
+    ToolBuilder[TestResult](
       "tool_with_params",
       "A tool that requires parameters",
       Schema
         .`object`[Map[String, Any]]("Required parameters")
         .withProperty(Schema.property("name", Schema.string("Required name parameter")))
     ).withHandler(extractor => extractor.getString("name").map(name => TestResult(name)))
-      .buildSafe()
+      .build()
       .fold(
         e => fail(s"Tool creation failed: ${e.formatted}"),
         tool => {
@@ -152,7 +152,7 @@ class ZeroParameterToolTest extends AnyFlatSpec with Matchers {
           // Should fail with null arguments error since this tool has required parameters
           (result should be).a(Symbol("left"))
           val error   = result.fold(identity, v => fail(s"Expected Left but got Right: $v"))
-          val message = error.getFormattedMessage
+          val message = error.formatted
           message should include("tool_with_params")
           message should include("null arguments")
         }

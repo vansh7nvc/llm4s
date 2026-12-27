@@ -1,7 +1,8 @@
 package org.llm4s.config
 
+import org.llm4s.security.Secret
 import org.llm4s.llmconnect.config.LangfuseConfig
-import org.llm4s.trace.{ LangfuseTracing, NoOpTracing, Tracing, TracingMode }
+import org.llm4s.trace.{ LangfuseTracing, Tracing, TracingMode }
 import org.scalatest.EitherValues
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -29,8 +30,8 @@ class LangfuseTracingConfigSpec extends AnyWordSpec with Matchers with EitherVal
 
   private val expected = LangfuseConfig(
     "https://self-hosted.example/api/public/ingestion",
-    Some("pk-lf-env"),
-    Some("sk-lf-env"),
+    Some(Secret("pk-lf-env")),
+    Some(Secret("sk-lf-env")),
     "staging",
     "2.0.0",
     "2.1.0"
@@ -56,9 +57,8 @@ class LangfuseTracingConfigSpec extends AnyWordSpec with Matchers with EitherVal
       val s = settings(ReferenceConfig.withEnv("", Map("TRACING_MODE" -> "langfuse")))
 
       LangfuseConfig.fromExtras(s.extras) shouldBe LangfuseConfig()
-      // ...so the backend refuses to start, and Tracing.create degrades to NoOp.
+      // ...so the backend refuses to start, and Tracing.fromSettings says why.
       Tracing.fromSettings(s).left.value.message should include("LANGFUSE_PUBLIC_KEY")
-      Tracing.create(s) shouldBe a[NoOpTracing]
     }
 
     "let application.conf set the keys directly, over the variables" in {
@@ -71,8 +71,8 @@ class LangfuseTracingConfigSpec extends AnyWordSpec with Matchers with EitherVal
           |""".stripMargin
       val s = settings(ReferenceConfig.withEnv(hocon, allVariables))
 
-      LangfuseConfig.fromExtras(s.extras).publicKey shouldBe Some("pk-from-conf")
-      LangfuseConfig.fromExtras(s.extras).secretKey shouldBe Some("sk-lf-env")
+      LangfuseConfig.fromExtras(s.extras).publicKey shouldBe Some(Secret("pk-from-conf"))
+      LangfuseConfig.fromExtras(s.extras).secretKey shouldBe Some(Secret("sk-lf-env"))
     }
   }
 
@@ -88,8 +88,8 @@ class LangfuseTracingConfigSpec extends AnyWordSpec with Matchers with EitherVal
           |""".stripMargin
       val cfg = LangfuseConfig.fromExtras(settings(ConfigSource.string(hocon)).extras)
 
-      cfg.publicKey shouldBe Some("pk-minimal")
-      cfg.secretKey shouldBe Some("sk-minimal")
+      cfg.publicKey shouldBe Some(Secret("pk-minimal"))
+      cfg.secretKey shouldBe Some(Secret("sk-minimal"))
       cfg.url shouldBe LangfuseConfig.DEFAULT_URL
       cfg.env shouldBe LangfuseConfig.DEFAULT_ENV
     }
@@ -104,7 +104,7 @@ class LangfuseTracingConfigSpec extends AnyWordSpec with Matchers with EitherVal
           |""".stripMargin
       val cfg = LangfuseConfig.fromExtras(settings(ConfigSource.string(hocon)).extras)
 
-      cfg.publicKey shouldBe Some("pk-with-spaces")
+      cfg.publicKey shouldBe Some(Secret("pk-with-spaces"))
       cfg.secretKey shouldBe None
       cfg.env shouldBe "development"
     }

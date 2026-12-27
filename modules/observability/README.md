@@ -34,14 +34,16 @@ Read from the `llm4s.tracing.langfuse` block (see
 
 | Key | Environment variable | Default |
 |---|---|---|
-| `url` | `LANGFUSE_URL` | `https://cloud.langfuse.com/api/public/ingestion` (Langfuse Cloud) |
+| `url` | `LANGFUSE_URL` | `https://cloud.langfuse.com` (Langfuse Cloud, EU) |
 | `publicKey` | `LANGFUSE_PUBLIC_KEY` | none - required |
 | `secretKey` | `LANGFUSE_SECRET_KEY` | none - required |
 | `env` | `LANGFUSE_ENV` | `"production"` |
 | `release` | `LANGFUSE_RELEASE` | `"1.0.0"` |
 | `version` | `LANGFUSE_VERSION` | `"1.0.0"` |
 
-For a self-hosted instance, set `LANGFUSE_URL` to its ingestion endpoint.
+For another region or a self-hosted instance, set `LANGFUSE_URL` to its base URL (for example
+`https://us.cloud.langfuse.com`). The backend sends OTLP/HTTP JSON to `<url>/api/public/otel/v1/traces`
+(#2883); a URL that still ends in the legacy `/api/public/ingestion` path is read as the host it is on.
 
 With `TRACING_MODE=langfuse`, `llm4s-core` hands this block to `LangfuseTracingBackend`
 automatically. To read it independently of `TRACING_MODE` - for example to combine Langfuse with
@@ -57,7 +59,10 @@ for
 yield TracingComposer.combine(LangfuseTracing.from(langfuse), new ConsoleTracing())
 ```
 
-See the [observability guide](../../docs/guide/observability/index.md#langfuse-monitoring-workflow)
+Traces are sent private (`public: false`); `llm4s.tracing.langfuse.public = true` shares them by link. A trace's
+`userId` is the agent run's `RunConfig.principal`, and is not sent when the run has none.
+
+See the [observability guide](../../docs/guide/observability/tracing.md#langfuse-monitoring-workflow)
 for the full Langfuse monitoring workflow, including what gets captured and a trace structure
 example.
 
@@ -69,5 +74,5 @@ external service and no configuration, which makes it the backend for unit-testi
 for in-process analytics. Build one with `TraceCollectorTracing(InMemoryTraceStore())`, which
 returns a `Result`.
 
-See [In-Process Trace Collection](../../docs/guide/observability/index.md#in-process-trace-collection)
+See [In-Process Trace Collection](../../docs/guide/observability/trace-collection.md)
 in the observability guide for querying, span analytics and deterministic agent testing.

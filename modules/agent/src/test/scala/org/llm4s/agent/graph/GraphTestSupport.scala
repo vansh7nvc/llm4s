@@ -80,6 +80,20 @@ object GraphTestSupport {
       NodeEventSink.none
     )
 
+  /** A `ModelContext` outside any runtime, for calling boundary and model hooks directly, over an empty state. */
+  def testModelContext(run: RunContext = testRunContext()): org.llm4s.agent.graph.middleware.ModelContext =
+    new org.llm4s.agent.graph.middleware.ModelContext(
+      run,
+      ThreadState.empty(Map.empty),
+      org.llm4s.agent.AgentId.unsafe("test")
+    )
+
+  /** An `AdmissionContext` for calling `admit` directly: a stage that runs inside `hook`'s task, counted by it. */
+  def testAdmissionContext(
+    hook: org.llm4s.agent.graph.middleware.ModelContext = testModelContext()
+  ): org.llm4s.agent.graph.middleware.AdmissionContext =
+    org.llm4s.agent.graph.middleware.AdmissionContext.within(hook, org.llm4s.agent.AgentId.unsafe("test"))
+
   def continue(command: Command): NodeResult = NodeResult.Continue(command)
 
   extension [O](admitted: org.llm4s.types.Result[RunHandle[O]])
@@ -100,4 +114,36 @@ object GraphTestSupport {
       case RunResult.Failed(state, error) => (state, error)
       case completed                      => fail(s"run completed: $completed")
     }
+}
+
+/** Forwards every call to `to`; a test overrides what it needs. */
+private[agent] class ForwardingCheckpointer(to: Checkpointer) extends Checkpointer {
+  def claim(threadId: ThreadId, request: ClaimRequest)                    = to.claim(threadId, request)
+  def renew(threadId: ThreadId, token: FencingToken, ttl: FiniteDuration) = to.renew(threadId, token, ttl)
+  def release(threadId: ThreadId, token: FencingToken)                    = to.release(threadId, token)
+  def commit(threadId: ThreadId, commit: Commit)                          = to.commit(threadId, commit)
+  def latest(threadId: ThreadId)                                          = to.latest(threadId)
+  def effect(threadId: ThreadId, key: EffectKey)                          = to.effect(threadId, key)
+  def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int)         = to.eventsAfter(threadId, afterSeq, limit)
+  def compactEvents(threadId: ThreadId, beforeSeq: Long)                  = to.compactEvents(threadId, beforeSeq)
+  def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+    to.deleteThread(threadId, token, fence)
+  def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = to.children(parent, after, limit)
+  def threads(query: org.llm4s.agent.graph.ThreadQuery)               = to.threads(query)
+  def incompleteThreads(
+    tenantId: Option[org.llm4s.agent.graph.TenantId],
+    after: Option[org.llm4s.agent.graph.ThreadCursor],
+    limit: Int
+  ) = to.incompleteThreads(tenantId, after, limit)
+  def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+    to.latestOfRuns(threadId, runIds)
+  def sweep(
+    policy: org.llm4s.agent.graph.SweepPolicy,
+    after: Option[org.llm4s.agent.graph.ThreadId],
+    guard: org.llm4s.agent.graph.SweepGuard
+  ) =
+    to.sweep(policy, after, guard)
+  def history(threadId: ThreadId, before: Option[String], limit: Int) = to.history(threadId, before, limit)
+  def checkpoint(threadId: ThreadId, checkpointId: String)            = to.checkpoint(threadId, checkpointId)
+  def prune(threadId: ThreadId, policy: RetentionPolicy)              = to.prune(threadId, policy)
 }

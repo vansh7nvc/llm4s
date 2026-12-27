@@ -1,5 +1,7 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.graph.GraphTestSupport.*
 import org.llm4s.error.{ CancelledError, LLMError }
 import org.llm4s.types.Result
@@ -7,11 +9,12 @@ import org.scalatest.EitherValues
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
+import java.time.{ Clock, Instant, ZoneOffset }
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger, AtomicReference }
 import java.util.concurrent.{ ConcurrentHashMap, CountDownLatch, TimeUnit }
 import scala.concurrent.duration.*
 
-class RunBudgetsSpec extends AnyFlatSpec with Matchers with EitherValues {
+class RunBudgetsSpec extends AnyFlatSpec with TestTimeLimit with Matchers with EitherValues {
 
   private val thread = ThreadId("t")
 
@@ -89,11 +92,11 @@ class RunBudgetsSpec extends AnyFlatSpec with Matchers with EitherValues {
     val result = await(handle.value)
     val latest = store.latest(thread).value.get
     result.failed._2 shouldBe GraphError.DeadlineExceeded("t", Some(latest.checkpoint.id))
-    LLMError.isRecoverable(result.failed._2) shouldBe true
+    result.failed._2.isRetryable shouldBe true
     f.interrupted.toArray.toSet shouldBe Set("b", "c")
     latest.checkpoint.status shouldBe CheckpointStatus.Running
-    events(store) should contain(RunEvent.RunTimedOut)
-    events(store) should not contain RunEvent.RunCancelled
+    events(store) should contain(RunEvent.RunTimedOut(RunStoppedDetails.empty))
+    events(store) should not contain RunEvent.RunCancelled(RunStoppedDetails.empty)
 
     f.blocking.set(false)
     await(runtime.recover(thread, f.graph).value).completed._2.toSet shouldBe Set("A", "B", "C")
@@ -109,14 +112,15 @@ class RunBudgetsSpec extends AnyFlatSpec with Matchers with EitherValues {
     val result  = await(runtime.start(thread, g, "x", budgets(RunBudgets(timeout = Some(1.nanosecond)))).value)
     result.failed._2 shouldBe a[GraphError.DeadlineExceeded]
     runs.get shouldBe 0
-    events(store) should contain(RunEvent.RunTimedOut)
+    events(store) should contain(RunEvent.RunTimedOut(RunStoppedDetails.empty))
     await(runtime.recover(thread, g).value).completed._2 shouldBe "x"
     runs.get shouldBe 1
   }
 
   it should "report exactly one cause when cancel races expiry" in {
     var cancelled, expired = 0
-    (1 to 100).foreach { i =>
+    // 20 runs: each of the five offsets 4 times, the 50 ms one, at the deadline itself, among them
+    (1 to 20).foreach { i =>
       val store   = InMemoryCheckpointer()
       val runtime = GraphRuntime(store)
       val g       = blockingGraph(new AtomicInteger(), new AtomicBoolean(true))
@@ -129,14 +133,16 @@ class RunBudgetsSpec extends AnyFlatSpec with Matchers with EitherValues {
       }
       val result = await(handle)
       canceller.join(5_000)
-      val stops = events(store).filter(e => e == RunEvent.RunCancelled || e == RunEvent.RunTimedOut)
+      val stops = events(store).filter(e =>
+        e == RunEvent.RunCancelled(RunStoppedDetails.empty) || e == RunEvent.RunTimedOut(RunStoppedDetails.empty)
+      )
       result.failed._2 match {
         case _: GraphError.Cancelled =>
           cancelled += 1
-          stops shouldBe Vector(RunEvent.RunCancelled)
+          stops shouldBe Vector(RunEvent.RunCancelled(RunStoppedDetails.empty))
         case _: GraphError.DeadlineExceeded =>
           expired += 1
-          stops shouldBe Vector(RunEvent.RunTimedOut)
+          stops shouldBe Vector(RunEvent.RunTimedOut(RunStoppedDetails.empty))
         case other => fail(s"iteration $i: $other")
       }
     }
@@ -149,14 +155,42 @@ class RunBudgetsSpec extends AnyFlatSpec with Matchers with EitherValues {
     // the exit commit holding RunCancelled outlasts the deadline; an interrupt would throw out of it
     val slow = new Checkpointer {
       def commit(threadId: ThreadId, commit: Commit): Result[Vector[EventRecord]] = {
-        if commit.events.exists(_.event == RunEvent.RunCancelled) then Thread.sleep(300)
+        if commit.events.exists(_.event == RunEvent.RunCancelled(RunStoppedDetails.empty)) then Thread.sleep(300)
         underlying.commit(threadId, commit)
       }
-      def latest(threadId: ThreadId) = underlying.latest(threadId)
+      def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+      def renew(
+        threadId: ThreadId,
+        token: org.llm4s.agent.graph.FencingToken,
+        ttl: scala.concurrent.duration.FiniteDuration
+      ) =
+        underlying.renew(threadId, token, ttl)
+      def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+      def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+      def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
       def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int) =
         underlying.eventsAfter(threadId, afterSeq, limit)
       def compactEvents(threadId: ThreadId, beforeSeq: Long) = underlying.compactEvents(threadId, beforeSeq)
-      def deleteThread(threadId: ThreadId)                   = underlying.deleteThread(threadId)
+      def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+        underlying.deleteThread(threadId, token, fence)
+      def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+      def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+      def incompleteThreads(
+        tenantId: Option[org.llm4s.agent.graph.TenantId],
+        after: Option[org.llm4s.agent.graph.ThreadCursor],
+        limit: Int
+      ) = underlying.incompleteThreads(tenantId, after, limit)
+      def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+        underlying.latestOfRuns(threadId, runIds)
+      def sweep(
+        policy: org.llm4s.agent.graph.SweepPolicy,
+        after: Option[org.llm4s.agent.graph.ThreadId],
+        guard: org.llm4s.agent.graph.SweepGuard
+      ) =
+        underlying.sweep(policy, after, guard)
+      def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+      def checkpoint(threadId: ThreadId, checkpointId: String) = underlying.checkpoint(threadId, checkpointId)
+      def prune(threadId: ThreadId, policy: RetentionPolicy)   = underlying.prune(threadId, policy)
     }
     val b = GraphBuilder("self-interrupt", "v1")
     val node = b.node[Unit]("n") { (_, _, _) =>
@@ -167,8 +201,63 @@ class RunBudgetsSpec extends AnyFlatSpec with Matchers with EitherValues {
     val config = budgets(RunBudgets(timeout = Some(100.millis)))
     val result = await(GraphRuntime(slow).start(thread, g, (), config, Durability.OnExit).value)
     result.failed._2 shouldBe a[GraphError.Cancelled]
-    val stops = events(underlying).filter(e => e == RunEvent.RunCancelled || e == RunEvent.RunTimedOut)
-    stops shouldBe Vector(RunEvent.RunCancelled)
+    val stops = events(underlying).filter(e =>
+      e == RunEvent.RunCancelled(RunStoppedDetails.empty) || e == RunEvent.RunTimedOut(RunStoppedDetails.empty)
+    )
+    stops shouldBe Vector(RunEvent.RunCancelled(RunStoppedDetails.empty))
+  }
+
+  /** A one-node graph whose node records the `RunContext.deadline` it saw, then fails while `failing` is set. */
+  private def deadlineGraph(
+    seen: AtomicReference[Option[Instant]],
+    failing: AtomicBoolean
+  ): CompiledGraph[Unit, Unit] = {
+    val b = GraphBuilder("deadline", "v1")
+    val node = b.node[Unit]("n") { (_, _, context) =>
+      seen.set(context.deadline)
+      if failing.get then NodeResult.Fail(org.llm4s.error.ValidationError("n", "failing")) else continue(Command.empty)
+    }
+    b.compile(node)(_ => Right(())).value
+  }
+
+  "RunContext.deadline" should "be the runtime clock's instant at admission plus the run's timeout" in {
+    val now     = Instant.parse("2026-10-19T12:00:00Z")
+    val runtime = GraphRuntime.inMemory(Clock.fixed(now, ZoneOffset.UTC))
+    val seen    = new AtomicReference[Option[Instant]](null)
+    val g       = deadlineGraph(seen, new AtomicBoolean(false))
+    await(runtime.start(thread, g, (), budgets(RunBudgets(timeout = Some(90.seconds)))).value).completed
+    seen.get shouldBe Some(now.plusSeconds(90))
+  }
+
+  it should "be None on a run without a timeout, and outside a runtime" in {
+    val seen = new AtomicReference[Option[Instant]](null)
+    val g    = deadlineGraph(seen, new AtomicBoolean(false))
+    await(GraphRuntime.inMemory().start(thread, g, ()).value).completed
+    seen.get shouldBe None
+
+    seen.set(null)
+    drive(g, g.start(()), budgets(RunBudgets(timeout = Some(1.minute)))).completed
+    seen.get shouldBe None
+  }
+
+  it should "be fixed again by each run's own admission, so a recover brings its own deadline" in {
+    val now = new AtomicReference(Instant.parse("2026-10-19T12:00:00Z"))
+    val clock = new Clock {
+      def getZone: java.time.ZoneId                        = ZoneOffset.UTC
+      override def withZone(zone: java.time.ZoneId): Clock = this
+      def instant: Instant                                 = now.get
+    }
+    val runtime = GraphRuntime.inMemory(clock)
+    val seen    = new AtomicReference[Option[Instant]](null)
+    val failing = new AtomicBoolean(true)
+    val g       = deadlineGraph(seen, failing)
+    await(runtime.start(thread, g, (), budgets(RunBudgets(timeout = Some(1.minute)))).value).failed
+    seen.get shouldBe Some(Instant.parse("2026-10-19T12:01:00Z"))
+
+    now.set(Instant.parse("2026-10-19T13:00:00Z"))
+    failing.set(false)
+    await(runtime.recover(thread, g, budgets(RunBudgets(timeout = Some(5.minutes)))).value).completed
+    seen.get shouldBe Some(Instant.parse("2026-10-19T13:05:00Z"))
   }
 
   "maxConcurrency" should "bound the tasks of a superstep that run at once" in {
@@ -199,5 +288,14 @@ class RunBudgetsSpec extends AnyFlatSpec with Matchers with EitherValues {
     val (second, again) = await(runtime.recover(thread, g, limit).value).failed
     again shouldBe GraphError.SuperstepLimitExceeded(3)
     second.get(count).value shouldBe 6
+  }
+
+  // Decided (#2829): the marker says what is retried without anyone deciding, not whether `recover` can go on.
+  it should "fail with an error nothing retries automatically, though recover continues the run" in {
+    val error = GraphError.SuperstepLimitExceeded(3)
+    error.isRetryable shouldBe false
+    org.llm4s.reliability.RetryPolicy.fixedDelay(maxAttempts = 3, delay = 1.milli).isRetryable(error) shouldBe false
+    // unlike a deadline, which a worker gives back for a later attempt
+    GraphError.DeadlineExceeded("t", None).isRetryable shouldBe true
   }
 }

@@ -60,7 +60,7 @@ class ProviderDiscoverySpec extends AnyWordSpec with Matchers:
     "find a provider module that llm4s-core knows nothing about" in {
       val registry = ProviderRegistry.discover(loaderFor("good"))
 
-      registry.get(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
+      registry.resolve(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
       // The point of the SPI: the new provider arrives without displacing anything.
       registry.ids should contain allElementsOf classpathIds
 
@@ -68,7 +68,7 @@ class ProviderDiscoverySpec extends AnyWordSpec with Matchers:
         .find(_.moduleClass == "org.llm4s.llmconnect.spi.fixtures.FixtureProviderModule")
         .getOrElse(fail(s"fixture module was not reported: ${registry.report.describe}"))
 
-      fixtureModule.providerIds shouldBe Seq("fixturecloud")
+      fixtureModule.providerIds.map(_.asString) shouldBe Seq("fixturecloud")
       fixtureModule.source should not be empty
     }
 
@@ -84,7 +84,7 @@ class ProviderDiscoverySpec extends AnyWordSpec with Matchers:
     "keep every working provider when one service entry is broken" in {
       val registry = ProviderRegistry.discover(loaderFor("mixed"))
 
-      registry.get(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
+      registry.resolve(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
       registry.ids should contain allElementsOf classpathIds
       registry.report.hasFailures shouldBe true
     }
@@ -100,13 +100,13 @@ class ProviderDiscoverySpec extends AnyWordSpec with Matchers:
       detail should include("java.lang.AbstractMethodError")
 
       // The module behind the broken one, and the classpath's providers, are unaffected.
-      registry.get(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
+      registry.resolve(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
       registry.ids should contain allElementsOf classpathIds
     }
 
     "find an embedding-only provider module" in {
       // Voyage's shape: embeddings and no chat client. The module never overrides
-      // `chatProviders`, so this is also the test that the default is usable.
+      // `providers`, so this is also the test that the default is usable.
       val registry = ProviderRegistry.discover(loaderFor("embeddings"))
 
       registry.resolveEmbedding(ProviderId("fixtureembed")) shouldBe Right(FixtureEmbeddings)
@@ -119,8 +119,8 @@ class ProviderDiscoverySpec extends AnyWordSpec with Matchers:
         .find(_.moduleClass == "org.llm4s.llmconnect.spi.fixtures.FixtureEmbeddingModule")
         .getOrElse(fail(s"embedding module was not reported: ${registry.report.describe}"))
 
-      module.providerIds shouldBe empty
-      module.embeddingProviderIds shouldBe Seq("fixtureembed")
+      module.providerIds.map(_.asString) shouldBe empty
+      module.embeddingProviderIds.map(_.asString) shouldBe Seq("fixtureembed")
       module.contribution should include("embeddings: fixtureembed")
     }
 
@@ -128,14 +128,14 @@ class ProviderDiscoverySpec extends AnyWordSpec with Matchers:
       // llm4s-ollama's shape, and the reason discovery asks for both lists.
       val registry = ProviderRegistry.discover(loaderFor("both-halves"))
 
-      registry.get(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
+      registry.resolve(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
       registry.resolveEmbedding(ProviderId("fixtureembed")) shouldBe Right(FixtureEmbeddings)
     }
 
     "keep the working half of a module whose embedding half throws" in {
       val registry = ProviderRegistry.discover(loaderFor("half-broken"))
 
-      registry.get(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
+      registry.resolve(ProviderId("fixturecloud")) shouldBe Right(FixtureProvider)
 
       val detail = registry.report.failures.map(_.detail).mkString
       detail should include("embedding providers")
@@ -160,20 +160,21 @@ class ProviderDiscoverySpec extends AnyWordSpec with Matchers:
         val id: ProviderId                 = ProviderId("fixturecloud")
         val configSpec: ProviderConfigSpec = ProviderConfigSpec()
 
-        def buildConfig(providerName: String, section: org.llm4s.config.ProvidersConfigModel.NamedProviderConfig)(using
-          org.llm4s.llmconnect.config.ContextWindowResolver
+        def buildConfig(
+          section: org.llm4s.config.NamedProviderConfig,
+          context: org.llm4s.llmconnect.spi.ProviderConfigContext
         ): org.llm4s.types.Result[org.llm4s.llmconnect.config.ProviderConfig] =
           Left(org.llm4s.error.ConfigurationError("replacement"))
 
-        def buildClient(
+        def build(
           config: org.llm4s.llmconnect.config.ProviderConfig,
-          options: org.llm4s.llmconnect.LlmClientOptions
-        )(using org.llm4s.model.ModelRegistryService): org.llm4s.types.Result[org.llm4s.llmconnect.LLMClient] =
+          context: org.llm4s.llmconnect.spi.ProviderBuildContext
+        ): org.llm4s.types.Result[org.llm4s.llmconnect.LLMClient] =
           Left(org.llm4s.error.ConfigurationError("replacement"))
 
       val registry = ProviderRegistry.discover(loaderFor("good")).withProvider(replacement)
 
-      registry.get(ProviderId("fixturecloud")) shouldBe Right(replacement)
+      registry.resolve(ProviderId("fixturecloud")) shouldBe Right(replacement)
       registry.ids.count(_ == "fixturecloud") shouldBe 1
       // Overriding must not discard the diagnostics from the scan.
       registry.report.discovered shouldBe true
@@ -221,7 +222,7 @@ class ProviderDiscoverySpec extends AnyWordSpec with Matchers:
     "say nothing about discovery when the registry was built explicitly" in {
       val message = ProviderRegistry
         .of()
-        .get(ProviderId("moonbeam"))
+        .resolve(ProviderId("moonbeam"))
         .left
         .toOption
         .getOrElse(fail("expected an unresolved-provider error"))

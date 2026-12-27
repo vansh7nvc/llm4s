@@ -1,6 +1,7 @@
 package org.llm4s.llmconnect.provider
 
-import org.llm4s.llmconnect.model.{ AssistantMessage, StreamedChunk, ThinkingBlock, ToolCall }
+import org.llm4s.llmconnect.model.{ AssistantMessage, FinishReason, StreamedChunk, ThinkingBlock, ToolCall, ToolCallId }
+import org.llm4s.types.ProviderModelTypes.ProviderId
 
 import scala.collection.mutable.ArrayBuffer
 import scala.util.Try
@@ -26,7 +27,7 @@ import scala.util.Try
  *    can deliver it on a part with empty text.
  *  - '''Never merge''' a part that has a signature with one that has none, and never combine two signed parts.
  *
- * A signature is therefore kept as a sealed [[ThinkingBlock.Opaque]] block of the client's own provider id
+ * A signature is therefore kept as a sealed [[org.llm4s.llmconnect.model.ThinkingBlock.Opaque ThinkingBlock.Opaque]] block of the client's own provider id
  * (`gemini` or `vertexai`: the two are separate signing authorities here, because nothing in Google's
  * documentation says a signature from one validates on the other), beside the message content and tool
  * calls it was produced with, and is bound and replayed through [[ThinkingReplay]] like every other sealed
@@ -63,6 +64,21 @@ private[provider] object GeminiThoughtSignatures {
   )
 
   /**
+   * The `parts` of a candidate's `content`, or none when either key is absent. Gemini omits `parts` when the model
+   * wrote nothing, as when a thinking model spends the whole `maxOutputTokens` thinking (`finishReason`
+   * `MAX_TOKENS`, its usage still reported): that is an empty answer, in `complete` as in a stream, not an error.
+   * A candidate with no `content` that Gemini blocked is caught before this, by [[GeminiBlocked]].
+   */
+  def partsOf(candidate: ujson.Value): Seq[ujson.Value] =
+    candidate.objOpt
+      .flatMap(_.get("content"))
+      .flatMap(_.objOpt)
+      .flatMap(_.get("parts"))
+      .flatMap(_.arrOpt)
+      .map(_.toSeq)
+      .getOrElse(Seq.empty)
+
+  /**
    * Splits `parts` into the answer text, the thought-summary text, the function calls and the signature
    * blocks, in part order.
    *
@@ -71,7 +87,7 @@ private[provider] object GeminiThoughtSignatures {
    *                   response, the text streamed so far for a stream chunk
    * @param newId      makes the id of a function call that arrives without `functionCall.id`
    */
-  def parse(provider: String, parts: Seq[ujson.Value], textOffset: Int, newId: () => String): Parsed = {
+  def parse(provider: ProviderId, parts: Seq[ujson.Value], textOffset: Int, newId: () => String): Parsed = {
     val text       = new StringBuilder
     val thought    = new StringBuilder
     val calls      = ArrayBuffer.empty[ToolCall]
@@ -84,10 +100,11 @@ private[provider] object GeminiThoughtSignatures {
         val fc = part("functionCall")
         // Gemini may populate the optional functionCall.id, and a populated id must be echoed by the
         // matching functionResponse, so it becomes the tool call's own id; a UUID only when absent.
-        val id   = fc.objOpt.flatMap(_.get("id")).flatMap(_.strOpt).filter(_.nonEmpty).getOrElse(newId())
-        val call = ToolCall(id = id, name = fc("name").str, arguments = fc.obj.getOrElse("args", ujson.Obj()))
+        val id = fc.objOpt.flatMap(_.get("id")).flatMap(_.strOpt).filter(_.nonEmpty).getOrElse(newId())
+        val call =
+          ToolCall(id = ToolCallId(id), name = fc("name").str, arguments = fc.obj.getOrElse("args", ujson.Obj()))
         calls += call
-        signature.foreach(s => signatures += callBlock(provider, call.id, fc, s))
+        signature.foreach(s => signatures += callBlock(provider, call.id.asString, fc, s))
       } else if (isThought(part)) {
         obj.flatMap(_.get("text")).flatMap(_.strOpt).foreach(thought.append)
       } else {
@@ -106,12 +123,12 @@ private[provider] object GeminiThoughtSignatures {
    * The messages given here have already been through [[ThinkingReplay.replayable]], so any signature that
    * is still on a message is valid for this request.
    */
-  def parts(provider: String, message: AssistantMessage): Seq[ujson.Value] = {
+  def parts(provider: ProviderId, message: AssistantMessage): Seq[ujson.Value] = {
     val signed = Replay.from(provider, message.thinking)
-    val text   = message.contentOpt.fold(Seq.empty[ujson.Value])(textParts(_, signed.text))
+    val text   = message.text.fold(Seq.empty[ujson.Value])(textParts(_, signed.text))
     val calls = message.toolCalls.map { tc =>
       def rebuilt = ujson.Obj("functionCall" -> ujson.Obj("name" -> tc.name, "args" -> tc.arguments))
-      val part = signed.calls.get(tc.id) match {
+      val part = signed.calls.get(tc.id.asString) match {
         case Some(SignedCall(sig, Some(fc))) if matchesCall(fc, tc) =>
           // the signed part goes back exactly as returned: same id (or none), args present or absent
           val p = ujson.Obj("functionCall" -> fc)
@@ -135,15 +152,15 @@ private[provider] object GeminiThoughtSignatures {
    * first carrying the text and the thought, the last carrying the finish reason; or a single chunk when
    * there is no call.
    */
-  def chunks(parsed: Parsed, messageId: String, finishReason: Option[String]): Seq[StreamedChunk] = {
+  def chunks(parsed: Parsed, messageId: String, finishReason: Option[FinishReason]): Seq[StreamedChunk] = {
     val content = Option.when(parsed.text.nonEmpty)(parsed.text)
     val thought = Option.when(parsed.thought.nonEmpty)(parsed.thought)
     if (parsed.calls.isEmpty)
       Seq(
         StreamedChunk(
           id = messageId,
-          content = content,
-          toolCall = None,
+          contentDelta = content,
+          toolCallDelta = None,
           finishReason = finishReason,
           thinkingDelta = thought
         )
@@ -154,8 +171,8 @@ private[provider] object GeminiThoughtSignatures {
         val last  = i == parsed.calls.size - 1
         StreamedChunk(
           id = messageId,
-          content = if (first) content else None,
-          toolCall = Some(call),
+          contentDelta = if (first) content else None,
+          toolCallDelta = Some(call),
           finishReason = if (last) finishReason else None,
           thinkingDelta = if (first) thought else None
         )
@@ -166,10 +183,10 @@ private[provider] object GeminiThoughtSignatures {
 
   // `fc` is the functionCall object exactly as Gemini returned it (its optional `id`, `args` present
   // or absent), so the signed part can be replayed exactly as received, as Google requires.
-  private def callBlock(provider: String, callId: String, fc: ujson.Value, signature: String): ThinkingBlock =
+  private def callBlock(provider: ProviderId, callId: String, fc: ujson.Value, signature: String): ThinkingBlock =
     ThinkingBlock.Opaque(provider, ujson.Obj("call" -> callId, "fc" -> fc, "sig" -> signature).render())
 
-  private def textBlock(provider: String, at: Int, text: String, signature: String): ThinkingBlock =
+  private def textBlock(provider: ProviderId, at: Int, text: String, signature: String): ThinkingBlock =
     ThinkingBlock.Opaque(provider, ujson.Obj("at" -> at, "text" -> text, "sig" -> signature).render())
 
   /**
@@ -181,7 +198,7 @@ private[provider] object GeminiThoughtSignatures {
   private def matchesCall(fc: ujson.Value, tc: ToolCall): Boolean =
     fc.objOpt.exists { o =>
       o.get("name").flatMap(_.strOpt).contains(tc.name) &&
-      o.get("id").flatMap(_.strOpt).filter(_.nonEmpty).forall(_ == tc.id) &&
+      o.get("id").flatMap(_.strOpt).filter(_.nonEmpty).forall(_ == tc.id.asString) &&
       o.get("args").fold(tc.arguments == (ujson.Obj(): ujson.Value))(_ == tc.arguments)
     }
 
@@ -198,7 +215,7 @@ private[provider] object GeminiThoughtSignatures {
   final private case class Replay(calls: Map[String, SignedCall], text: Seq[(Int, String, String)])
 
   private object Replay {
-    def from(provider: String, thinking: Seq[ThinkingBlock]): Replay = {
+    def from(provider: ProviderId, thinking: Seq[ThinkingBlock]): Replay = {
       val parsed = thinking.flatMap {
         case ThinkingBlock.Opaque(p, data) if p == provider => Try(ujson.read(data)).toOption.flatMap(_.objOpt)
         case _                                              => None

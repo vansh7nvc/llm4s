@@ -1,5 +1,6 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.funsuite.AnyFunSuite
 import org.llm4s.llmconnect.config.VertexAIConfig
 import org.llm4s.metrics.MockMetricsCollector
@@ -12,7 +13,7 @@ class VertexAIClientSpec extends AnyFunSuite {
   private val testConfig = VertexAIConfig(
     projectId = "my-gcp-project",
     location = "us-central1",
-    model = "gemini-2.0-flash",
+    model = ModelName("gemini-2.0-flash"),
     credentialFilePath = None,
     contextWindow = 1048576,
     reserveCompletion = 8192
@@ -35,17 +36,17 @@ class VertexAIClientSpec extends AnyFunSuite {
   test("vertex ai client returns correct context window") {
     val client = new VertexAIClient(testConfig)
 
-    assert(client.getContextWindow() == 1048576)
+    assert(client.contextWindow == 1048576)
   }
 
   test("vertex ai client returns correct reserve completion") {
     val client = new VertexAIClient(testConfig)
 
-    assert(client.getReserveCompletion() == 8192)
+    assert(client.reserveCompletion == 8192)
   }
 
   test("vertex ai client computes correct base URL from location") {
-    val config = testConfig.copy(location = "europe-west4")
+    val config = testConfig.withLocation("europe-west4")
 
     assert(config.computedBaseUrl == "https://europe-west4-aiplatform.googleapis.com/v1")
   }

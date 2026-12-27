@@ -1,9 +1,9 @@
 package org.llm4s.trace
 
-import org.llm4s.llmconnect.model.{ Completion, TokenUsage }
 import org.llm4s.trace.model._
 import org.llm4s.trace.store.TraceStore
-import org.llm4s.types.{ Result, TraceId }
+import org.llm4s.trace.model.TraceId
+import org.llm4s.types.Result
 import org.llm4s.util.LiftToResult
 
 import java.util.UUID
@@ -18,196 +18,210 @@ import java.util.UUID
  *
  *  @param store          destination for all recorded spans
  *  @param initialTraceId optional fixed trace ID; a random UUID is used when absent
+ *  @param maxPlacedTraces how many placed traces (design 4.58) the collector remembers having registered in the store
+ *                        (default 1024, least recently used dropped first). A trace it no longer remembers is read
+ *                        from the store on its next event. A trace deleted from the store while the collector still
+ *                        remembers it is registered again when it is dropped from this memory or when its root span
+ *                        is next traced.
  *  @tparam F             effect type of the backing store; an implicit [[org.llm4s.util.LiftToResult]]
  *                        instance must be available to bridge `F[A]` into `Result[A]`
  */
 class TraceCollectorTracing[F[_]](
   store: TraceStore[F],
-  initialTraceId: Option[TraceId] = None
+  initialTraceId: Option[TraceId] = None,
+  maxPlacedTraces: Int = TraceCollectorTracing.DefaultMaxPlacedTraces
 )(implicit lift: LiftToResult[F])
-    extends Tracing {
+    extends Tracing
+    with TraceScrubbing.ScrubsKnownSecrets {
 
   val traceId: TraceId = initialTraceId.getOrElse(TraceId(UUID.randomUUID().toString))
 
-  override def traceEvent(event: TraceEvent): Result[Unit] =
-    lift(store.saveSpan(eventToSpan(event)))
-
-  override def traceToolCall(toolName: String, input: String, output: String): Result[Unit] =
-    lift(
-      store.saveSpan(
-        Span
-          .start(traceId, s"tool:$toolName", SpanKind.ToolCall)
-          .withAttribute("tool_name", SpanValue.StringValue(toolName))
-          .withAttribute("input", SpanValue.StringValue(input))
-          .withAttribute("output", SpanValue.StringValue(output))
-          .end()
-          .withStatus(SpanStatus.Ok)
-      )
-    )
-
-  override def traceError(error: Throwable, context: String): Result[Unit] = {
-    val errorMessage = Option(error.getMessage).getOrElse("")
-    lift(
-      store.saveSpan(
-        Span
-          .start(traceId, "error", SpanKind.Internal)
-          .withAttribute("error_type", SpanValue.StringValue(error.getClass.getSimpleName))
-          .withAttribute("error_message", SpanValue.StringValue(errorMessage))
-          .withAttribute("context", SpanValue.StringValue(context))
-          .end()
-          .withStatus(SpanStatus.Error(s"${error.getClass.getSimpleName}: $errorMessage"))
-      )
-    )
+  // every registered credential is scrubbed before the span is stored (#1965)
+  override def traceEvent(event: TraceEvent): Result[Unit] = {
+    val scrubbed = TraceScrubbing.event(event)
+    scrubbed.span
+      .fold[Result[Unit]](Right(()))(registered)
+      .flatMap(_ => lift(store.saveSpan(TraceCollectorTracing.scrubbed(eventToSpan(scrubbed)))))
   }
 
-  override def traceCompletion(completion: Completion, model: String): Result[Unit] =
-    lift(
-      store.saveSpan(
-        Span
-          .start(traceId, s"llm:$model", SpanKind.LlmCall)
-          .withAttribute("model", SpanValue.StringValue(model))
-          .withAttribute("completion_id", SpanValue.StringValue(completion.id))
-          .withAttribute("tool_calls_count", SpanValue.LongValue(completion.message.toolCalls.length.toLong))
-          .withAttribute("content_length", SpanValue.LongValue(completion.message.content.length.toLong))
-          .end()
-          .withStatus(SpanStatus.Ok)
-      )
-    )
+  // the placed traces this collector has made sure the store holds, with the start it stored, the least recently used
+  // dropped once there are more than `maxPlacedTraces`; guarded by itself
+  private val placedTraces = new java.util.LinkedHashMap[String, java.time.Instant](16, 0.75f, true) {
+    override def removeEldestEntry(eldest: java.util.Map.Entry[String, java.time.Instant]): Boolean =
+      size() > maxPlacedTraces
+  }
 
-  override def traceTokenUsage(usage: TokenUsage, model: String, operation: String): Result[Unit] =
-    lift(
-      store.saveSpan(
-        Span
-          .start(traceId, s"tokens:$operation", SpanKind.Internal)
-          .withAttribute("model", SpanValue.StringValue(model))
-          .withAttribute("operation", SpanValue.StringValue(operation))
-          .withAttribute("prompt_tokens", SpanValue.LongValue(usage.promptTokens.toLong))
-          .withAttribute("completion_tokens", SpanValue.LongValue(usage.completionTokens.toLong))
-          .withAttribute("total_tokens", SpanValue.LongValue(usage.totalTokens.toLong))
-          .end()
-          .withStatus(SpanStatus.Ok)
-      )
-    )
+  private[trace] def placedTraceCount: Int = placedTraces.synchronized(placedTraces.size())
 
-  private def eventToSpan(event: TraceEvent): Span = eventToSpan(event, SpanId.generate())
+  /**
+   * Makes sure the store holds the trace a placed event is in (design 4.58) before its span is saved, so the trace can
+   * be read, queried and deleted like the collector's own: created at the first event seen in it unless the store has
+   * it already. Events arrive in any order - a run's own span is traced after its events - so the trace's start is the
+   * earliest start seen, and a root span (one without a parent, such as a top-level run's) is recorded as its root and
+   * sets the start to its own.
+   */
+  private def registered(placed: TraceSpan): Result[Unit] = {
+    val id   = TraceId(placed.context.traceId)
+    val root = if (placed.parent.isEmpty) Some(SpanId(placed.context.spanId)) else None
+    // one registration at a time, so two cannot read the trace and overwrite each other's save; remembered only once
+    // the store has it, so a failed read or save is tried again with the next event
+    placedTraces.synchronized {
+      Option(placedTraces.get(id.value)) match {
+        case Some(start) if root.isEmpty && !placed.startedAt.isBefore(start) => Right(())
+        case _ =>
+          lift(store.getTrace(id))
+            .flatMap { existing =>
+              val found = existing.getOrElse(Trace.start(id).copy(startTime = placed.startedAt))
+              val trace = root match {
+                case Some(r) => found.copy(rootSpanId = Some(r), startTime = placed.startedAt)
+                case None    => found.copy(startTime = Seq(found.startTime, placed.startedAt).min)
+              }
+              lift(store.saveTrace(trace)).map(_ => trace.startTime)
+            }
+            .map(start => placedTraces.put(id.value, start))
+            .map(_ => ())
+      }
+    }
+  }
+
+  /**
+   * The span an event becomes. An event placed in a trace (design 4.58) keeps its placement: its own trace and span
+   * ids, its parent and its start, so the collector holds each run's tree rather than one flat trace; any other event
+   * is a span of this collector's trace, as before.
+   */
+  private def eventToSpan(event: TraceEvent): Span =
+    event.span match {
+      case Some(placed) =>
+        eventToSpan(event, SpanId(placed.context.spanId)).copy(
+          traceId = TraceId(placed.context.traceId),
+          parentSpanId = placed.parent.map(p => SpanId(p.spanId)),
+          startTime = placed.startedAt
+        )
+      case None => eventToSpan(event, SpanId.generate())
+    }
 
   private[trace] def eventToSpan(event: TraceEvent, spanId: SpanId): Span = {
     val spanName = event.eventType
 
+    // every event is read by field, never by position: a positional pattern stops compiling when an event grows
     event match {
-      case TraceEvent.AgentInitialized(query, tools, ts) =>
-        Span(
-          spanId = spanId,
-          traceId = traceId,
-          parentSpanId = None,
-          name = spanName,
-          kind = SpanKind.AgentCall,
-          startTime = ts,
-          endTime = Some(ts),
-          status = SpanStatus.Ok,
-          attributes = Map(
-            "query" -> SpanValue.StringValue(query),
-            "tools" -> SpanValue.StringListValue(tools.toList)
-          )
-        )
-
-      case TraceEvent.CompletionReceived(id, model, toolCalls, content, ts) =>
+      case e: TraceEvent.CompletionReceived =>
+        val attributes = Map(
+          "completion_id"    -> SpanValue.StringValue(e.id),
+          "model"            -> SpanValue.StringValue(e.model.asString),
+          "tool_calls_count" -> SpanValue.LongValue(e.toolCalls.toLong),
+          "content"          -> SpanValue.StringValue(e.content)
+        ) ++ e.servedTier.map(t => "service_tier" -> SpanValue.StringValue(TraceEvent.serviceTierName(t)))
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.LlmCall,
-          startTime = ts,
-          endTime = Some(ts),
+          startTime = e.timestamp,
+          endTime = Some(e.timestamp),
           status = SpanStatus.Ok,
-          attributes = Map(
-            "completion_id"    -> SpanValue.StringValue(id),
-            "model"            -> SpanValue.StringValue(model),
-            "tool_calls_count" -> SpanValue.LongValue(toolCalls.toLong),
-            "content"          -> SpanValue.StringValue(content)
-          )
+          attributes = attributes
         )
 
-      case TraceEvent.ToolExecuted(name, input, output, duration, success, ts) =>
+      case e: TraceEvent.ToolExecuted =>
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.ToolCall,
-          startTime = ts.minusMillis(duration.toMillis),
-          endTime = Some(ts),
-          status = if (success) SpanStatus.Ok else SpanStatus.Error(s"Tool $name failed"),
+          startTime = e.timestamp.minusMillis(e.duration.toMillis),
+          endTime = Some(e.timestamp),
+          status = if (e.success) SpanStatus.Ok else SpanStatus.Error(s"Tool ${e.name} failed"),
           attributes = Map(
-            "tool_name"   -> SpanValue.StringValue(name),
-            "input"       -> SpanValue.StringValue(input),
-            "output"      -> SpanValue.StringValue(output),
-            "duration_ms" -> SpanValue.LongValue(duration.toMillis),
-            "success"     -> SpanValue.BooleanValue(success)
+            "tool_name"   -> SpanValue.StringValue(e.name),
+            "input"       -> SpanValue.StringValue(e.input),
+            "output"      -> SpanValue.StringValue(e.output),
+            "duration_ms" -> SpanValue.LongValue(e.duration.toMillis),
+            "success"     -> SpanValue.BooleanValue(e.success)
           )
         )
 
-      case TraceEvent.ErrorOccurred(error, context, ts) =>
-        val errorMessage = Option(error.getMessage).getOrElse("")
+      case e: TraceEvent.ErrorOccurred =>
+        // a content-filtered reply's billed tokens (#2676)
+        val tokens = e.usage.toSeq.flatMap(u =>
+          Seq(
+            "prompt_tokens"     -> SpanValue.LongValue(u.promptTokens.toLong),
+            "completion_tokens" -> SpanValue.LongValue(u.completionTokens.toLong),
+            "output_tokens"     -> SpanValue.LongValue(u.totalOutputTokens.toLong),
+            "total_tokens"      -> SpanValue.LongValue(u.totalTokens.toLong)
+          )
+        )
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.Internal,
-          startTime = ts,
-          endTime = Some(ts),
-          status = SpanStatus.Error(s"${error.getClass.getSimpleName}: $errorMessage"),
+          startTime = e.timestamp,
+          endTime = Some(e.timestamp),
+          status = SpanStatus.Error(s"${e.errorType}: ${e.message}"),
           attributes = Map(
-            "error_type"    -> SpanValue.StringValue(error.getClass.getSimpleName),
-            "error_message" -> SpanValue.StringValue(errorMessage),
-            "context"       -> SpanValue.StringValue(context)
-          )
+            "error_type"    -> SpanValue.StringValue(e.errorType),
+            "error_message" -> SpanValue.StringValue(e.message),
+            "context"       -> SpanValue.StringValue(e.context)
+          ) ++ tokens
         )
 
-      case TraceEvent.TokenUsageRecorded(usage, model, operation, ts) =>
+      case e: TraceEvent.TokenUsageRecorded =>
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.Internal,
-          startTime = ts,
-          endTime = Some(ts),
+          startTime = e.timestamp,
+          endTime = Some(e.timestamp),
           status = SpanStatus.Ok,
           attributes = Map(
-            "model"             -> SpanValue.StringValue(model),
-            "operation"         -> SpanValue.StringValue(operation),
-            "prompt_tokens"     -> SpanValue.LongValue(usage.promptTokens.toLong),
-            "completion_tokens" -> SpanValue.LongValue(usage.completionTokens.toLong),
-            "total_tokens"      -> SpanValue.LongValue(usage.totalTokens.toLong)
+            "model"             -> SpanValue.StringValue(e.model.asString),
+            "operation"         -> SpanValue.StringValue(e.operation),
+            "prompt_tokens"     -> SpanValue.LongValue(e.usage.promptTokens.toLong),
+            "completion_tokens" -> SpanValue.LongValue(e.usage.completionTokens.toLong),
+            "thinking_tokens"   -> SpanValue.LongValue(e.usage.thinkingTokens.getOrElse(0).toLong),
+            "output_tokens"     -> SpanValue.LongValue(e.usage.totalOutputTokens.toLong),
+            "total_tokens"      -> SpanValue.LongValue(e.usage.totalTokens.toLong)
           )
         )
 
-      case TraceEvent.AgentRunEnded(threadId, runId, agent, status, messages, usage, ts) =>
+      case run: TraceEvent.AgentRunEnded =>
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.AgentCall,
-          startTime = ts,
-          endTime = Some(ts),
-          status = SpanStatus.Ok,
+          startTime = run.timestamp,
+          endTime = Some(run.timestamp),
+          status = if (run.status.isError) SpanStatus.Error(s"Agent run ${run.status.name}") else SpanStatus.Ok,
           attributes = Map(
-            "thread_id"     -> SpanValue.StringValue(threadId),
-            "run_id"        -> SpanValue.StringValue(runId),
-            "agent"         -> SpanValue.StringValue(agent),
-            "status"        -> SpanValue.StringValue(status),
-            "message_count" -> SpanValue.LongValue(messages.size.toLong),
-            "input_tokens"  -> SpanValue.LongValue(usage.inputTokens),
-            "output_tokens" -> SpanValue.LongValue(usage.outputTokens)
-          )
+            "thread_id"     -> SpanValue.StringValue(run.threadId),
+            "run_id"        -> SpanValue.StringValue(run.runId),
+            "agent"         -> SpanValue.StringValue(run.agent),
+            "status"        -> SpanValue.StringValue(run.status.name),
+            "message_count" -> SpanValue.LongValue(run.messages.size.toLong),
+            "input_tokens"  -> SpanValue.LongValue(run.usage.inputTokens),
+            "output_tokens" -> SpanValue.LongValue(run.usage.outputTokens)
+          ) ++ run.parentThreadId.map(id => "parent_thread_id" -> SpanValue.StringValue(id)) ++
+            run.parentRunId.map(id => "parent_run_id" -> SpanValue.StringValue(id)) ++
+            run.userId.map(id => "user_id" -> SpanValue.StringValue(id)) ++
+            run.blockedBy.map(guardrail => "blocked_by" -> SpanValue.StringValue(guardrail)) ++
+            run.activeAgent.map(agent => "active_agent" -> SpanValue.StringValue(agent))
         )
 
-      case TraceEvent.CustomEvent(name, data, ts) =>
-        val attrs = data.obj.map { case (k, v) =>
+      case e: TraceEvent.CustomEvent =>
+        // data that is not an object (an application's own event may carry any JSON) is one attribute, `data`
+        val fields = e.data match {
+          case o: ujson.Obj => o
+          case other        => ujson.Obj("data" -> other)
+        }
+        val attrs = fields.obj.map { case (k, v) =>
           k -> (v match {
             case ujson.Str(s)   => SpanValue.StringValue(s)
             case ujson.Num(n)   => SpanValue.DoubleValue(n)
@@ -220,150 +234,136 @@ class TraceCollectorTracing[F[_]](
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
-          name = s"custom:$name",
+          name = s"custom:${e.name}",
           kind = SpanKind.Internal,
-          startTime = ts,
-          endTime = Some(ts),
-          status = SpanStatus.Ok,
+          startTime = e.timestamp,
+          endTime = Some(e.timestamp),
+          status = LangfuseTracing.erroredTool(e).fold[SpanStatus](SpanStatus.Ok) { tool =>
+            SpanStatus.Error(s"Tool $tool failed")
+          },
           attributes = attrs
         )
 
-      case TraceEvent.EmbeddingUsageRecorded(usage, model, operation, inputCount, ts) =>
+      case e: TraceEvent.EmbeddingUsageRecorded =>
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.Embedding,
-          startTime = ts,
-          endTime = Some(ts),
+          startTime = e.timestamp,
+          endTime = Some(e.timestamp),
           status = SpanStatus.Ok,
           attributes = Map(
-            "model"         -> SpanValue.StringValue(model),
-            "operation"     -> SpanValue.StringValue(operation),
-            "input_count"   -> SpanValue.LongValue(inputCount.toLong),
-            "prompt_tokens" -> SpanValue.LongValue(usage.promptTokens.toLong),
-            "total_tokens"  -> SpanValue.LongValue(usage.totalTokens.toLong)
+            "model"         -> SpanValue.StringValue(e.model.asString),
+            "operation"     -> SpanValue.StringValue(e.operation),
+            "input_count"   -> SpanValue.LongValue(e.inputCount.toLong),
+            "prompt_tokens" -> SpanValue.LongValue(e.usage.promptTokens.toLong),
+            "total_tokens"  -> SpanValue.LongValue(e.usage.totalTokens.toLong)
           )
         )
 
-      case TraceEvent.CostRecorded(costUsd, model, operation, tokenCount, costType, ts) =>
+      case e: TraceEvent.CostRecorded =>
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.Internal,
-          startTime = ts,
-          endTime = Some(ts),
+          startTime = e.timestamp,
+          endTime = Some(e.timestamp),
           status = SpanStatus.Ok,
           attributes = Map(
-            "cost_usd"    -> SpanValue.DoubleValue(costUsd),
-            "model"       -> SpanValue.StringValue(model),
-            "operation"   -> SpanValue.StringValue(operation),
-            "token_count" -> SpanValue.LongValue(tokenCount.toLong),
-            "cost_type"   -> SpanValue.StringValue(costType)
+            "cost_usd"    -> SpanValue.DoubleValue(e.costUsd),
+            "model"       -> SpanValue.StringValue(e.model.asString),
+            "operation"   -> SpanValue.StringValue(e.operation),
+            "token_count" -> SpanValue.LongValue(e.tokenCount.toLong),
+            "cost_type"   -> SpanValue.StringValue(e.costType)
           )
         )
 
-      case TraceEvent.RAGOperationCompleted(
-            operation,
-            duration,
-            embeddingTokens,
-            llmPromptTokens,
-            llmCompletionTokens,
-            totalCostUsd,
-            ts
-          ) =>
+      case e: TraceEvent.RAGOperationCompleted =>
         val baseAttrs: Map[String, SpanValue] = Map(
-          "operation"   -> SpanValue.StringValue(operation),
-          "duration_ms" -> SpanValue.LongValue(duration.toMillis)
+          "operation"   -> SpanValue.StringValue(e.operation),
+          "duration_ms" -> SpanValue.LongValue(e.duration.toMillis)
         )
-        val embeddingAttr  = embeddingTokens.map(v => "embedding_tokens" -> SpanValue.LongValue(v.toLong))
-        val promptAttr     = llmPromptTokens.map(v => "llm_prompt_tokens" -> SpanValue.LongValue(v.toLong))
-        val completionAttr = llmCompletionTokens.map(v => "llm_completion_tokens" -> SpanValue.LongValue(v.toLong))
-        val costAttr       = totalCostUsd.map(v => "total_cost_usd" -> SpanValue.DoubleValue(v))
-        val attrs          = baseAttrs ++ embeddingAttr ++ promptAttr ++ completionAttr ++ costAttr
+        val embeddingAttr  = e.embeddingTokens.map(v => "embedding_tokens" -> SpanValue.LongValue(v.toLong))
+        val promptAttr     = e.llmPromptTokens.map(v => "llm_prompt_tokens" -> SpanValue.LongValue(v.toLong))
+        val completionAttr = e.llmCompletionTokens.map(v => "llm_completion_tokens" -> SpanValue.LongValue(v.toLong))
+        val costAttr       = e.totalCostUsd.map(v => "total_cost_usd" -> SpanValue.DoubleValue(v))
+        val stageAttrs = e.stageDurations.map { case (stage, d) =>
+          s"stage_${stage}_ms" -> SpanValue.LongValue(d.toMillis)
+        }
+        val attrs = baseAttrs ++ embeddingAttr ++ promptAttr ++ completionAttr ++ costAttr ++ stageAttrs
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.Rag,
-          startTime = ts.minusMillis(duration.toMillis),
-          endTime = Some(ts),
+          startTime = e.timestamp.minusMillis(e.duration.toMillis),
+          endTime = Some(e.timestamp),
           status = SpanStatus.Ok,
           attributes = attrs
         )
 
-      case TraceEvent.CacheHit(similarity, threshold, ts) =>
+      case e: TraceEvent.CacheHit =>
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.Cache,
-          startTime = ts,
-          endTime = Some(ts),
+          startTime = e.timestamp,
+          endTime = Some(e.timestamp),
           status = SpanStatus.Ok,
           attributes = Map(
-            "similarity" -> SpanValue.DoubleValue(similarity),
-            "threshold"  -> SpanValue.DoubleValue(threshold),
+            "similarity" -> SpanValue.DoubleValue(e.similarity),
+            "threshold"  -> SpanValue.DoubleValue(e.threshold),
             "hit"        -> SpanValue.BooleanValue(true)
           )
         )
 
-      case TraceEvent.CacheMiss(reason, ts) =>
+      case e: TraceEvent.CacheMiss =>
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.Cache,
-          startTime = ts,
-          endTime = Some(ts),
+          startTime = e.timestamp,
+          endTime = Some(e.timestamp),
           status = SpanStatus.Ok,
           attributes = Map(
-            "reason" -> SpanValue.StringValue(reason.value),
+            "reason" -> SpanValue.StringValue(e.reason.value),
             "hit"    -> SpanValue.BooleanValue(false)
           )
         )
 
-      case TraceEvent.ImageGenerationCompleted(
-            model,
-            provider,
-            operation,
-            imageCount,
-            size,
-            quality,
-            duration,
-            costUsd,
-            success,
-            errorMessage,
-            ts
-          ) =>
+      case e: TraceEvent.ImageGenerationCompleted =>
         val baseAttrs: Map[String, SpanValue] = Map(
-          "model"       -> SpanValue.StringValue(model),
-          "provider"    -> SpanValue.StringValue(provider),
-          "operation"   -> SpanValue.StringValue(operation),
-          "image_count" -> SpanValue.LongValue(imageCount.toLong),
-          "size"        -> SpanValue.StringValue(size),
-          "quality"     -> SpanValue.StringValue(quality),
-          "duration_ms" -> SpanValue.LongValue(duration.toMillis),
-          "success"     -> SpanValue.BooleanValue(success)
+          "model"       -> SpanValue.StringValue(e.model.asString),
+          "operation"   -> SpanValue.StringValue(e.operation),
+          "image_count" -> SpanValue.LongValue(e.imageCount.toLong),
+          "size"        -> SpanValue.StringValue(e.size),
+          "quality"     -> SpanValue.StringValue(e.quality),
+          "duration_ms" -> SpanValue.LongValue(e.duration.toMillis),
+          "success"     -> SpanValue.BooleanValue(e.success)
         )
-        val costAttr  = costUsd.map(v => "cost_usd" -> SpanValue.DoubleValue(v))
-        val errorAttr = errorMessage.map(v => "error_message" -> SpanValue.StringValue(v))
-        val attrs     = baseAttrs ++ costAttr ++ errorAttr
+        val providerAttr = e.provider.map(p => "provider" -> SpanValue.StringValue(p.asString))
+        val costAttr     = e.costUsd.map(v => "cost_usd" -> SpanValue.DoubleValue(v))
+        val errorAttr    = e.errorMessage.map(v => "error_message" -> SpanValue.StringValue(v))
+        val attrs        = baseAttrs ++ providerAttr ++ costAttr ++ errorAttr
         Span(
           spanId = spanId,
           traceId = traceId,
           parentSpanId = None,
           name = spanName,
           kind = SpanKind.Internal,
-          startTime = ts.minusMillis(duration.toMillis),
-          endTime = Some(ts),
-          status = if (success) SpanStatus.Ok else SpanStatus.Error(errorMessage.getOrElse("Image generation failed")),
+          startTime = e.timestamp.minusMillis(e.duration.toMillis),
+          endTime = Some(e.timestamp),
+          status =
+            if (e.success) SpanStatus.Ok else SpanStatus.Error(e.errorMessage.getOrElse("Image generation failed")),
           attributes = attrs
         )
     }
@@ -371,6 +371,31 @@ class TraceCollectorTracing[F[_]](
 }
 
 object TraceCollectorTracing {
+
+  /** How many placed traces a collector remembers having registered in its store, by default. */
+  val DefaultMaxPlacedTraces: Int = 1024
+
+  /**
+   * `span` with every registered credential scrubbed from its name, status message and string attributes, and its
+   * events': the span joins event fields into strings no single field held (#1965).
+   */
+  private def scrubbed(span: Span): Span = {
+    def value(v: SpanValue): SpanValue = v match {
+      case SpanValue.StringValue(s)     => SpanValue.StringValue(TraceScrubbing.text(s))
+      case SpanValue.StringListValue(l) => SpanValue.StringListValue(l.map(TraceScrubbing.text))
+      case other                        => other
+    }
+    def attributes(a: Map[String, SpanValue]) = a.map { case (k, v) => TraceScrubbing.text(k) -> value(v) }
+    span.copy(
+      name = TraceScrubbing.text(span.name),
+      status = span.status match {
+        case SpanStatus.Error(message) => SpanStatus.Error(TraceScrubbing.text(message))
+        case other                     => other
+      },
+      attributes = attributes(span.attributes),
+      events = span.events.map(e => e.copy(name = TraceScrubbing.text(e.name), attributes = attributes(e.attributes)))
+    )
+  }
 
   def apply[F[_]](store: TraceStore[F])(implicit lift: LiftToResult[F]): Result[TraceCollectorTracing[F]] = {
     val tracer = new TraceCollectorTracing[F](store)

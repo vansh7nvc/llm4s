@@ -14,6 +14,8 @@ import org.slf4j.LoggerFactory
  * {{{
  * sbt "samples/runMain org.llm4s.samples.basic.GeminiTestExample"
  * }}}
+ *
+ * @needs api-key `GOOGLE_API_KEY`, with a `gemini` section selected as the default provider
  */
 
 object GeminiTestExample {
@@ -84,15 +86,14 @@ object GeminiTestExample {
 
     val result = client.streamComplete(
       conversation,
-      CompletionOptions(),
-      onChunk = { chunk =>
-        chunkCount += 1
-        chunk.content.foreach { c =>
-          fullContent.append(c)
-          print(c)
-        }
+      CompletionOptions()
+    ) { chunk =>
+      chunkCount += 1
+      chunk.contentDelta.foreach { c =>
+        fullContent.append(c)
+        print(c)
       }
-    )
+    }
 
     println()
 
@@ -109,10 +110,9 @@ object GeminiTestExample {
   }
 
   private def testToolCalling(client: org.llm4s.llmconnect.LLMClient): Unit =
-    WeatherTool.toolSafe match {
+    WeatherTool.toolSafe.flatMap(tool => ToolRegistry.of(Seq(tool)).map(tool -> _)) match {
       case Left(err) => println(s"Failed to load weather tool: ${err.formatted}")
-      case Right(weatherTool) =>
-        val toolRegistry = new ToolRegistry(Seq(weatherTool))
+      case Right((weatherTool, toolRegistry)) =>
         val conversation = Conversation(
           Seq(
             SystemMessage(

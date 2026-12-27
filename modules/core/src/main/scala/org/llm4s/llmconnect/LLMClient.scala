@@ -1,20 +1,32 @@
 package org.llm4s.llmconnect
 
 import org.llm4s.annotation.Stable
-import org.llm4s.error.ValidationError
+import org.llm4s.error.{ ValidationError, ValidationUnsupportedError }
 import org.llm4s.llmconnect.model._
 import org.llm4s.toolapi.ObjectSchema
-import org.llm4s.types.{ HeadroomPercent, Result, TokenBudget }
+import org.llm4s.types.{ HeadroomPercent, Result }
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.util.BoundedJson
 
 import scala.util.Try
 
 /**
- * Core interface for interacting with Large Language Model providers.
+ * A connection to one model of one provider: the call every llm4s feature (agents, RAG, structured
+ * output) is built on.
  *
- * Abstracts communication with various LLM APIs (OpenAI, Azure OpenAI, Anthropic, etc.),
- * providing a unified interface for completion requests, streaming responses, and token management.
- * Implementations handle provider-specific authentication, message formatting, and tool calling.
+ * `complete` sends a [[org.llm4s.llmconnect.model.Conversation Conversation]] and returns the reply as a
+ * [[org.llm4s.llmconnect.model.Completion Completion]]; `streamComplete` delivers it chunk by chunk as it
+ * arrives. Every failure is a value, a `Left` of [[org.llm4s.error.LLMError LLMError]], never an exception.
+ * The provider's own wire format, authentication and tool-call encoding stay inside the implementation, so
+ * code written against this trait runs unchanged on any provider.
+ *
+ * Obtain one from configuration rather than constructing an implementation: read a provider section with
+ * `Llm4sConfig.defaultProvider()` (or `Llm4sConfig.provider(name)`) and pass it to
+ * [[LLMConnect.getClient]], with a `ModelRegistryService` and a `ProviderRegistry` in scope. A provider
+ * module on the classpath registers its provider; core ships none. In tests, use `llm4s-testkit`'s scripted
+ * client instead of a real provider.
+ *
+ * A client may hold connections and threads, so close it when done (`close()`, or `scala.util.Using`).
  */
 @Stable
 trait LLMClient extends AutoCloseable {
@@ -45,9 +57,7 @@ trait LLMClient extends AutoCloseable {
    * @param onChunk callback invoked for each chunk; called synchronously, avoid blocking operations
    * @return Right(Completion) with the complete accumulated response, or Left(LLMError) on failure
    */
-  def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions = CompletionOptions(),
+  def streamComplete(conversation: Conversation, options: CompletionOptions = CompletionOptions())(
     onChunk: StreamedChunk => Unit
   ): Result[Completion]
 
@@ -62,8 +72,9 @@ trait LLMClient extends AutoCloseable {
    * Anthropic falls back to a best-effort system-prompt instruction, which is not schema-enforced.
    * Clients that do not read `responseFormat` (watsonx, Bedrock) send no schema at all. Because models may wrap
    * JSON in markdown code fences or surround it with prose, the response is normalised
-   * (fence stripped, first balanced `{...}` or `[...]` extracted) before being deserialised with
-   * uPickle into the expected type `A`.
+   * (fence stripped, first balanced `{...}` outside an array extracted) before being deserialised with
+   * uPickle into the expected type `A`. `A` is read from that text, so a `Long` field receives an integer above 2^53 exactly; a reader that goes through `ujson.Value` (such as a
+   * bridge to another JSON library) sees it rounded to the nearest double.
    *
    * The reply is '''not''' validated against the schema: it is only deserialised. A constraint the
    * reader does not check - an enum, a numeric or string bound, `additionalProperties = false` (extra
@@ -96,10 +107,11 @@ trait LLMClient extends AutoCloseable {
     val opts       = options.withResponseFormat(jsonSchema)
     for {
       completion <- complete(conversation, opts)
+      json = JsonReply.extractObject(completion.content)
       // The reply is model output: `BoundedJson` refuses a document nested more than 512 levels
       // deep before it is parsed, since reading it into `A` below would overflow the stack (#1562)
       parsed <- BoundedJson
-        .read(LLMClient.extractJson(completion.content))
+        .read(json)
         .left
         .map(e => ValidationError("structured_output", s"Response is not valid JSON: ${e.message}"))
       // uPickle reads a JSON null into a null reference for case classes; the schema is an object
@@ -109,8 +121,10 @@ trait LLMClient extends AutoCloseable {
         (),
         ValidationError("structured_output", "Response does not match expected schema: got JSON null")
       )
-      result <- Try(upickle.default.read[A](parsed)).toEither.left.map(e =>
-        ValidationError("structured_output", s"Response does not match expected schema: ${e.getMessage}")
+      // `A` is read from the text, not from `parsed`: a `ujson` number is a double, so an integer above
+      // 2^53 in the AST is already rounded, while uPickle reads a `Long` exactly from text (#1597)
+      result <- Try(upickle.default.read[A](json)).toEither.left.map(e =>
+        ValidationError("structured_output", s"Response does not match expected schema: ${LLMClient.readFailure(e)}")
       )
     } yield result
   }
@@ -123,7 +137,7 @@ trait LLMClient extends AutoCloseable {
    *
    * @return total context window size in tokens (e.g., 4096, 8192, 128000)
    */
-  def getContextWindow(): Int
+  def contextWindow: Int
 
   /**
    * Returns the number of tokens reserved for the model's completion response.
@@ -133,7 +147,7 @@ trait LLMClient extends AutoCloseable {
    *
    * @return number of tokens reserved for completion
    */
-  def getReserveCompletion(): Int
+  def reserveCompletion: Int
 
   /**
    * Calculates available token budget for prompts after accounting for completion reserve and headroom.
@@ -145,20 +159,36 @@ trait LLMClient extends AutoCloseable {
    * @param headroom safety margin as percentage of prompt budget (default: HeadroomPercent.Standard ~10%)
    * @return maximum tokens available for prompt content
    */
-  def getContextBudget(headroom: HeadroomPercent = HeadroomPercent.Standard): TokenBudget = {
-    val promptBudget = getContextWindow() - getReserveCompletion()
+  def contextBudget(headroom: HeadroomPercent = HeadroomPercent.Standard): Int = {
+    val promptBudget = contextWindow - reserveCompletion
     (promptBudget * (1.0 - headroom.asRatio)).toInt
   }
 
   /**
-   * Validates client configuration and connectivity to the LLM provider.
+   * Checks this client against its provider with one cheap request: that the endpoint answers and accepts the
+   * client's credentials, and, where the provider has a lookup for one model, that the configured model exists. It
+   * sends no completion and uses no tokens. Each provider client documents the request it sends.
    *
-   * May perform checks such as verifying API credentials, testing connectivity, and validating
-   * configuration. Default implementation returns success; override for provider-specific validation.
+   * `Right(())` means that request was sent and the provider accepted it: a client never returns it without having
+   * checked something (#2830). A check that fails is the `Left` a call would have failed with - an
+   * `AuthenticationError` for a rejected key, a `NetworkError` or `ServiceError` for an endpoint that does not
+   * answer, the provider's own error for a model it does not have.
    *
-   * @return Right(()) if validation succeeds, Left(LLMError) with details on failure
+   * A client with no such request returns `Left(ValidationUnsupportedError)`, which is also this default: nothing
+   * was checked, and the client may well work. Match on it to tell the two apart. A wrapper delegates to the client
+   * it wraps.
+   *
+   * @return `Right(())` when the provider accepted the validation request; `Left(ValidationUnsupportedError)` when
+   *         the client has none; otherwise the `Left` the failed request mapped to
    */
-  def validate(): Result[Unit] = Right(())
+  def validate(): Result[Unit] = Left(ValidationUnsupportedError(LLMClient.describe(this)))
+
+  /**
+   * The canonical id of the provider this client calls (e.g. `openai`), when it is known. Tracing reports it as the
+   * OpenTelemetry GenAI conventions' `gen_ai.provider.name` (#2275). `None` by default; a provider client built on
+   * [[org.llm4s.llmconnect.BaseLifecycleLLMClient]] reports its own, and a client that wraps another forwards the wrapped client's.
+   */
+  def providerId: Option[ProviderId] = None
 
   /**
    * Releases resources and closes connections to the LLM provider.
@@ -171,68 +201,30 @@ trait LLMClient extends AutoCloseable {
 
 object LLMClient {
 
-  private val FencePattern = """(?s)^```[A-Za-z0-9_-]*[ \t]*\r?\n?(.*?)\r?\n?```\s*$""".r
-
-  /** Upper bound on how many `{`/`[` start positions are tried, keeping extraction linear in practice. */
-  private val MaxCandidateStarts = 16
+  /** What `client` is called in an error about it: its class's simple name, or the full name of an anonymous one. */
+  private def describe(client: LLMClient): String =
+    Option(client.getClass.getSimpleName).filter(_.nonEmpty).getOrElse(client.getClass.getName)
 
   /**
-   * Best-effort normalisation of model output that should contain a JSON value.
+   * Why reading a reply into `A` failed, for the message of a `ValidationError`.
    *
-   * Strips a surrounding markdown code fence and, if the remainder is not itself valid JSON,
-   * extracts the first balanced `{...}` or `[...]` block that parses as JSON (string and escape
-   * aware). Trailing prose after the JSON, and earlier non-JSON brace pairs in the prose, are
-   * skipped; at most `MaxCandidateStarts` candidate start positions are tried. Plain JSON is
-   * returned trimmed; if nothing is found the trimmed text is returned unchanged so the caller
-   * reports the parse error.
+   * uPickle wraps whatever a `Reader` throws in a `TraceException` whose own message is only the JSON path (`$.id`),
+   * so the reason, such as a mismatched type or the message of a bridged decoder (circe, jsoniter-scala), is in the
+   * innermost cause. Both are kept: the path, then the reason.
    */
-  private[llmconnect] def extractJson(raw: String): String = {
-    val trimmed = raw.trim
-    val unfenced = trimmed match {
-      case FencePattern(inner) => inner.trim
-      case _                   => trimmed
+  private[llm4s] def readFailure(error: Throwable): String = error match {
+    case traced: upickle.core.TraceVisitor.TraceException =>
+      Option(innermostCause(traced).getMessage).fold(traced.jsonPath)(reason => s"${traced.jsonPath}: $reason")
+    case other => Option(other.getMessage).getOrElse(other.getClass.getName)
+  }
+
+  @scala.annotation.tailrec
+  private def innermostCause(error: Throwable): Throwable =
+    Option(error.getCause).filter(_ ne error) match {
+      case Some(cause) => innermostCause(cause)
+      case None        => error
     }
-    if (isJson(unfenced)) unfenced
-    else firstJsonBlock(unfenced).getOrElse(unfenced)
-  }
 
-  // bounded, so a candidate too deep to be read is not "JSON" and is not parsed at all
-  private def isJson(text: String): Boolean = BoundedJson.read(text).isRight
-
-  private def firstJsonBlock(text: String): Option[String] = {
-    @scala.annotation.tailrec
-    def tryFrom(from: Int, attempts: Int): Option[String] =
-      if (attempts >= MaxCandidateStarts) None
-      else {
-        val start = text.indexWhere(c => c == '{' || c == '[', from)
-        if (start < 0) None
-        else
-          balancedFrom(text, start).filter(isJson) match {
-            case found @ Some(_) => found
-            case None            => tryFrom(start + 1, attempts + 1)
-          }
-      }
-    tryFrom(0, 0)
-  }
-
-  private def balancedFrom(text: String, start: Int): Option[String] = {
-    @scala.annotation.tailrec
-    def loop(i: Int, depth: Int, inString: Boolean, escaped: Boolean): Option[String] =
-      if (i >= text.length) None
-      else {
-        val c = text.charAt(i)
-        if (inString) {
-          if (escaped) loop(i + 1, depth, inString = true, escaped = false)
-          else if (c == '\\') loop(i + 1, depth, inString = true, escaped = true)
-          else if (c == '"') loop(i + 1, depth, inString = false, escaped = false)
-          else loop(i + 1, depth, inString = true, escaped = false)
-        } else if (c == '"') loop(i + 1, depth, inString = true, escaped = false)
-        else if (c == '{' || c == '[') loop(i + 1, depth + 1, inString = false, escaped = false)
-        else if (c == '}' || c == ']') {
-          if (depth == 1) Some(text.substring(start, i + 1))
-          else loop(i + 1, depth - 1, inString = false, escaped = false)
-        } else loop(i + 1, depth, inString = false, escaped = false)
-      }
-    loop(start, 0, inString = false, escaped = false)
-  }
+  /** The JSON text in a model's reply: [[JsonReply.extract]], which every structured read in llm4s uses. */
+  private[llm4s] def extractJson(raw: String): String = JsonReply.extract(raw)
 }

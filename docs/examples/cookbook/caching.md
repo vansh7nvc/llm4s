@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Cache repeated calls
+description: "Wrap an LLM4S client in CachingLLMClient so a question asked again is answered from the cache without a second model call."
+search_title: "Cache repeated LLM calls in Scala"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 9
+type: recipe
 ---
 
 # Cache repeated calls
@@ -15,14 +18,15 @@ Wrap a client in CachingLLMClient so that a question asked again is answered wit
 ## The problem
 
 Many applications send the same prompt again and again: a help bot asked the same question by different users.
-`CachingLLMClient` wraps any client: it embeds each prompt, and when a prompt at least `similarityThreshold` similar
+{% include api.html t="org.llm4s.llmconnect.caching.CachingLLMClient" %} wraps any client: it embeds each prompt, and when a prompt at least `similarityThreshold` similar
 was answered within the TTL with the same options, returns that answer without calling the model. The demo asks
 three questions, the third a repeat of the first, and the model is called twice.
 
 ## The program
 
 The whole program, [`CachingRecipe.scala`](https://github.com/llm4s/llm4s/blob/main/modules/samples/src/main/scala/org/llm4s/samples/cookbook/CachingRecipe.scala). `script` is the stand-in for a model that answers without a
-network or a key; `demo` runs the recipe and returns what to print.
+network or a key; `demo` runs the recipe and returns what to print. `traverse` is cats-core's, which `llm4s-core` does
+not bring: declare `"org.typelevel" %% "cats-core"` in a build without `llm4s-agent`.
 
 ```scala
 package org.llm4s.samples.cookbook
@@ -56,10 +60,10 @@ object CachingRecipe extends RecipeApp {
       config <- CacheConfig.create(similarityThreshold = 0.98, ttl = 1.hour, maxSize = 500)
     } yield {
       given ModelRegistryService = models
-      new CachingLLMClient(
+      CachingLLMClient(
         baseClient = client,
         // The stand-in embedding model; see "Use a real provider".
-        embeddingClient = new EmbeddingClient(BagOfWordsEmbeddings.provider),
+        embeddingClient = EmbeddingClient(BagOfWordsEmbeddings.provider),
         embeddingModel = EmbeddingModelConfig(BagOfWordsEmbeddings.Model, BagOfWordsEmbeddings.Dimensions),
         config = config,
         tracing = new NoOpTracing
@@ -94,7 +98,7 @@ sbt "samples/runMain org.llm4s.samples.cookbook.CachingRecipe"          # script
 sbt "samples/runMain org.llm4s.samples.cookbook.CachingRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 
@@ -105,7 +109,7 @@ client, built from `llm4s.embeddings` (see [Embeddings configuration](../../gett
 with a `ModelRegistryService` and `given ProviderRegistry = ProviderRegistry.default` in scope:
 
 ```scala
-embeddingClient <- Llm4sConfig.embeddings().flatMap((provider, config) => EmbeddingClient.from(provider, config))
+embeddingClient <- Llm4sConfig.embeddings().flatMap(EmbeddingClient.from(_))
 ```
 
 and give `embeddingModel` that model's name and dimensions. See [Caching](../../guide/caching) for the trade-offs.

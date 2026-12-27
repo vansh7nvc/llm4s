@@ -1,5 +1,6 @@
 package org.llm4s.mcp
 
+import org.llm4s.security.Secret
 import ch.qos.logback.classic.{ Level, Logger => LBLogger }
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
@@ -81,27 +82,28 @@ class MCPServerEdgeCasesSpec extends AnyFunSpec with Matchers with BeforeAndAfte
     it("should return PARSE_ERROR for completely invalid JSON body") {
       val c = postConn()
       c.getOutputStream.write("not-valid-json".getBytes("UTF-8"))
-      c.getResponseCode shouldBe 200
+      c.getResponseCode shouldBe 400
       readBody(c) should include("Parse error")
     }
 
-    it("should return PARSE_ERROR when JSON has id but cannot be parsed as JsonRpcRequest") {
+    it("should return INVALID_REQUEST when JSON has id but cannot be parsed as JsonRpcRequest") {
       val c = postConn()
       c.getOutputStream.write("""{"id":"x","nope":1}""".getBytes("UTF-8"))
-      c.getResponseCode shouldBe 200
-      readBody(c) should include("Parse error")
+      c.getResponseCode shouldBe 400
+      readBody(c) should include(MCPErrorCodes.INVALID_REQUEST.toString)
     }
 
-    it("should return 200 for a valid JSON-RPC notification (no id)") {
+    it("should return 202 for a valid JSON-RPC notification (no id)") {
       val c = postConn()
       c.getOutputStream.write("""{"jsonrpc":"2.0","method":"notifications/initialized"}""".getBytes("UTF-8"))
-      c.getResponseCode shouldBe 200
+      c.getResponseCode shouldBe 202
     }
 
-    it("should return 200 for a malformed notification (no id, no method) hitting failure path") {
+    it("should return INVALID_REQUEST for a message with no id and no method") {
       val c = postConn()
       c.getOutputStream.write("""{"foo":"bar"}""".getBytes("UTF-8"))
-      c.getResponseCode shouldBe 200
+      c.getResponseCode shouldBe 400
+      readBody(c) should include(MCPErrorCodes.INVALID_REQUEST.toString)
     }
   }
 
@@ -116,15 +118,14 @@ class MCPServerEdgeCasesSpec extends AnyFunSpec with Matchers with BeforeAndAfte
       readBody(c) should include("Method not found")
     }
 
-    it("should return Invalid session error for unrecognised session ID") {
+    it("should answer 404 for an unrecognised session ID (#3081)") {
       val c = mkConn("/mcp", "POST")
       c.setDoOutput(true)
       c.setRequestProperty("Content-Type", "application/json")
       c.setRequestProperty("MCP-Protocol-Version", "2025-06-18")
       c.setRequestProperty("mcp-session-id", "bad-session-id")
       c.getOutputStream.write(rpc("s-1", "tools/list", None).getBytes("UTF-8"))
-      c.getResponseCode shouldBe 200
-      readBody(c) should include("Invalid session")
+      c.getResponseCode shouldBe 404
     }
   }
 
@@ -163,7 +164,7 @@ class MCPServerEdgeCasesSpec extends AnyFunSpec with Matchers with BeforeAndAfte
   // ── POST tool calls ────────────────────────────────────────────────────────
 
   describe("POST - tool calls") {
-    it("should return TOOL_NOT_FOUND for unknown tool name") {
+    it("should answer an unknown tool name with invalid params, -32602 (#3081)") {
       val (sid, _) = initSession()
       val c        = sessionConn(sid)
       c.getOutputStream.write(
@@ -171,7 +172,9 @@ class MCPServerEdgeCasesSpec extends AnyFunSpec with Matchers with BeforeAndAfte
           .getBytes("UTF-8")
       )
       c.getResponseCode shouldBe 200
-      readBody(c) should include("Tool not found")
+      val body = readBody(c)
+      body should include("-32602")
+      body should include("Unknown tool")
     }
 
     it("should return an isError result, not a JSON-RPC error, when tool handler returns Left") {
@@ -230,17 +233,17 @@ class MCPServerEdgeCasesSpec extends AnyFunSpec with Matchers with BeforeAndAfte
   // ── SSE edge cases ────────────────────────────────────────────────────────
 
   describe("SSE transport - edge cases") {
-    it("should use 127.0.0.1 in endpoint URL when server is bound to 0.0.0.0") {
+    it("should send the endpoint as a path, with no loopback URL, when bound to 0.0.0.0 (#3081)") {
       // Binding 0.0.0.0 requires an apiKey (start() refuses a public bind otherwise).
       val key = "wildcard-key"
       val s = new MCPServer(
-        MCPServerOptions(0, "/mcp", "WildcardServer", "1.0", apiKey = Some(key), host = "0.0.0.0"),
+        MCPServerOptions(0, "/mcp", "WildcardServer", "1.0", apiKey = Some(Secret(key)), host = "0.0.0.0"),
         Seq(buildPingTool())
       )
       s.start().fold(e => throw e, _ => ())
       try {
         val event = readFirstSSEEvent(s.boundPort, "/mcp/sse", Some(key))
-        extractMessageUrl(event) should startWith("http://127.0.0.1:")
+        extractMessageUrl(event) should startWith("/mcp/messages?sessionId=")
       } finally s.stop()
     }
 
@@ -378,7 +381,7 @@ class MCPServerEdgeCasesSpec extends AnyFunSpec with Matchers with BeforeAndAfte
             if (line.isEmpty) {
               val ev = sb.toString()
               if (ev.startsWith("event: endpoint")) {
-                msgUrl.set(extractMessageUrl(ev))
+                msgUrl.set(s"http://127.0.0.1:$port${extractMessageUrl(ev)}")
                 latch.countDown()
               } else if (ev.startsWith("event: message")) {
                 events.put(ev)
@@ -436,9 +439,9 @@ class MCPServerEdgeCasesSpec extends AnyFunSpec with Matchers with BeforeAndAfte
     val schema = Schema
       .`object`[Map[String, Any]]("Params")
       .withProperty(Schema.property("message", Schema.string("Msg")))
-    ToolBuilder[Map[String, Any], String]("ping", "Echoes", schema)
+    ToolBuilder[String]("ping", "Echoes", schema)
       .withHandler((p: SafeParameterExtractor) => p.getString("message").map(m => s"Echo: $m"))
-      .buildSafe()
+      .build()
       .fold(e => throw new RuntimeException(e.formatted), identity)
   }
 
@@ -446,25 +449,27 @@ class MCPServerEdgeCasesSpec extends AnyFunSpec with Matchers with BeforeAndAfte
     val schema = Schema
       .`object`[Map[String, Any]]("Params")
       .withProperty(Schema.property("input", Schema.string("Input")))
-    ToolBuilder[Map[String, Any], String]("fail_tool", "Always fails", schema)
-      .withHandler((_: SafeParameterExtractor) => Left("intentional failure"))
-      .buildSafe()
+    ToolBuilder[String]("fail_tool", "Always fails", schema)
+      .withHandler((_: SafeParameterExtractor) =>
+        Left(org.llm4s.toolapi.ToolHandlerError.failed("intentional failure"))
+      )
+      .build()
       .fold(e => throw new RuntimeException(e.formatted), identity)
   }
 
   private def buildIntTool() = {
     val schema = Schema.`object`[Map[String, Any]]("Params")
-    ToolBuilder[Map[String, Any], Int]("int_tool", "Returns integer 42", schema)
+    ToolBuilder[Int]("int_tool", "Returns integer 42", schema)
       .withHandler((_: SafeParameterExtractor) => Right(42))
-      .buildSafe()
+      .build()
       .fold(e => throw new RuntimeException(e.formatted), identity)
   }
 
   private def buildObjTool() = {
     val schema = Schema.`object`[Map[String, Any]]("Params")
-    ToolBuilder[Map[String, Any], Map[String, Int]]("obj_tool", "Returns an object", schema)
+    ToolBuilder[Map[String, Int]]("obj_tool", "Returns an object", schema)
       .withHandler((_: SafeParameterExtractor) => Right(Map("answer" -> 42)))
-      .buildSafe()
+      .build()
       .fold(e => throw new RuntimeException(e.formatted), identity)
   }
 

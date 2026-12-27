@@ -6,13 +6,19 @@ import org.llm4s.llmconnect.model._
 import org.llm4s.trace.{ TraceEvent, Tracing }
 import org.slf4j.LoggerFactory
 
+/**
+ * A completion traced with the configured tracing backend: a custom event, the completion with its token usage, and
+ * an `AgentRunEnded` event with the whole conversation.
+ *
+ * `TRACING_MODE` chooses the backend (`console` by default).
+ */
 object BasicLLMCallingWithTrace {
   private val logger = LoggerFactory.getLogger(getClass)
 
   def main(args: Array[String]): Unit = {
     val result = for {
       tracingSettings <- Llm4sConfig.tracing()
-      tracer = Tracing.create(tracingSettings)
+      tracer          <- Tracing.fromSettings(tracingSettings)
       providerCfg     <- Llm4sConfig.defaultProvider()
       registryService <- Llm4sConfig.modelRegistryService()
       given org.llm4s.model.ModelRegistryService = registryService
@@ -49,7 +55,7 @@ object BasicLLMCallingWithTrace {
                 threadId = "sample-thread",
                 runId = java.util.UUID.randomUUID().toString,
                 agent = "sample-agent",
-                status = "completed",
+                status = TraceEvent.RunStatus.Completed,
                 messages = finalMessages,
                 usage = UsageSummary()
               )
@@ -57,11 +63,17 @@ object BasicLLMCallingWithTrace {
 
             // Trace tool calls if present
             completion.message.toolCalls.foreach { tc =>
-              tracer.traceToolCall(tc.name, tc.arguments.render(), "(tool output not available in this example)")
+              tracer.traceToolCall(
+                tc.name,
+                tc.arguments.render(),
+                "(tool output not available in this example)",
+                scala.concurrent.duration.Duration.Zero,
+                success = true
+              )
             }
 
           case Left(error) =>
-            tracer.traceError(new RuntimeException(error.formatted))
+            tracer.traceError(error, "completion")
             logger.error("Error: {}", error.formatted)
         }
         tracer.traceEvent("LLM conversation finished")

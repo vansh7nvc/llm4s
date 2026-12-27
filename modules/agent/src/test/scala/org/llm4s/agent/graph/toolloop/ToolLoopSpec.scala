@@ -1,5 +1,9 @@
 package org.llm4s.agent.graph.toolloop
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+
+import org.llm4s.agent.graph.middleware.{ BoundaryResult, ModelContext, ModelResponse }
 import org.llm4s.agent.AgentId
 import org.llm4s.agent.graph.*
 import org.llm4s.agent.graph.GraphTestSupport.*
@@ -17,7 +21,7 @@ import org.llm4s.agent.graph.tool.*
 import org.llm4s.error.{ CancelledError, ValidationError }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.*
-import org.llm4s.toolapi.{ Schema, SchemaDefinition, ToolBuilder }
+import org.llm4s.toolapi.{ IdempotencyKey, Schema, SchemaDefinition, ToolBuilder }
 import org.llm4s.types.Result
 import org.scalatest.Assertions.fail
 import org.scalatest.{ EitherValues, OptionValues }
@@ -28,6 +32,7 @@ import upickle.default.ReadWriter
 import java.util.concurrent.{ ConcurrentHashMap, CopyOnWriteArrayList }
 import java.util.concurrent.atomic.AtomicInteger
 import scala.jdk.CollectionConverters.*
+import java.time.Instant
 
 object ToolLoopFixtures {
   final case class Lookup(q: String) derives ReadWriter
@@ -42,11 +47,9 @@ object ToolLoopFixtures {
   def completion(message: AssistantMessage, prompt: Int = 10, completion: Int = 5): Completion =
     Completion(
       id = "scripted",
-      created = 0L,
-      content = message.content,
-      model = "scripted",
+      created = Instant.EPOCH,
+      model = ModelName("scripted"),
       message = message,
-      toolCalls = message.toolCalls.toList,
       usage = Some(TokenUsage(prompt, completion, prompt + completion))
     )
 
@@ -62,7 +65,7 @@ object ToolLoopFixtures {
     }
 }
 
-class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with OptionValues {
+class ToolLoopSpec extends AnyFlatSpec with TestTimeLimit with Matchers with EitherValues with OptionValues {
   import ToolLoopFixtures.*
 
   private val thread = ThreadId("conversation-1")
@@ -84,7 +87,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
   }
 
   private def calls(specs: (String, String, ujson.Value)*): Vector[Message] => AssistantMessage =
-    _ => AssistantMessage(None, specs.map((id, name, args) => ToolCall(id, name, args)))
+    _ => AssistantMessage(None, specs.map((id, name, args) => ToolCall(ToolCallId(id), name, args)))
 
   /** The final turn: a summary of the tool results it was given, in order. */
   private val summarise: Vector[Message] => AssistantMessage = history =>
@@ -103,7 +106,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
   private def bare(name: String)(run: ToolContext => ToolOutcome): AgentTool[ujson.Value] =
     tool[ujson.Value](name)((_, context) => run(context))
 
-  private def text(s: String): ToolOutcome = ToolOutcome.Success(ujson.Str(s))
+  private def text(s: String): ToolOutcome = ToolOutcome.success(ToolContent.Json(ujson.Str(s)))
 
   final private class Tools {
     val deploys = new CopyOnWriteArrayList[String]()
@@ -172,7 +175,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
 
   /** The error each call's result carries, from the model's second turn. */
   private def errors(model: ScriptedModel): Vector[(String, String)] =
-    model.seen.get(1).collect { case t: ToolMessage => t.toolCallId -> ujson.read(t.content)("error").str }
+    model.seen.get(1).collect { case t: ToolMessage => t.toolCallId.asString -> ujson.read(t.content)("error").str }
 
   /** The run's failure, unwrapped to the `ToolFailed` its call-tool task failed with. */
   private def toolFailure(result: RunResult[?]): GraphError.ToolFailed =
@@ -258,9 +261,12 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val l        = loop(model)
     val first    = runInMemory(l.graph, AgentInput("go")).suspended
     val requests = l.requests(first).value.map((id, r) => r.call.id -> id).toMap
-    requests.keySet shouldBe Set("d5", "d6")
+    requests.keySet shouldBe Set("d5", ToolCallId("d6"))
     val answers =
-      l.answers(requests("d5") -> ApprovalDecision.Reject("too expensive"), requests("d6") -> ApprovalDecision.Approve)
+      l.answers(
+        requests(ToolCallId("d5")) -> ApprovalDecision.Reject("too expensive"),
+        requests(ToolCallId("d6")) -> ApprovalDecision.Approve
+      )
     val (state, _) = drive(l.graph, l.graph.resume(first.execution, answers).value).answered
 
     errors(model) shouldBe Vector(
@@ -345,13 +351,13 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
       .resume(
         thread,
         again.graph,
-        again.answers(requests("c1") -> ApprovalDecision.Approve),
+        again.answers(requests(ToolCallId("c1")) -> ApprovalDecision.Approve),
         RunConfig().withRunId(RunId("run-2")),
         Durability.OnExit
       )
       .awaited
       .value
-    second.suspended.interrupts.map(_.id) shouldBe Vector(requests("c2"))
+    second.suspended.interrupts.map(_.id) shouldBe Vector(requests(ToolCallId("c2")))
     store.latest(thread).value.map(s => s.checkpoint.status -> s.checkpoint.runId) shouldBe
       Some(CheckpointStatus.Suspended -> "run-2")
 
@@ -360,7 +366,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
       .resume(
         thread,
         last.graph,
-        last.answers(requests("c2") -> ApprovalDecision.Approve),
+        last.answers(requests(ToolCallId("c2")) -> ApprovalDecision.Approve),
         RunConfig().withRunId(RunId("run-3"))
       )
       .awaited
@@ -374,7 +380,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
       .resume(
         thread,
         last.graph,
-        last.answers(requests("c2") -> ApprovalDecision.Approve),
+        last.answers(requests(ToolCallId("c2")) -> ApprovalDecision.Approve),
         RunConfig().withRunId(RunId("run-4"))
       )
       .awaited
@@ -416,22 +422,61 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val stale = store.latest(thread).value
 
     GraphRuntime(store)
-      .resume(thread, l.graph, l.answers(ids("c1") -> ApprovalDecision.Approve), RunConfig().withRunId(RunId("run-2")))
+      .resume(
+        thread,
+        l.graph,
+        l.answers(ids(ToolCallId("c1")) -> ApprovalDecision.Approve),
+        RunConfig().withRunId(RunId("run-2"))
+      )
       .awaited
       .value
       .suspended
     val afterWinner = store.latest(thread).value.map(_.checkpoint.id)
 
-    // the loser read the thread before the winner claimed it
+    // the loser read the thread before the winner claimed it; its re-read after the conflict sees the winner
+    val staleRead = new java.util.concurrent.atomic.AtomicBoolean(true)
     val racing = new Checkpointer {
-      def commit(threadId: ThreadId, commit: Commit)                  = store.commit(threadId, commit)
-      def latest(threadId: ThreadId)                                  = Right(stale)
+      def commit(threadId: ThreadId, commit: Commit)                             = store.commit(threadId, commit)
+      def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = store.claim(threadId, request)
+      def renew(
+        threadId: ThreadId,
+        token: org.llm4s.agent.graph.FencingToken,
+        ttl: scala.concurrent.duration.FiniteDuration
+      ) =
+        store.renew(threadId, token, ttl)
+      def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = store.release(threadId, token)
+      def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = store.effect(threadId, key)
+      def latest(threadId: ThreadId) = if staleRead.getAndSet(false) then Right(stale) else store.latest(threadId)
       def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int) = store.eventsAfter(threadId, afterSeq, limit)
       def compactEvents(threadId: ThreadId, beforeSeq: Long)          = store.compactEvents(threadId, beforeSeq)
-      def deleteThread(threadId: ThreadId)                            = store.deleteThread(threadId)
+      def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+        store.deleteThread(threadId, token, fence)
+      def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = store.children(parent, after, limit)
+      def threads(query: org.llm4s.agent.graph.ThreadQuery)               = store.threads(query)
+      def incompleteThreads(
+        tenantId: Option[org.llm4s.agent.graph.TenantId],
+        after: Option[org.llm4s.agent.graph.ThreadCursor],
+        limit: Int
+      ) = store.incompleteThreads(tenantId, after, limit)
+      def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+        store.latestOfRuns(threadId, runIds)
+      def sweep(
+        policy: org.llm4s.agent.graph.SweepPolicy,
+        after: Option[org.llm4s.agent.graph.ThreadId],
+        guard: org.llm4s.agent.graph.SweepGuard
+      ) =
+        store.sweep(policy, after, guard)
+      def history(threadId: ThreadId, before: Option[String], limit: Int) = store.history(threadId, before, limit)
+      def checkpoint(threadId: ThreadId, checkpointId: String)            = store.checkpoint(threadId, checkpointId)
+      def prune(threadId: ThreadId, policy: RetentionPolicy)              = store.prune(threadId, policy)
     }
     GraphRuntime(racing)
-      .resume(thread, l.graph, l.answers(ids("c2") -> ApprovalDecision.Approve), RunConfig().withRunId(RunId("run-3")))
+      .resume(
+        thread,
+        l.graph,
+        l.answers(ids(ToolCallId("c2")) -> ApprovalDecision.Approve),
+        RunConfig().withRunId(RunId("run-3"))
+      )
       .awaited
       .left
       .value shouldBe
@@ -459,8 +504,9 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
         .awaited
         .value
         .suspended
-    val ids     = l.requests(first).value.map((id, r) => r.call.id -> id).toMap
-    val answers = l.answers(ids("c1") -> ApprovalDecision.Approve, ids("c2") -> ApprovalDecision.Approve)
+    val ids = l.requests(first).value.map((id, r) => r.call.id -> id).toMap
+    val answers =
+      l.answers(ids(ToolCallId("c1")) -> ApprovalDecision.Approve, ids(ToolCallId("c2")) -> ApprovalDecision.Approve)
     // a thrown tool is a tool-level failure, not a failed run: it becomes that call's error result
     GraphRuntime(store)
       .resume(thread, l.graph, answers, RunConfig().withRunId(RunId("run-2")))
@@ -569,7 +615,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val counter = AgentTool(AgentToolSpec[ujson.Value]("count", "Counts", strings[ujson.Value]("c")), Set(hits)) {
       (_, context) =>
         val seen = context.state.get(hits).getOrElse(0)
-        ToolOutcome.Success(ujson.Obj("hits" -> (seen + 1)), StateUpdate.update(hits, seen + 1))
+        ToolOutcome.success(ToolContent.Json(ujson.Obj("hits" -> (seen + 1))), StateUpdate.update(hits, seen + 1))
     }
     val model           = ScriptedModel(calls(("h1", "count", ujson.Obj())), summarise)
     val l               = buildSingle(model, set(counter)).value
@@ -579,8 +625,9 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
   }
 
   it should "fail the run when a tool updates a key it does not declare" in {
-    val hits   = StateKey.replace[Int]("hits", 0)
-    val sneaky = bare("sneaky")(_ => ToolOutcome.Success(ujson.Str("ok"), StateUpdate.update(hits, 1)))
+    val hits = StateKey.replace[Int]("hits", 0)
+    val sneaky =
+      bare("sneaky")(_ => ToolOutcome.success(ToolContent.Json(ujson.Str("ok")), StateUpdate.update(hits, 1)))
     val honest =
       AgentTool(AgentToolSpec[ujson.Value]("honest", "Honest", strings[ujson.Value]("h")), Set(hits))((_, _) =>
         text("ok")
@@ -595,7 +642,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
   it should "fail the run on Fatal, and recover re-runs only that call" in {
     val runs = new ConcurrentHashMap[String, AtomicInteger]()
     def count(context: ToolContext): Int =
-      runs.computeIfAbsent(context.toolCallId.value, _ => new AtomicInteger()).incrementAndGet()
+      runs.computeIfAbsent(context.toolCallId.asString, _ => new AtomicInteger()).incrementAndGet()
     val flaky = bare("flaky") { context =>
       if count(context) == 1 then ToolOutcome.Fatal(ValidationError("upstream", "down")) else text("ok")
     }
@@ -645,7 +692,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val first = runInMemory(l.graph, AgentInput("go")).suspended
     l.requests(first).value shouldBe empty
     val Vector((q1, request)) = l.questions(first).value
-    request.call.id shouldBe "a1"
+    request.call.id shouldBe ToolCallId("a1")
     ToolLoop.question[Confirm](request).value shouldBe Confirm("deploy to prod?")
     first.interrupts.map(_.resumeNode) shouldBe Vector(NodeId("a/ask/confirm"))
 
@@ -770,8 +817,8 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     usage.requestCount shouldBe 3L
     usage.inputTokens shouldBe 30L
     usage.outputTokens shouldBe 15L
-    usage.byModel.keySet shouldBe Set("scripted")
-    usage.byModel("scripted").requestCount shouldBe 3L
+    usage.byModel.keySet shouldBe Set(ModelName("scripted"))
+    usage.byModel(ModelName("scripted")).requestCount shouldBe 3L
   }
 
   it should "refuse a call whose validator throws, without running the tool" in {
@@ -911,9 +958,9 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
   it should "run a core ToolFunction through the same pipeline" in {
     final case class Echoed(message: String) derives ReadWriter
     val schema = Schema.`object`[Map[String, Any]]("Echo").withRequiredField("message", Schema.string("Message"))
-    val function = ToolBuilder[Map[String, Any], Echoed]("say", "Echoes", schema)
+    val function = ToolBuilder[Echoed]("say", "Echoes", schema)
       .withHandler(extractor => extractor.getString("message").map(Echoed(_)))
-      .buildSafe()
+      .build()
       .value
     val model = ScriptedModel(
       calls(("t1", "say", ujson.Obj("message" -> "hi")), ("t2", "say", ujson.Obj("message" -> 3))),
@@ -927,11 +974,11 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
   it should "treat null arguments as {} for a tool that requires nothing, and refuse them otherwise" in {
     val seenByCore   = new CopyOnWriteArrayList[String]()
     val optionalOnly = Schema.`object`[Map[String, Any]]("Opt").withOptionalField("note", Schema.string("Note"))
-    val core = ToolBuilder[Map[String, Any], String]("core_opt", "Optional", optionalOnly)
+    val core = ToolBuilder[String]("core_opt", "Optional", optionalOnly)
       .withHandler { extractor =>
         seenByCore.add(extractor.params.render()); Right("ok")
       }
-      .buildSafe()
+      .build()
       .value
     val seenByTyped = new CopyOnWriteArrayList[String]()
     val typed = tool[ujson.Value]("typed_none") { (args, _) =>
@@ -981,7 +1028,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     runInMemory(l.graph, AgentInput("go")).answered
     log.asScala.toVector shouldBe Vector("a:before:w1", "b:before:w1", "tool:hi", "b:after:w1", "a:after:w1")
     model.seen.get(2).collect {
-      case t: ToolMessage if t.toolCallId == "w2" => "w2" -> ujson.read(t.content)("error").str
+      case t: ToolMessage if t.toolCallId == ToolCallId("w2") => "w2" -> ujson.read(t.content)("error").str
     } shouldBe
       Vector("w2" -> "Invalid arguments for 'echo': $.text: expected string, got integer")
   }
@@ -992,12 +1039,12 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val writer = AgentTool(AgentToolSpec[ujson.Value]("writer", "Writes", strings[ujson.Value]("w")), Set(attempts)) {
       (_, _) =>
         val n = runs.incrementAndGet()
-        ToolOutcome.Success(ujson.Str(s"attempt $n"), StateUpdate.update(attempts, n))
+        ToolOutcome.success(ToolContent.Json(ujson.Str(s"attempt $n")), StateUpdate.update(attempts, n))
     }
     val retry = wrapper("retry") { (_, _, next) =>
       next() match {
-        case ToolOutcome.Success(ujson.Str("attempt 1"), _) => next()
-        case other                                          => other
+        case ToolOutcome.Success(result) if result.content == ToolContent.Json(ujson.Str("attempt 1")) => next()
+        case other                                                                                     => other
       }
     }
     val model           = ScriptedModel(calls(("r1", "writer", ujson.Obj())), summarise)
@@ -1017,8 +1064,8 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
       )
     val adding = wrapper("adding") { (_, _, next) =>
       next() match {
-        case ToolOutcome.Success(content, update) =>
-          ToolOutcome.Success(content, update.combine(StateUpdate.update(hits, 1)))
+        case ToolOutcome.Success(success) =>
+          ToolOutcome.success(success.content, success.update.combine(StateUpdate.update(hits, 1)))
         case other => other
       }
     }
@@ -1195,13 +1242,13 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val runs     = new AtomicInteger()
     val attempts = new AtomicInteger()
     // a core ToolFunction cancelled mid-call: it sets the flag and returns Left, which fromToolFunction maps to Error
-    val function = ToolBuilder[Map[String, Any], String]("halting", "Halts", Schema.`object`[Map[String, Any]]("Halt"))
+    val function = ToolBuilder[String]("halting", "Halts", Schema.`object`[Map[String, Any]]("Halt"))
       .withHandler { _ =>
         runs.incrementAndGet()
         Thread.currentThread().interrupt()
-        Left("cancelled")
+        Left(org.llm4s.toolapi.ToolHandlerError.failed("cancelled"))
       }
-      .buildSafe()
+      .build()
       .value
     val model = ScriptedModel(calls(("h1", "halting", ujson.Obj())), summarise)
     val l =
@@ -1242,7 +1289,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
       "retrying",
       // retries a Left, and a throw from next, up to three calls in all
       model = (request, next) => {
-        def attempt(n: Int): Result[Completion] = {
+        def attempt(n: Int): Result[ModelResponse] = {
           val result =
             try next(request)
             catch { case _: Throwable => Left(ValidationError("model", "next threw")) }
@@ -1301,20 +1348,22 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     name: String,
     before: String => Result[String] = Right(_),
     after: String => Result[String] = Right(_),
-    model: (ModelRequest, ModelRequest => Result[Completion]) => Result[Completion] = (r, next) => next(r),
+    model: (ModelRequest, ModelRequest => Result[ModelResponse]) => Result[ModelResponse] = (r, next) => next(r),
     contributes: Vector[AgentTool[?]] = Vector.empty,
     declares: Set[StateKey[?, ?]] = Set.empty,
     wrapTool: (ToolCallRequest, ToolContext, () => ToolOutcome) => ToolOutcome = (_, _, next) => next()
   ): AgentMiddleware =
     new AgentMiddleware {
-      val id: MiddlewareId                                                         = MiddlewareId(name)
-      override def writes: Set[StateKey[?, ?]]                                     = declares
-      override def tools: Vector[AgentTool[?]]                                     = contributes
-      override def beforeAgent(input: String, context: RunContext): Result[String] = before(input)
-      override def afterAgent(answer: String, context: RunContext): Result[String] = after(answer)
-      override def wrapModelCall(request: ModelRequest, context: RunContext)(
-        next: ModelRequest => Result[Completion]
-      ): Result[Completion] = model(request, next)
+      val id: MiddlewareId                     = MiddlewareId(name)
+      override def writes: Set[StateKey[?, ?]] = declares
+      override def tools: Vector[AgentTool[?]] = contributes
+      override def beforeAgent(input: String, context: ModelContext): Result[BoundaryResult] =
+        before(input).map(BoundaryResult(_))
+      override def afterAgent(answer: String, context: ModelContext): Result[BoundaryResult] =
+        after(answer).map(BoundaryResult(_))
+      override def wrapModelCall(request: ModelRequest, context: ModelContext)(
+        next: ModelRequest => Result[ModelResponse]
+      ): Result[ModelResponse] = model(request, next)
       override def wrapToolCall(request: ToolCallRequest, context: ToolContext)(next: () => ToolOutcome): ToolOutcome =
         wrapTool(request, context, next)
     }
@@ -1589,7 +1638,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val l =
       buildSingle(model, set(Tools().echo), Seq(new GuardrailMiddleware(Nil, Seq(new Banned("secret-word"))))).value
     val (state, error) = runInMemory(l.graph, AgentInput("go")).failed
-    error shouldBe GuardrailBlocked("Banned", ValidationError("output", "contains secret-word").formatted)
+    error shouldBe GuardrailBlocked("Banned", Some(ValidationError("output", "contains secret-word").formatted))
     messagesOf(state) shouldBe empty
     (state.toString should not).include("secret-word is here")
   }
@@ -1598,7 +1647,11 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val agentB = AgentId.unsafe("b")
     val modelA = ScriptedModel(
       _ => AssistantMessage("hello"),
-      _ => AssistantMessage(None, Seq(ToolCall("h1", HandoffTools.toolName(agentB), ujson.Obj("reason" -> "x")))),
+      _ =>
+        AssistantMessage(
+          None,
+          Seq(ToolCall(ToolCallId("h1"), HandoffTools.toolName(agentB), ujson.Obj("reason" -> "x")))
+        ),
       _ => AssistantMessage("after")
     )
     val modelB = ScriptedModel(_ => AssistantMessage("SECRET from b"))
@@ -1636,7 +1689,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
   it should "restore a non-empty transfer when an output Block removes a later turn of a handed-off thread" in {
     val agentB = AgentId.unsafe("b")
     val modelA = ScriptedModel(_ =>
-      AssistantMessage(None, Seq(ToolCall("h1", HandoffTools.toolName(agentB), ujson.Obj("reason" -> "x"))))
+      AssistantMessage(None, Seq(ToolCall(ToolCallId("h1"), HandoffTools.toolName(agentB), ujson.Obj("reason" -> "x"))))
     )
     val modelB = ScriptedModel(
       _ => AssistantMessage("from b"),
@@ -1723,7 +1776,7 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val owning = middleware("owning", declares = Set(Messages.key))
     val owned  = buildSingle(ScriptedModel(summarise), set(tools.echo), Seq(owning))
     owned.left.value.message should include(
-      "middleware 'owning' declares a key the loop owns ('tool-results', 'messages', 'usage', 'active-agent', 'turn' or 'transfer')"
+      "middleware 'owning' declares a key the loop owns ('tool-results', 'tool-queue', 'messages', 'usage', 'active-agent', 'turn' or 'transfer')"
     )
   }
 
@@ -1734,8 +1787,11 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
       declares = Set(audits),
       wrapTool = (request, _, next) =>
         next() match {
-          case ToolOutcome.Success(content, update) =>
-            ToolOutcome.Success(content, update.combine(StateUpdate.update(audits, request.call.id)))
+          case ToolOutcome.Success(success) =>
+            ToolOutcome.success(
+              success.content,
+              success.update.combine(StateUpdate.update(audits, request.call.id.asString))
+            )
           case other => other
         }
     )
@@ -1826,14 +1882,12 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val client = new LLMClient {
       override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
         offered.add(options.tools.map(_.name))
-        Right(Completion("id", 0L, "hello", "model", AssistantMessage("hello", toolCalls = List.empty)))
-      override def streamComplete(
-        conversation: Conversation,
-        options: CompletionOptions,
+        Right(Completion("id", Instant.EPOCH, ModelName("model"), AssistantMessage("hello", toolCalls = List.empty)))
+      override def streamComplete(conversation: Conversation, options: CompletionOptions)(
         onChunk: StreamedChunk => Unit
       ): Result[Completion] = complete(conversation, options)
-      override def getContextWindow(): Int     = 4096
-      override def getReserveCompletion(): Int = 512
+      override def contextWindow: Int     = 4096
+      override def reserveCompletion: Int = 512
     }
     val tools  = Tools()
     val l      = buildSingle(ModelStep.fromClient(client), set(tools.all*)).value
@@ -1847,7 +1901,10 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     val user = StoredMessage("u", UserMessage("hi"))
     val assistant = StoredMessage(
       "a",
-      AssistantMessage(None, Seq(ToolCall("t1", "x", ujson.Obj()), ToolCall("t2", "y", ujson.Obj())))
+      AssistantMessage(
+        None,
+        Seq(ToolCall(ToolCallId("t1"), "x", ujson.Obj()), ToolCall(ToolCallId("t2"), "y", ujson.Obj()))
+      )
     )
     def apply(history: Vector[StoredMessage], update: MessageUpdate) = Messages.key.applyUpdate(history, update)
 
@@ -1861,28 +1918,41 @@ class ToolLoopSpec extends AnyFlatSpec with Matchers with EitherValues with Opti
     apply(Vector(user, assistant), MessageUpdate.RemoveThrough("u")).value shouldBe Vector(assistant)
 
     // two edits to one message compose
-    val once  = apply(Vector(user, assistant), MessageUpdate.EditToolCall("a", "t1", ujson.Obj("n" -> 1))).value
-    val twice = apply(once, MessageUpdate.EditToolCall("a", "t2", ujson.Obj("n" -> 2))).value
+    val once =
+      apply(Vector(user, assistant), MessageUpdate.EditToolCall("a", ToolCallId("t1"), ujson.Obj("n" -> 1))).value
+    val twice = apply(once, MessageUpdate.EditToolCall("a", ToolCallId("t2"), ujson.Obj("n" -> 2))).value
     twice(1).message.asInstanceOf[AssistantMessage].toolCalls.map(_.arguments) shouldBe Seq(
       ujson.Obj("n" -> 1),
       ujson.Obj("n" -> 2)
     )
-    apply(Vector(user), MessageUpdate.EditToolCall("u", "t1", ujson.Obj())).left.value.message should include(
+    apply(
+      Vector(user),
+      MessageUpdate.EditToolCall("u", ToolCallId("t1"), ujson.Obj())
+    ).left.value.message should include(
       "no tool call 't1'"
     )
     upickle.default.read[StoredMessage](upickle.default.write(assistant)) shouldBe assistant
   }
 
   "ToolLoop.results" should "refuse a second result for the same call" in {
-    val result = ToolResult("a", "t1", "ok", isError = false)
-    ToolLoop.results.applyUpdate(Vector(result), result.copy(content = "again")).left.value.message should
+    val result = ToolResult("a", ToolCallId("t1"), Vector(ContentPart.Text("ok")), isError = false)
+    ToolLoop.results
+      .applyUpdate(Vector(result), result.copy(parts = Vector(ContentPart.Text("again"))))
+      .left
+      .value
+      .message should
       include("already has a result")
   }
 
   "ToolQuestionRequest" should "round-trip through JSON" in {
-    val request = ToolQuestionRequest("m", ToolCall("c", "confirm", ujson.Obj("env" -> "prod")), ujson.Obj("p" -> 1))
+    val request = ToolQuestionRequest(
+      "m",
+      ToolCall(ToolCallId("c"), "confirm", ujson.Obj("env" -> "prod")),
+      ujson.Obj("p" -> 1),
+      IdempotencyKey("k")
+    )
     upickle.default.read[ToolQuestionRequest](upickle.default.write(request)) shouldBe request
-    val approved = request.copy(approved = true)
+    val approved = request.withApproved(true)
     upickle.default.read[ToolQuestionRequest](upickle.default.write(approved)) shouldBe approved
   }
 }

@@ -2,18 +2,29 @@ package org.llm4s.reliability
 
 import org.llm4s.annotation.Stable
 import org.llm4s.error._
+import org.llm4s.types.Result
 import scala.concurrent.duration.{ Duration, DurationInt, FiniteDuration, NANOSECONDS }
 
 /**
  * Retry policy for transient failures.
  *
  * Defines how many times to retry and how long to wait between attempts.
+ *
+ * The factories do not check their arguments; [[ReliabilityConfig.validate]] does, and a [[ReliableClient]] given a
+ * policy with `maxAttempts` below 1 or a negative delay returns that error from every call.
  */
 @Stable
 sealed trait RetryPolicy {
 
-  /** Maximum number of retry attempts */
+  /** The most attempts one call makes, the first included: 3 is the first try and up to two retries, 1 is no retry. */
   def maxAttempts: Int
+
+  /**
+   * This policy, or the first value a [[ReliableClient]] cannot run with: a [[org.llm4s.error.ValidationError]]
+   * naming the field, `retryPolicy.maxAttempts` (below 1) or a negative `retryPolicy.baseDelay`, `maxDelay` or
+   * `delay`. A custom policy's delay function cannot be checked here; a negative delay it returns is waited as zero.
+   */
+  private[llm4s] def validate: Result[RetryPolicy] = Right(this)
 
   /**
    * Calculate delay before next retry attempt.
@@ -25,59 +36,67 @@ sealed trait RetryPolicy {
   def delayFor(attemptNumber: Int, error: LLMError): FiniteDuration
 
   /**
-   * Check if an error is retryable: whether the identical request is worth sending again, with nobody in the
-   * loop.
+   * Whether this policy sends the request again after `error`.
    *
-   * This is the library's one rule for automatic retry, and `LLMClientRetry` and the agent graph's node retries
-   * use it too. It is derived from [[org.llm4s.error.LLMError.isRecoverable]], never wider: an error is retried
-   * only if it is a [[org.llm4s.error.RecoverableError]]. `isRecoverable` says an error may succeed if tried again,
-   * perhaps after the caller does something first; this rule keeps the part where repeating the same request is
-   * enough. A recoverable error is therefore retried unless one of two documented exceptions applies:
-   *
-   *  - '''A client-error HTTP status.''' A [[org.llm4s.error.ServiceError]] or an [[org.llm4s.error.APIError]] that
-   *    carries a status is retried only for 5xx, 429 or 408. Any other 4xx means the request itself is wrong, so
-   *    sending it unchanged cannot succeed. An `APIError` with no status is retried: nothing says it cannot be.
-   *  - '''An [[org.llm4s.error.OptimisticLockFailure]].''' The caller must re-read the record first; the same update
-   *    fails again until it does.
-   *
-   * So the retried errors are [[org.llm4s.error.RateLimitError]], [[org.llm4s.error.TimeoutError]],
-   * [[org.llm4s.error.NetworkError]], [[org.llm4s.error.ExecutionError]], [[org.llm4s.error.SystemError]], an
-   * `APIError` or `ServiceError` with a retryable status, and an `APIError` without one. Every
-   * [[org.llm4s.error.NonRecoverableError]] is not, including [[org.llm4s.error.CancelledError]].
+   * By default it is the library's one rule, [[org.llm4s.error.LLMError.isRetryable]]: [[ReliableClient]] applies it
+   * through this method, and the agent graph's node retries use the same rule. `noRetry` retries nothing, and a
+   * [[RetryPolicy.custom custom]] policy may decide differently.
    */
-  def isRetryable(error: LLMError): Boolean = RetryPolicy.isTransient(error)
+  def isRetryable(error: LLMError): Boolean = error.isRetryable
+
+  /**
+   * The longest delay a server may ask for (`error.retryAfter`) that [[ReliableClient]] still waits: past it the
+   * call ends with the error, unslept, so one `Retry-After` header cannot park a thread for hours. `None` for a
+   * policy that does not take the server's delay (`noRetry`, `custom`).
+   */
+  private[llm4s] def maxServerDelay: Option[FiniteDuration] = None
 }
 
 object RetryPolicy {
 
-  /** The HTTP statuses worth retrying: any 5xx, 429 (rate limit) and 408 (request timeout). */
-  private[llm4s] def isRetryableStatus(status: Int): Boolean =
-    status >= 500 || status == 429 || status == 408
+  /**
+   * How long a backoff policy waits after a [[org.llm4s.error.RateLimitError]] whose provider gave no
+   * `Retry-After`: the library's own guess, longer than the first steps of a backoff because a rate-limit window
+   * rarely reopens within a second or two. A delay the provider did give (`error.retryAfter`) is used as it is.
+   *
+   * [[ReliableClient]] does not wait for a provider's delay longer than two minutes, or than the policy's own
+   * longest delay (an exponential backoff's `maxDelay`, a linear backoff's `baseDelay * maxAttempts`, a fixed
+   * delay's `delay`) when that is longer: it returns the error, still carrying its `retryAfter`.
+   */
+  val DefaultRateLimitDelay: FiniteDuration = 30.seconds
 
   /**
-   * The one rule for automatic retry; see [[RetryPolicy.isRetryable]]. It is `LLMError.isRecoverable` with two
-   * documented exceptions, and total like it: an error that is neither a `RecoverableError` nor a
-   * `NonRecoverableError` is not retried.
+   * The delay a backoff policy uses for `error` in place of its own schedule: the delay the server asked for
+   * (`error.retryAfter`), else [[DefaultRateLimitDelay]] for a rate limit. Any other error gets the policy's
+   * backoff.
    */
-  private[llm4s] def isTransient(error: LLMError): Boolean = error match {
-    case s: ServiceError          => isRetryableStatus(s.httpStatus)
-    case a: APIError              => a.statusCode.forall(isRetryableStatus)
-    case _: OptimisticLockFailure => false
-    case _: RecoverableError      => true
-    case _                        => false
-  }
+  private[llm4s] def serverDelay(error: LLMError): Option[FiniteDuration] =
+    error.retryAfter.orElse(error match {
+      case _: RateLimitError => Some(DefaultRateLimitDelay)
+      case _                 => None
+    })
 
   /**
-   * The delay the provider asked for before retrying `error`, if it gave one: a rate limit's
-   * `retryDelay` (its `Retry-After`, else [[RateLimitError.DefaultRetryDelay]]), or a service
-   * error's explicit `retryAfter`. A service error without one gets the policy's own backoff,
-   * not its generic default.
+   * The least a backoff policy's [[RetryPolicy.maxServerDelay]] can be: providers' rate-limit windows are a minute
+   * long and they commonly send `Retry-After: 60`, which must stay a wait and a retry, not a failed call.
    */
-  private[reliability] def serverDelay(error: LLMError): Option[FiniteDuration] = error match {
-    case re: RateLimitError => re.retryDelay
-    case se: ServiceError   => se.retryAfter
-    case _                  => None
-  }
+  private[llm4s] val MinServerDelayBound: FiniteDuration = 2.minutes
+
+  /** A backoff policy's [[RetryPolicy.maxServerDelay]]: its own longest delay, or [[MinServerDelayBound]] if longer. */
+  private[reliability] def serverDelayBound(longestOwnDelay: FiniteDuration): Option[FiniteDuration] =
+    Some(longestOwnDelay.max(MinServerDelayBound))
+
+  /** `policy`, or a `ValidationError` naming its `maxAttempts` if below 1, else the first of `delays` that is negative. */
+  private[reliability] def checked(policy: RetryPolicy, delays: (String, FiniteDuration)*): Result[RetryPolicy] =
+    if (policy.maxAttempts < 1)
+      Left(ValidationError("retryPolicy.maxAttempts", s"must be at least 1, was ${policy.maxAttempts}"))
+    else
+      delays
+        .collectFirst {
+          case (field, delay) if delay.toNanos < 0 =>
+            ValidationError(s"retryPolicy.$field", s"must not be negative, was $delay")
+        }
+        .toLeft(policy)
 
   /**
    * Exponential backoff: 2^n * baseDelay.
@@ -118,13 +137,13 @@ object RetryPolicy {
   /**
    * Custom retry policy.
    *
-   * `retryableFn` defaults to the library's one retry rule, [[RetryPolicy.isRetryable]], so a policy that only
+   * `retryableFn` defaults to the library's one retry rule, [[org.llm4s.error.LLMError.isRetryable]], so a policy that only
    * customises the delay retries exactly what the other factories' policies retry.
    */
   def custom(
     attempts: Int,
     delayFn: (Int, LLMError) => FiniteDuration,
-    retryableFn: LLMError => Boolean = isTransient
+    retryableFn: LLMError => Boolean = _.isRetryable
   ): RetryPolicy = new CustomRetryPolicy(attempts, delayFn, retryableFn)
 }
 
@@ -144,6 +163,11 @@ private class ExponentialBackoff(
       if (exponentialNanos >= maxDelay.toNanos) maxDelay
       else FiniteDuration(exponentialNanos.toLong, NANOSECONDS).toCoarsest
     }
+
+  override private[llm4s] def maxServerDelay: Option[FiniteDuration] = RetryPolicy.serverDelayBound(maxDelay)
+
+  override private[llm4s] def validate: Result[RetryPolicy] =
+    RetryPolicy.checked(this, "baseDelay" -> baseDelay, "maxDelay" -> maxDelay)
 }
 
 /**
@@ -156,6 +180,11 @@ private class LinearBackoff(
 
   override def delayFor(attemptNumber: Int, error: LLMError): FiniteDuration =
     RetryPolicy.serverDelay(error).getOrElse(baseDelay * attemptNumber)
+
+  override private[llm4s] def maxServerDelay: Option[FiniteDuration] =
+    RetryPolicy.serverDelayBound(baseDelay * math.max(maxAttempts, 1))
+
+  override private[llm4s] def validate: Result[RetryPolicy] = RetryPolicy.checked(this, "baseDelay" -> baseDelay)
 }
 
 /**
@@ -168,6 +197,10 @@ private class FixedDelay(
 
   override def delayFor(attemptNumber: Int, error: LLMError): FiniteDuration =
     RetryPolicy.serverDelay(error).getOrElse(delay)
+
+  override private[llm4s] def maxServerDelay: Option[FiniteDuration] = RetryPolicy.serverDelayBound(delay)
+
+  override private[llm4s] def validate: Result[RetryPolicy] = RetryPolicy.checked(this, "delay" -> delay)
 }
 
 /**
@@ -196,4 +229,7 @@ private class CustomRetryPolicy(
 
   override def isRetryable(error: LLMError): Boolean =
     retryableFn(error)
+
+  // The delay function cannot be checked up front; ReliableClient waits a negative delay it returns as zero
+  override private[llm4s] def validate: Result[RetryPolicy] = RetryPolicy.checked(this)
 }

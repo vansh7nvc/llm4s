@@ -1,6 +1,7 @@
 package org.llm4s.samples.rag
 
 import org.llm4s.config.Llm4sConfig
+import org.llm4s.security.Secret
 import org.llm4s.rag.loader.s3.{ S3DocumentSource, S3Loader }
 import org.llm4s.rag.{ RAG, RAGSearchResult }
 
@@ -26,6 +27,9 @@ import scala.util.chaining._
  * - EMBEDDING_MODEL in `provider/model` form, e.g. `ollama/nomic-embed-text` (local, no key) or
  *   `openai/text-embedding-3-small`, whose key comes from `OPENAI_API_KEY` - see
  *   docs/getting-started/configuration.md#embeddings-configuration
+ *
+ * @needs service an S3 bucket with AWS credentials, or LocalStack (`docker run -d -p 4566:4566
+ *   localstack/localstack`), and an embedding model (`EMBEDDING_MODEL`)
  */
 object S3LoaderExample {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -55,11 +59,11 @@ object S3LoaderExample {
     val ragResult = for {
       service       <- Llm4sConfig.modelRegistryService()
       embeddingPair <- Llm4sConfig.embeddings()
-      (providerName, embeddingCfg) = embeddingPair
+      embeddingCfg = embeddingPair
       rag <- RAG.build(
         RAG
           .builder()
-          .withEmbeddings(providerName, embeddingCfg.model),
+          .withEmbeddings(embeddingCfg.providerId.asString, embeddingCfg.model.asString),
         _ => Right(embeddingCfg)
       )(using service)
     } yield rag
@@ -183,8 +187,8 @@ object S3LoaderAdvancedExample {
       S3Loader
         .withCredentials(
           bucket = "private-bucket",
-          accessKeyId = env("AWS_ACCESS_KEY_ID").getOrElse("test"),
-          secretAccessKey = env("AWS_SECRET_ACCESS_KEY").getOrElse("test"),
+          accessKeyId = env("AWS_ACCESS_KEY_ID").map(Secret(_)).getOrElse(Secret("test")),
+          secretAccessKey = env("AWS_SECRET_ACCESS_KEY").map(Secret(_)).getOrElse(Secret("test")),
           region = "eu-west-1"
         )
         .tap(l => logger.info("Credentials loader: {}", l.description))

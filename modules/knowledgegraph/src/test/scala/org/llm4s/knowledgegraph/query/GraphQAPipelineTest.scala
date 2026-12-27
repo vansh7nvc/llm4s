@@ -1,5 +1,6 @@
 package org.llm4s.knowledgegraph.query
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalamock.scalatest.MockFactory
@@ -8,6 +9,7 @@ import org.llm4s.knowledgegraph.storage.InMemoryGraphStore
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.{ AssistantMessage, Completion }
 import org.llm4s.error.ProcessingError
+import java.time.Instant
 
 class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
 
@@ -26,10 +28,8 @@ class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
 
   private def makeCompletion(content: String): Completion = Completion(
     id = "test-id",
-    content = content,
-    model = "test-model",
-    toolCalls = Nil,
-    created = 1234567890L,
+    model = ModelName("test-model"),
+    created = Instant.ofEpochSecond(1234567890L),
     message = AssistantMessage(Some(content), Nil),
     usage = None
   )
@@ -97,7 +97,8 @@ class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
     result should be(a[Right[_, _]])
     val qaResult = result.toOption.get
     qaResult.answer should include("Alice")
-    qaResult.queryResult.nodes should have size 2 // Alice and Bob
+    // The query found Alice and Bob; Alice, identified but found by FindNodes only, is traversed to maxHops (#2975)
+    (qaResult.queryResult.nodes.map(_.id) should contain).allOf("alice", "bob")
   }
 
   test("ask should handle entity identification failure gracefully") {
@@ -157,7 +158,7 @@ class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
     result should be(a[Left[_, _]])
   }
 
-  test("buildContext should format nodes and edges correctly") {
+  test("selectContext should format nodes and edges correctly") {
     val llmClient = mock[LLMClient]
     val store     = buildTestStore()
     val pipeline  = new GraphQAPipeline(llmClient, store)
@@ -170,7 +171,7 @@ class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
       edges = Seq(Edge("alice", "acme", "WORKS_FOR"))
     )
 
-    val context = pipeline.buildContext(queryResult)
+    val context = pipeline.selectContext(queryResult)._1
 
     context should include("[Person]")
     context should include("alice")
@@ -178,7 +179,19 @@ class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
     context should include("WORKS_FOR")
   }
 
-  test("buildContext should include paths when present") {
+  test("selectContext should keep a table in a property whole") {
+    // built with s"""...""".stripMargin, the context lost the | that starts each row of a property's text
+    val table    = "| Plan | Seats |\n|------|-------|\n| Pro  | 5     |"
+    val pipeline = new GraphQAPipeline(mock[LLMClient], buildTestStore())
+    val context = pipeline
+      .selectContext(
+        GraphQueryResult(nodes = Seq(Node("acme", "Organization", Map("plans" -> ujson.Str(table)))), edges = Seq.empty)
+      )
+      ._1
+    context should include(table)
+  }
+
+  test("selectContext should include paths when present") {
     val llmClient = mock[LLMClient]
     val store     = buildTestStore()
     val pipeline  = new GraphQAPipeline(llmClient, store)
@@ -189,7 +202,7 @@ class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
       paths = Seq(List(Edge("a", "b", "R1"), Edge("b", "c", "R2")))
     )
 
-    val context = pipeline.buildContext(queryResult)
+    val context = pipeline.selectContext(queryResult)._1
 
     context should include("Path 1")
   }
@@ -199,7 +212,7 @@ class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
     val store     = buildTestStore()
 
     // Use very small context limits to test ranking/trimming
-    val config   = GraphQAConfig(maxContextNodes = 2, useRanking = true)
+    val config   = GraphQAConfig(maxContextNodes = 2, maxContextEdges = 1, useRanking = true)
     val pipeline = new GraphQAPipeline(llmClient, store, config)
 
     val entityResponse = """[]"""
@@ -226,6 +239,51 @@ class GraphQAPipelineTest extends AnyFunSuite with Matchers with MockFactory {
     result should be(a[Right[_, _]])
     // Result should be trimmed to maxContextNodes
     result.toOption.get.queryResult.nodes.size should be <= 2
+    result.toOption.get.queryResult.edges.size should be <= 1
+  }
+
+  test("askWithQuery should limit context edges when node ranking is not needed") {
+    val llmClient = mock[LLMClient]
+    val store     = buildTestStore()
+    val config    = GraphQAConfig(maxContextNodes = 10, maxContextEdges = 1, useRanking = true)
+    val pipeline  = new GraphQAPipeline(llmClient, store, config)
+
+    (llmClient.complete _)
+      .expects(*, *)
+      .returning(Right(makeCompletion("[]")))
+      .once()
+
+    (llmClient.complete _)
+      .expects(*, *)
+      .returning(Right(makeCompletion("Answer with a bounded context.")))
+      .once()
+
+    val result = pipeline.askWithQuery("Get everything", GraphQuery.FindNodes())
+
+    result should be(a[Right[_, _]])
+    result.toOption.get.queryResult.edges should have size 1
+  }
+
+  test("askWithQuery should limit context edges when ranking is disabled") {
+    val llmClient = mock[LLMClient]
+    val store     = buildTestStore()
+    val config    = GraphQAConfig(maxContextEdges = 1, useRanking = false)
+    val pipeline  = new GraphQAPipeline(llmClient, store, config)
+
+    (llmClient.complete _)
+      .expects(*, *)
+      .returning(Right(makeCompletion("[]")))
+      .once()
+
+    (llmClient.complete _)
+      .expects(*, *)
+      .returning(Right(makeCompletion("Answer with a bounded context.")))
+      .once()
+
+    val result = pipeline.askWithQuery("Get everything", GraphQuery.FindNodes())
+
+    result should be(a[Right[_, _]])
+    result.toOption.get.queryResult.edges should have size 1
   }
 
   test("identifyEntities should resolve mentions to graph nodes") {

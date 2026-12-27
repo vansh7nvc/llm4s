@@ -1,5 +1,7 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.graph.GraphTestSupport.*
 import org.llm4s.error.ValidationError
 import org.llm4s.types.Result
@@ -11,7 +13,13 @@ import java.util.concurrent.{ ConcurrentHashMap, CountDownLatch, LinkedBlockingQ
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
 import scala.collection.mutable
 
-class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with OptionValues with LoneElement {
+class GraphRuntimeSpec
+    extends AnyFlatSpec
+    with TestTimeLimit
+    with Matchers
+    with EitherValues
+    with OptionValues
+    with LoneElement {
 
   private val thread = ThreadId("thread-1")
 
@@ -88,8 +96,8 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
         .collect { case d: StreamEvent.Durable => d }
         .toVector shouldBe empty
 
-    def durable: Vector[EventRecord]   = taken.toVector.collect { case StreamEvent.Durable(r) => r }
-    def live: Vector[StreamEvent.Live] = taken.toVector.collect { case l: StreamEvent.Live => l }
+    def durable: Vector[EventRecord] = taken.toVector.collect { case StreamEvent.Durable(r) => r }
+    def live: Vector[LiveEvent]      = taken.toVector.collect { case StreamEvent.Live(l) => l }
   }
 
   /** The thread's last committed `seq`, read from the earliest event the store still holds. */
@@ -110,10 +118,38 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
       if delayMillis > 0 then Thread.sleep(delayMillis)
       if crashed.get then Left(ValidationError("store", "simulated crash")) else underlying.commit(threadId, commit)
     }
-    def latest(threadId: ThreadId)                                  = underlying.latest(threadId)
+    def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+    def renew(
+      threadId: ThreadId,
+      token: org.llm4s.agent.graph.FencingToken,
+      ttl: scala.concurrent.duration.FiniteDuration
+    ) =
+      underlying.renew(threadId, token, ttl)
+    def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+    def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+    def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
     def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int) = underlying.eventsAfter(threadId, afterSeq, limit)
     def compactEvents(threadId: ThreadId, beforeSeq: Long)          = underlying.compactEvents(threadId, beforeSeq)
-    def deleteThread(threadId: ThreadId)                            = underlying.deleteThread(threadId)
+    def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+      underlying.deleteThread(threadId, token, fence)
+    def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+    def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+    def incompleteThreads(
+      tenantId: Option[org.llm4s.agent.graph.TenantId],
+      after: Option[org.llm4s.agent.graph.ThreadCursor],
+      limit: Int
+    ) = underlying.incompleteThreads(tenantId, after, limit)
+    def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+      underlying.latestOfRuns(threadId, runIds)
+    def sweep(
+      policy: org.llm4s.agent.graph.SweepPolicy,
+      after: Option[org.llm4s.agent.graph.ThreadId],
+      guard: org.llm4s.agent.graph.SweepGuard
+    ) =
+      underlying.sweep(policy, after, guard)
+    def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+    def checkpoint(threadId: ThreadId, checkpointId: String)            = underlying.checkpoint(threadId, checkpointId)
+    def prune(threadId: ThreadId, policy: RetentionPolicy)              = underlying.prune(threadId, policy)
   }
 
   private def kinds(records: Vector[EventRecord]): Vector[String] =
@@ -213,7 +249,9 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
 
     val (latest, results) = during.loneElement
     latest.value should startWith("run-1/")
-    results.map(_.left.value) shouldBe Vector.fill(3)(GraphError.ThreadBusy(thread.value, latest))
+    results.map(_.left.value) shouldBe Vector.fill(3)(
+      GraphError.ThreadBusy(thread.value, latest, GraphError.BusyHolder.Run(RunId("run-1")))
+    )
     f.callsOf("a") shouldBe 1
     f.callsOf("x") shouldBe 0
     runtime.recover(thread, f.graph, RunConfig().withRunId(RunId("run-2"))).awaited.left.value shouldBe GraphError
@@ -315,18 +353,24 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
     recorder.caughtUp(store).durable.head.seq shouldBe 5L
   }
 
-  it should "reject a completed thread's checkpoint written by a different graph" in {
+  it should "apply a new input to a completed thread's state under a new version, but resume only its own" in {
     val runtime = GraphRuntime(InMemoryCheckpointer())
     runtime
       .start(thread, Fixture("v1").graph, Vector("a"), RunConfig().withRunId(RunId("run-1")))
       .awaited
       .value
       .completed
+    // at rest, the next run starts at the entry node with the new behaviour (design §4.29)
     runtime
       .start(thread, Fixture("v2").graph, Vector("b"), RunConfig().withRunId(RunId("run-2")))
       .awaited
-      .left
-      .value shouldBe a[GraphError.RestoreRejected]
+      .value
+      .completed
+    val other = ThreadId("crashed")
+    val f     = Fixture("v2")
+    f.failOnce.add("y")
+    runtime.start(other, f.graph, Vector("x", "y")).awaited.value.failed
+    runtime.recover(other, Fixture("v3").graph).awaited.left.value shouldBe a[GraphError.RestoreRejected]
   }
 
   it should "fail the run when a synchronous commit fails" in {
@@ -354,14 +398,42 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
       .failed
 
     def tampered(change: PendingWrite => PendingWrite): Checkpointer = new Checkpointer {
-      def commit(threadId: ThreadId, commit: Commit) = store.commit(threadId, commit)
+      def commit(threadId: ThreadId, commit: Commit)                             = store.commit(threadId, commit)
+      def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = store.claim(threadId, request)
+      def renew(
+        threadId: ThreadId,
+        token: org.llm4s.agent.graph.FencingToken,
+        ttl: scala.concurrent.duration.FiniteDuration
+      ) =
+        store.renew(threadId, token, ttl)
+      def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = store.release(threadId, token)
+      def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = store.effect(threadId, key)
       def latest(threadId: ThreadId) =
         store.latest(threadId).map(_.map(s => s.copy(pendingWrites = s.pendingWrites.map(change))))
       def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int) = store.eventsAfter(threadId, afterSeq, limit)
       def compactEvents(threadId: ThreadId, beforeSeq: Long)          = store.compactEvents(threadId, beforeSeq)
-      def deleteThread(threadId: ThreadId)                            = store.deleteThread(threadId)
+      def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+        store.deleteThread(threadId, token, fence)
+      def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = store.children(parent, after, limit)
+      def threads(query: org.llm4s.agent.graph.ThreadQuery)               = store.threads(query)
+      def incompleteThreads(
+        tenantId: Option[org.llm4s.agent.graph.TenantId],
+        after: Option[org.llm4s.agent.graph.ThreadCursor],
+        limit: Int
+      ) = store.incompleteThreads(tenantId, after, limit)
+      def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+        store.latestOfRuns(threadId, runIds)
+      def sweep(
+        policy: org.llm4s.agent.graph.SweepPolicy,
+        after: Option[org.llm4s.agent.graph.ThreadId],
+        guard: org.llm4s.agent.graph.SweepGuard
+      ) =
+        store.sweep(policy, after, guard)
+      def history(threadId: ThreadId, before: Option[String], limit: Int) = store.history(threadId, before, limit)
+      def checkpoint(threadId: ThreadId, checkpointId: String)            = store.checkpoint(threadId, checkpointId)
+      def prune(threadId: ThreadId, policy: RetentionPolicy)              = store.prune(threadId, policy)
     }
-    GraphRuntime(tampered(_.copy(nodeId = "summarize")))
+    GraphRuntime(tampered(_.withNodeId("summarize")))
       .recover(thread, f.graph, RunConfig().withRunId(RunId("run-2")))
       .awaited
       .left
@@ -369,7 +441,7 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
       .message should
       include("names node 'summarize', not 'worker'")
     val logWrite = EncodedOperation.Update("log", VersionedJson(1, ujson.Str("forged")))
-    GraphRuntime(tampered(w => w.copy(operations = w.operations :+ logWrite)))
+    GraphRuntime(tampered(w => w.withOperations(w.operations :+ logWrite)))
       .recover(thread, f.graph, RunConfig().withRunId(RunId("run-3")))
       .awaited
       .left
@@ -405,7 +477,7 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
     // the listener has tampered with everything it was handed
     tamperer.caughtUp(store)
     def customs =
-      store.eventsAfter(thread, 0L, 100).value.collect { case EventRecord(_, _, _, _, _, _, _, c: RunEvent.Custom) =>
+      store.eventsAfter(thread, 0L, 100).value.map(_.event).collect { case c: RunEvent.Custom =>
         c.payload
       }
     customs shouldBe Vector(ujson.Obj("item" -> "a"))
@@ -425,9 +497,9 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
         .value
         .failed
       error match {
-        case GraphError.CheckpointWriteFailed(_, cause, Some(runError)) =>
-          cause.message should include("simulated crash")
-          runError shouldBe a[GraphError.NodeFailed]
+        case e: GraphError.CheckpointWriteFailed if e.runError.isDefined =>
+          e.cause.message should include("simulated crash")
+          e.runError.foreach(_ shouldBe a[GraphError.NodeFailed])
         case other => fail(s"$durability: $other")
       }
     }
@@ -580,9 +652,11 @@ class GraphRuntimeSpec extends AnyFlatSpec with Matchers with EitherValues with 
       .value
       .failed
     val stored = store.latest(thread).value.get
-    // the exit commit sits on the run's claim, which sits on the previous run's completion
-    stored.checkpoint.parent shouldBe Some("run-1/1")
+    // the exit commit sits on the run's claim, which sits on the previous run's completion; checkpoint
+    // ids count along the thread, so the claim is the sixth
+    stored.checkpoint.parent shouldBe Some("run-1/6")
     previous shouldBe "run-0/5"
+    store.checkpoint(thread, "run-1/6").value.value.parent shouldBe Some(previous)
     stored.pendingWrites.map(_.taskId) shouldBe Vector(s"${stored.checkpoint.snapshot.superstep}.0")
 
     runtime

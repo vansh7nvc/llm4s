@@ -1,7 +1,6 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.*
-import org.llm4s.error.ConfigurationError
+import org.llm4s.error.{ ConfigurationError, TroubleshootingLinks }
 import org.llm4s.llmconnect.spi.{ ProviderConfigKey, ProviderConfigSpec, ProviderDescriptor }
 import org.llm4s.testutil.FixtureChatProvider
 import org.llm4s.types.ProviderModelTypes.*
@@ -42,7 +41,7 @@ class NamedProviderSectionValidatorSpec extends AnyFlatSpec with Matchers {
     apiKey: Option[String] = None,
     extras: Map[String, String] = Map.empty
   ): RawNamedProviderSection =
-    RawNamedProviderSection(Some(provider), Some(model), baseUrl, apiKey, extras = extras)
+    RawNamedProviderSection(Some(provider), Some(model), baseUrl, apiKey.map(ApiKey(_)), extras = extras)
 
   private def errorFrom(result: org.llm4s.types.Result[NamedProviderConfig]): String =
     result.left.toOption.getOrElse(fail(s"Expected Left, got $result")).asInstanceOf[ConfigurationError].message
@@ -66,7 +65,8 @@ class NamedProviderSectionValidatorSpec extends AnyFlatSpec with Matchers {
     val message =
       errorFrom(validate("my-fixture", FixtureChatProvider, section("fixturechat", "fixture-model")))
 
-    (message should not).include("llm4s.conf")
+    // the doctor's line names its command and page, not a file
+    (TroubleshootingLinks.withoutDoctorLine(message) should not).include("llm4s.conf")
     (message should not).include(" providers.my-fixture")
     message should include("set apiKey under llm4s.providers.my-fixture in application.conf")
   }
@@ -90,15 +90,16 @@ class NamedProviderSectionValidatorSpec extends AnyFlatSpec with Matchers {
         extras = Seq(ProviderConfigKey.required("endpoint", "the provider endpoint"))
       )
 
-      def buildConfig(providerName: String, section: NamedProviderConfig)(using
-        org.llm4s.llmconnect.config.ContextWindowResolver
+      def buildConfig(
+        section: NamedProviderConfig,
+        context: org.llm4s.llmconnect.spi.ProviderConfigContext
       ): org.llm4s.types.Result[org.llm4s.llmconnect.config.ProviderConfig] =
         Left(ConfigurationError("not needed for this test"))
 
-      def buildClient(
+      def build(
         config: org.llm4s.llmconnect.config.ProviderConfig,
-        options: org.llm4s.llmconnect.LlmClientOptions
-      )(using org.llm4s.model.ModelRegistryService): org.llm4s.types.Result[org.llm4s.llmconnect.LLMClient] =
+        context: org.llm4s.llmconnect.spi.ProviderBuildContext
+      ): org.llm4s.types.Result[org.llm4s.llmconnect.LLMClient] =
         Left(ConfigurationError("not needed for this test"))
 
     val message = errorFrom(validate("my-custom", CustomProvider, section("customcloud", "v1")))

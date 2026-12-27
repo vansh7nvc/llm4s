@@ -1,5 +1,6 @@
 package org.llm4s.knowledgegraph.tool
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalamock.scalatest.MockFactory
@@ -9,6 +10,7 @@ import org.llm4s.knowledgegraph.storage.InMemoryGraphStore
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.{ AssistantMessage, Completion }
 import org.llm4s.toolapi.{ ToolCallRequest, ToolRegistry }
+import java.time.Instant
 
 class GraphQueryToolTest extends AnyFunSuite with Matchers with MockFactory {
 
@@ -24,10 +26,8 @@ class GraphQueryToolTest extends AnyFunSuite with Matchers with MockFactory {
 
   private def makeCompletion(content: String): Completion = Completion(
     id = "test-id",
-    content = content,
-    model = "test-model",
-    toolCalls = Nil,
-    created = 1234567890L,
+    model = ModelName("test-model"),
+    created = Instant.ofEpochSecond(1234567890L),
     message = AssistantMessage(Some(content), Nil),
     usage = None
   )
@@ -51,8 +51,8 @@ class GraphQueryToolTest extends AnyFunSuite with Matchers with MockFactory {
     val tool = GraphQueryTool.toolSafe(llmClient, store)
     tool should be(a[Right[_, _]])
 
-    val registry = new ToolRegistry(Seq(tool.toOption.get))
-    registry.getTool("graph_query") should be(defined)
+    val registry = ToolRegistry.of(Seq(tool.toOption.get)).toOption.get
+    registry.tool("graph_query") should be(defined)
   }
 
   test("tool should execute via ToolRegistry with question parameter") {
@@ -83,7 +83,7 @@ class GraphQueryToolTest extends AnyFunSuite with Matchers with MockFactory {
       .once()
 
     val tool     = GraphQueryTool.toolSafe(llmClient, store, config).toOption.get
-    val registry = new ToolRegistry(Seq(tool))
+    val registry = ToolRegistry.of(Seq(tool)).toOption.get
 
     val args   = ujson.Obj("question" -> ujson.Str("Tell me about Alice"))
     val result = registry.execute(ToolCallRequest("graph_query", args))
@@ -99,7 +99,7 @@ class GraphQueryToolTest extends AnyFunSuite with Matchers with MockFactory {
     val store     = buildTestStore()
 
     val tool   = GraphQueryTool.toolSafe(llmClient, store).toOption.get
-    val schema = tool.toOpenAITool()
+    val schema = tool.toolDefinition(strict = true)
 
     val functionSchema = schema("function")
     functionSchema("name").str shouldBe "graph_query"
@@ -120,5 +120,23 @@ class GraphQueryToolTest extends AnyFunSuite with Matchers with MockFactory {
     json("answer").str shouldBe "Test answer"
     json("citations").arr should have size 1
     json("entityCount").num.toInt shouldBe 1
+  }
+
+  test("an answer cut at maxAnswerChars never splits a surrogate pair (#3909)") {
+    val answer = "a" * 9 + "\uD83D\uDE00" + "rest" // the emoji's two units straddle the 10th character
+    val llm = new org.llm4s.knowledgegraph.query.ScriptedLLM(
+      """[{"mention": "Alice", "label": "Person"}]""",
+      """{"type": "describe_node", "node_id": "alice", "include_neighbors": true}""",
+      answer
+    )
+    val tool = GraphQueryTool.toolSafe(llm, buildTestStore(), GraphQAConfig(useRanking = false), maxAnswerChars = 10)
+    val json = ToolRegistry
+      .of(Seq(tool.toOption.get))
+      .toOption
+      .get
+      .execute(ToolCallRequest("graph_query", ujson.Obj("question" -> ujson.Str("Tell me about Alice"))))
+      .toOption
+      .get
+    json("answer").str shouldBe "a" * 9 + "... [6 more chars]"
   }
 }

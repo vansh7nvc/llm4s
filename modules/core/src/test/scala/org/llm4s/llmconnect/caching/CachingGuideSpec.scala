@@ -1,6 +1,8 @@
 package org.llm4s.llmconnect.caching
 
-import org.llm4s.llmconnect.{ EmbeddingClient, LLMClient }
+import org.llm4s.error.ValidationError
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.config.EmbeddingModelConfig
 import org.llm4s.llmconnect.caching.guide.CachingGuideSnippets
 import org.llm4s.llmconnect.caching.guide.CachingGuideSnippets.Observing.{ collectingTracing, describe }
@@ -8,9 +10,10 @@ import org.llm4s.llmconnect.caching.guide.CachingGuideSnippets.OwnStorage.MapEmb
 import org.llm4s.llmconnect.model._
 import org.llm4s.llmconnect.provider.EmbeddingProvider
 import org.llm4s.model.ModelRegistryService
+import org.llm4s.testutil.GuideMirror
 import org.llm4s.trace.TraceEvent
 import org.llm4s.types.Result
-import org.scalatest.EitherValues
+import org.scalatest.{ EitherValues, OptionValues }
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -27,13 +30,26 @@ import scala.concurrent.duration._
  * with only the imports the guide shows for it; the assertions here pin what the surrounding prose claims. The stand-ins at the bottom replace the
  * real provider clients, which the guide's snippets receive as `baseClient` and `embeddingClient`.
  */
-class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
+@org.llm4s.tags.DocsSpec
+class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues with OptionValues {
 
   private given ModelRegistryService = org.llm4s.model.ModelRegistryTestSupport.defaultService()
 
+  "docs/guide/caching.md" should {
+    "show every block this spec runs, as written" in {
+      GuideMirror.missingFromPage(
+        "docs/guide/caching.md",
+        "modules/core/src/test/scala/org/llm4s/llmconnect/caching/guide/CachingGuideSnippets.scala"
+      ) shouldBe empty
+    }
+  }
+
   // ----------------------------------------------------------------------------------------------------
 
-  private val ModelA = EmbeddingModelConfig("test-embedding", 3)
+  private val ModelA = EmbeddingModelConfig(ModelName("test-embedding"), 3)
+
+  private def request(model: String, purpose: InputPurpose): EmbeddingRequest =
+    EmbeddingRequest(Seq("unused"), EmbeddingModelConfig(ModelName(model), 3), purpose)
 
   private def conversation(text: String): Conversation = Conversation.userOnly(text).value
 
@@ -43,7 +59,7 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
   "the embedding cache (section 3)" should {
     "serve repeated texts from the cache and batch the misses into one call" in {
       val base  = new FakeEmbeddingClient
-      val stats = CachingGuideSnippets.embeddingCache(base)
+      val stats = CachingGuideSnippets.embeddingCache(base).value.value
 
       base.calls.get shouldBe 2 // one call for [hello, world], one for [again]
       base.requests.map(_.input) shouldBe List(Seq("hello", "world"), Seq("again"))
@@ -56,7 +72,7 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
 
     "cache a query apart from a document with the same text" in {
       val base  = new FakeEmbeddingClient
-      val stats = CachingGuideSnippets.queryCache(base)
+      val stats = CachingGuideSnippets.queryCache(base).value.value
 
       base.calls.get shouldBe 2
       base.requests.map(_.purpose) shouldBe List(InputPurpose.Query, InputPurpose.Document)
@@ -65,13 +81,13 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
       stats.misses shouldBe 2
     }
 
-    "give the key function the text, the model name and the purpose" in {
+    "give the key function the text and its request, with the model name and the purpose" in {
       val seen = ListBuffer.empty[(String, String, InputPurpose)]
-      val cached = new CachedEmbeddingClient(
+      val cached = CachedEmbeddingClient(
         new FakeEmbeddingClient,
-        new InMemoryEmbeddingCache[Seq[Double]](),
-        (text, model, purpose) => {
-          seen += ((text, model, purpose)); CacheKeyGenerator.embeddingKey(text, model, purpose)
+        InMemoryEmbeddingCache.create().value,
+        (text, request) => {
+          seen += ((text, request.model.name.asString, request.purpose)); CacheKeyGenerator.embeddingKey(text, request)
         }
       )
       cached.embed(EmbeddingRequest(Seq("x"), ModelA))
@@ -84,95 +100,102 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
 
     "keep a query for model m apart from a document for a model named m#query" in {
       val base   = new FakeEmbeddingClient
-      val cached = new CachedEmbeddingClient(base, new InMemoryEmbeddingCache[Seq[Double]]())
-      cached.embed(EmbeddingRequest(Seq("x"), EmbeddingModelConfig("m", 3), InputPurpose.Query))
-      cached.embed(EmbeddingRequest(Seq("x"), EmbeddingModelConfig("m#query", 3)))
+      val cached = CachedEmbeddingClient(base, InMemoryEmbeddingCache.create().value)
+      cached.embed(EmbeddingRequest(Seq("x"), EmbeddingModelConfig(ModelName("m"), 3), InputPurpose.Query))
+      cached.embed(EmbeddingRequest(Seq("x"), EmbeddingModelConfig(ModelName("m#query"), 3)))
       base.calls.get shouldBe 2
     }
 
     "not let a colon in the text or the model name make two keys collide" in {
-      CacheKeyGenerator.embeddingKey("a:b", "c", InputPurpose.Document) should not be
-        CacheKeyGenerator.embeddingKey("a", "b:c", InputPurpose.Document)
+      CacheKeyGenerator.embeddingKey("a:b", ModelName("c"), InputPurpose.Document) should not be
+        CacheKeyGenerator.embeddingKey("a", ModelName("b:c"), InputPurpose.Document)
     }
 
     "key on whatever the custom key function says" in {
       val base    = new FakeEmbeddingClient
       val snippet = new CachingGuideSnippets.TenantKey(base)
       base.calls.get shouldBe 1
-      snippet.cached.cacheStats.size shouldBe 1
+      snippet.cached.value.cacheStats.value.size shouldBe 1
     }
 
     "keep tenants apart even when a tenant or a text contains a colon" in {
       val snippet = new CachingGuideSnippets.TenantKey(new FakeEmbeddingClient)
       import snippet.tenantKey
       val doc = InputPurpose.Document
-      tenantKey("b:c")("a", "m", doc) should not be tenantKey("c")("a:b", "m", doc)
-      tenantKey("t")("a:b", "c", doc) should not be tenantKey("t")("a", "b:c", doc)
-      tenantKey("t")("x", "m", doc) shouldBe tenantKey("t")("x", "m", doc)
-      tenantKey("t")("x", "m", doc) should not be tenantKey("u")("x", "m", doc)
-      tenantKey("t")("x", "m", doc) should not be tenantKey("t")("x", "m", InputPurpose.Query)
+      tenantKey("b:c")("a", request("m", doc)) should not be tenantKey("c")("a:b", request("m", doc))
+      tenantKey("t")("a:b", request("c", doc)) should not be tenantKey("t")("a", request("b:c", doc))
+      tenantKey("t")("x", request("m", doc)) shouldBe tenantKey("t")("x", request("m", doc))
+      tenantKey("t")("x", request("m", doc)) should not be tenantKey("u")("x", request("m", doc))
+      tenantKey("t")("x", request("m", doc)) should not be tenantKey("t")("x", request("m", InputPurpose.Query))
     }
 
     "expire an entry strictly after its TTL, counting the expired read as a miss" in {
-      var nowMillis = 0L
-      val cache = new InMemoryEmbeddingCache[Seq[Double]](maxSize = 10, ttl = Some(10.seconds), clock = () => nowMillis)
+      val clock = new MovableClock
+      val start = clock.now
+      val cache = InMemoryEmbeddingCache.create(maxSize = 10, ttl = Some(10.seconds), clock = clock).value
       cache.put("k", Seq(1.0))
 
-      nowMillis = 10000L // exactly the TTL: still valid
-      cache.get("k") shouldBe Some(Seq(1.0))
-      nowMillis = 10001L // past it: gone, and removed
-      cache.get("k") shouldBe None
-      cache.stats().size shouldBe 0
-      cache.stats().hits shouldBe 1
-      cache.stats().misses shouldBe 1
+      clock.now = start.plusMillis(10000L) // exactly the TTL: still valid
+      cache.get("k") shouldBe Right(Some(Seq(1.0)))
+      clock.now = start.plusMillis(10001L) // past it: gone, and removed
+      cache.get("k") shouldBe Right(None)
+      cache.stats() shouldBe Some(CacheStats(size = 0, hits = 1L, misses = 1L))
     }
 
     "evict the least recently used entry, and a read counts as a use" in {
-      val cache = new InMemoryEmbeddingCache[Seq[Double]](maxSize = 2, ttl = None)
+      val cache = InMemoryEmbeddingCache.create(maxSize = 2, ttl = None).value
       cache.put("a", Seq(1.0))
       cache.put("b", Seq(2.0))
       cache.get("a") // a is now the most recently used
       cache.put("c", Seq(3.0))
 
-      cache.get("a") shouldBe defined
-      cache.get("b") shouldBe None
-      cache.get("c") shouldBe defined
+      cache.get("a").value shouldBe defined
+      cache.get("b").value shouldBe None
+      cache.get("c").value shouldBe defined
     }
 
     "forget everything, statistics included, on clearCache" in {
       val base   = new FakeEmbeddingClient
-      val cached = new CachedEmbeddingClient(base, new InMemoryEmbeddingCache[Seq[Double]]())
+      val cached = CachedEmbeddingClient(base, InMemoryEmbeddingCache.create().value)
       cached.embed(EmbeddingRequest(Seq("x"), ModelA))
-      cached.clearCache()
+      cached.clearCache() shouldBe Right(())
 
-      cached.cacheStats.size shouldBe 0
-      cached.cacheStats.totalRequests shouldBe 0
+      cached.cacheStats.value.size shouldBe 0
+      cached.cacheStats.value.totalRequests shouldBe 0
       cached.embed(EmbeddingRequest(Seq("x"), ModelA))
       base.calls.get shouldBe 2
     }
 
     "send a text repeated inside one request once, while the statistics count every lookup" in {
       val base   = new FakeEmbeddingClient
-      val cached = new CachedEmbeddingClient(base, new InMemoryEmbeddingCache[Seq[Double]]())
+      val cached = CachedEmbeddingClient(base, InMemoryEmbeddingCache.create().value)
       cached.embed(EmbeddingRequest(Seq("a", "a", "b"), ModelA)).value.embeddings should have size 3
 
       base.requests.map(_.input) shouldBe List(Seq("a", "b"))
-      cached.cacheStats.size shouldBe 2
-      cached.cacheStats.misses shouldBe 3
+      cached.cacheStats.value.size shouldBe 2
+      cached.cacheStats.value.misses shouldBe 3
     }
 
     "work with a backend of your own" in {
       val base   = new FakeEmbeddingClient
-      val cached = new CachedEmbeddingClient(base, new MapEmbeddingCache)
+      val cached = CachedEmbeddingClient(base, new MapEmbeddingCache)
       cached.embed(EmbeddingRequest(Seq("x"), ModelA))
       cached.embed(EmbeddingRequest(Seq("x"), ModelA))
       base.calls.get shouldBe 1
-      cached.cacheStats.hits shouldBe 1
+      cached.cacheStats.value.hits shouldBe 1
+    }
+
+    "wrap in an EmbeddingClient where one is required" in {
+      val base   = new FakeEmbeddingClient
+      val client = CachingGuideSnippets.asEmbeddingClient(base).value
+      client.embed(EmbeddingRequest(Seq("x"), ModelA))
+      client.embed(EmbeddingRequest(Seq("x"), ModelA))
+      base.calls.get shouldBe 1
     }
 
     "not cache a failure" in {
       val base   = new FakeEmbeddingClient
-      val cached = new CachedEmbeddingClient(base, new InMemoryEmbeddingCache[Seq[Double]]())
+      val cached = CachedEmbeddingClient(base, InMemoryEmbeddingCache.create().value)
       base.failing = true
       cached.embed(EmbeddingRequest(Seq("x"), ModelA)).isLeft shouldBe true
       base.failing = false
@@ -198,6 +221,19 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
       message should include("similarityThreshold must be between 0.0 and 1.0")
       message should include("ttl must be positive")
       message should include("maxSize must be positive")
+    }
+
+    "name CacheConfig as the field and give each violated constraint as its own violation (#4077)" in {
+      CacheConfig.create(1.5, 0.seconds, 0) match {
+        case Left(error: ValidationError) =>
+          error.field shouldBe "CacheConfig"
+          error.violations shouldBe List(
+            "similarityThreshold must be between 0.0 and 1.0",
+            "ttl must be positive",
+            "maxSize must be positive"
+          )
+        case other => fail(s"expected a ValidationError, got $other")
+      }
     }
 
     "reject a NaN or infinite similarityThreshold" in {
@@ -274,7 +310,7 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
     "miss when the options differ, and report why" in {
       val (client, llm, _, seen, _) = fixture()
       client.complete(conversation("hello"))
-      client.complete(conversation("hello"), CompletionOptions(temperature = 0.9))
+      client.complete(conversation("hello"), CompletionOptions(temperature = Some(0.9)))
       llm.calls.get shouldBe 2
       seen().map(describe) shouldBe List("miss: low_similarity", "miss: options_mismatch")
     }
@@ -303,7 +339,7 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
 
     "bypass the cache for streaming, and not fill it" in {
       val (client, llm, _, seen, _) = fixture()
-      client.streamComplete(conversation("hello"), CompletionOptions(), _ => ()).isRight shouldBe true
+      client.streamComplete(conversation("hello"), CompletionOptions())(_ => ()).isRight shouldBe true
       client.complete(conversation("hello"))
       llm.calls.get shouldBe 2
       seen().map(describe) shouldBe List("miss: low_similarity")
@@ -328,10 +364,8 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
       seen() shouldBe empty
     }
 
-    "match on user and system messages only: assistant and tool turns are not compared" in {
-      // Deliberate: tool arguments and results never reach the embedding request. The consequence is that
-      // two conversations differing only in those turns are the same cache key. This embedder would tell
-      // the prompts apart if the assistant or tool text were part of them.
+    "bypass the cache for a conversation with tool turns, so a tool loop is never served a stale step" in {
+      // Only user and system text is embedded, so these two would be the same cache key; tool turns bypass.
       val embedder = new FakeEmbeddingClient(
         Map(
           "thinking" -> Seq(1.0, 0.0, 0.0),
@@ -342,12 +376,26 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
       )
       val (client, llm, _, _, _) = fixture(embedder = embedder)
       val first =
-        Conversation(Seq(UserMessage("what is 2+2"), AssistantMessage("thinking"), ToolMessage("alpha", "call-1")))
+        Conversation(
+          Seq(UserMessage("what is 2+2"), AssistantMessage("thinking"), ToolMessage("alpha", ToolCallId("call-1")))
+        )
       val second =
-        Conversation(Seq(UserMessage("what is 2+2"), AssistantMessage("other"), ToolMessage("beta", "call-1")))
+        Conversation(
+          Seq(UserMessage("what is 2+2"), AssistantMessage("other"), ToolMessage("beta", ToolCallId("call-1")))
+        )
       client.complete(first)
       client.complete(second)
-      llm.calls.get shouldBe 1
+      llm.calls.get shouldBe 2
+      embedder.calls.get shouldBe 0
+    }
+
+    "bypass the cache for a conversation with an assistant turn: its text is not compared" in {
+      val embedder = new FakeEmbeddingClient(Map("thinking" -> Seq(1.0, 0.0, 0.0), "other" -> Seq(0.0, 1.0, 0.0)))
+      val (client, llm, _, _, _) = fixture(embedder = embedder)
+      client.complete(Conversation(Seq(UserMessage("what is 2+2"), AssistantMessage("thinking"), UserMessage("and?"))))
+      client.complete(Conversation(Seq(UserMessage("what is 2+2"), AssistantMessage("other"), UserMessage("and?"))))
+      llm.calls.get shouldBe 2
+      embedder.calls.get shouldBe 0
     }
 
     "evict the least recently used entry beyond maxSize" in {
@@ -374,14 +422,8 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
 
   // ---- stand-ins for the real clients ---------------------------------------------------------------
 
-  private class NoProvider extends EmbeddingProvider {
-    def embed(request: EmbeddingRequest): Result[EmbeddingResponse] =
-      Left(org.llm4s.error.ProcessingError("fake", "the stand-in client never reaches its provider"))
-  }
-
   /** Embeds a text as the vector of the first table entry whose key it contains, else a fixed vector. */
-  private class FakeEmbeddingClient(table: Map[String, Seq[Double]] = Map.empty)
-      extends EmbeddingClient(new NoProvider(), None, "embedding") {
+  private class FakeEmbeddingClient(table: Map[String, Seq[Double]] = Map.empty) extends EmbeddingProvider {
     val calls                      = new AtomicInteger(0)
     val requests                   = ListBuffer.empty[EmbeddingRequest]
     @volatile var failing: Boolean = false
@@ -413,9 +455,8 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
         Right(
           Completion(
             id = s"id-$n",
-            created = 0L,
-            content = s"answer $n",
-            model = "fake-model",
+            created = Instant.EPOCH,
+            model = ModelName("fake-model"),
             message = AssistantMessage(s"answer $n"),
             usage = None
           )
@@ -423,15 +464,13 @@ class CachingGuideSpec extends AnyWordSpec with Matchers with EitherValues {
     }
 
     override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] = answer()
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = answer()
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 100
-    override def validate(): Result[Unit]    = Right(())
-    override def close(): Unit               = ()
+    override def contextWindow: Int       = 4096
+    override def reserveCompletion: Int   = 100
+    override def validate(): Result[Unit] = Right(())
+    override def close(): Unit            = ()
   }
 
   private class MovableClock extends Clock {

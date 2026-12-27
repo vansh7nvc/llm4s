@@ -20,7 +20,7 @@ import scala.concurrent.{ Await, ExecutionContext, Future }
  */
 class UUIDToolSpec extends AnyFlatSpec with Matchers {
 
-  private val tool: ToolFunction[Map[String, Any], UUIDTool.UUIDsResult] =
+  private val tool: ToolFunction[UUIDTool.UUIDsResult] =
     UUIDTool.toolSafe.fold(e => fail(s"Tool creation failed: ${e.formatted}"), identity)
 
   /** Runs the tool through `execute`, the entry point providers use, and reads the JSON result back. */
@@ -42,7 +42,7 @@ class UUIDToolSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "expose count as an integer and format as an enum of exactly standard and compact" in {
-    val properties = tool.toOpenAITool(strict = false)("function")("parameters")("properties")
+    val properties = tool.toolDefinition(strict = false)("function")("parameters")("properties")
     properties("count")("type").str shouldBe "integer"
     properties("format")("type").str shouldBe "string"
     properties("format")("enum").arr.map(_.str).toSet shouldBe Set("standard", "compact")
@@ -113,6 +113,10 @@ class UUIDToolSpec extends AnyFlatSpec with Matchers {
     (1 to 10).foreach(n => withClue(s"count = $n: ")(generate(ujson.Obj("count" -> n)) should have size n.toLong))
   }
 
+  it should "read a null count as absent, which is how a strict schema leaves it out" in {
+    generate(ujson.Obj("count" -> ujson.Null)) should have size 1
+  }
+
   it should "raise a count of zero or less to one UUID" in {
     generate(ujson.Obj("count" -> 0)) should have size 1
     generate(ujson.Obj("count" -> -3)) should have size 1
@@ -129,12 +133,24 @@ class UUIDToolSpec extends AnyFlatSpec with Matchers {
     generate(ujson.Obj("count" -> 3.0)) should have size 3
   }
 
-  it should "use the default count of one when count is not a whole number or not a number" in {
-    // The handler falls back to the documented default instead of reporting a type mismatch.
-    generate(ujson.Obj("count" -> 3.5)) should have size 1
-    generate(ujson.Obj("count" -> "5")) should have size 1
-    generate(ujson.Obj("count" -> ujson.Null)) should have size 1
-    generate(ujson.Obj("count" -> 2147483648.0)) should have size 1
+  it should "refuse a count that is not a whole number in the Int range, instead of generating one UUID (#1514)" in {
+    Seq[ujson.Value](3.5, "5", 2147483648.0, true, ujson.Arr(2)).foreach { count =>
+      withClue(s"count = $count: ") {
+        val error =
+          tool.execute(ujson.Obj("count" -> count)).fold(identity, json => fail(s"Expected an error, got $json"))
+        error.toString should include("count")
+      }
+    }
+  }
+
+  it should "name every UUID variant, including those a random UUID never has" in {
+    Map(0 -> "NCS", 2 -> "Leach-Salz (standard)", 6 -> "Microsoft", 7 -> "Future", 3 -> "Unknown").foreach {
+      case (variant, name) => UUIDTool.variantName(variant) shouldBe name
+    }
+  }
+
+  it should "generate one UUID when count is absent" in {
+    generate(ujson.Obj("format" -> "compact")) should have size 1
   }
 
   it should "return the number of UUIDs asked for in the requested format when both parameters are given" in {

@@ -1,6 +1,9 @@
 package org.llm4s.config
 
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ModelName, ProviderId }
+
 // scalafix:off DisableSyntax.NoConfigFactory
+import org.llm4s.security.Secret
 import com.typesafe.config.ConfigFactory
 // scalafix:on DisableSyntax.NoConfigFactory
 import org.llm4s.llmconnect.EmbeddingClient
@@ -48,30 +51,19 @@ class VoyageEmbeddingsSpec extends AnyWordSpec with Matchers with EitherValues {
     }
   }
 
-  private def load(hocon: String): Result[(String, EmbeddingProviderConfig)] =
+  private def load(hocon: String): Result[EmbeddingProviderConfig] =
     EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
   "EmbeddingsConfigLoader" should {
 
     "successfully load Voyage embeddings via provider/model format" in {
-      val (provider, cfg) =
+      val cfg =
         load("""llm4s { embeddings { model = "voyage/voyage-3-large", voyage { apiKey = "vk-test-key" } } }""").value
 
-      provider shouldBe "voyage"
-      cfg.model shouldBe "voyage-3-large"
-      cfg.apiKey shouldBe "vk-test-key"
-      cfg.baseUrl shouldBe "https://api.voyageai.com/v1"
-    }
-
-    "successfully load Voyage embeddings via legacy provider setting" in {
-      val (provider, cfg) =
-        load(
-          """llm4s { embeddings { provider = "voyage", voyage { apiKey = "vk-legacy", model = "voyage-2" } } }"""
-        ).value
-
-      provider shouldBe "voyage"
-      cfg.model shouldBe "voyage-2"
-      cfg.apiKey shouldBe "vk-legacy"
+      cfg.providerId.asString shouldBe "voyage"
+      cfg.model.asString shouldBe "voyage-3-large"
+      cfg.apiKey.map(_.reveal) shouldBe Some("vk-test-key")
+      cfg.baseUrl.asUrl shouldBe "https://api.voyageai.com/v1"
     }
 
     "fail with clear error when Voyage API key is missing" in {
@@ -79,24 +71,9 @@ class VoyageEmbeddingsSpec extends AnyWordSpec with Matchers with EitherValues {
         """llm4s { embeddings { model = "voyage/voyage-3", voyage { baseUrl = "https://api.voyageai.com/v1" } } }"""
       ).left.value
 
-      error.message shouldBe s"Missing voyage embeddings apiKey: set ${VoyageConfigKeys.VOYAGE_API_KEY}, or set " +
+      error.message.linesIterator
+        .next() shouldBe s"Missing voyage embeddings apiKey: set ${VoyageConfigKeys.VOYAGE_API_KEY}, or set " +
         "apiKey under llm4s.embeddings.voyage in application.conf"
-    }
-
-    "fail with clear error when Voyage model is missing in legacy mode" in {
-      val error = load("""llm4s { embeddings { provider = "voyage", voyage { apiKey = "vk-test" } } }""").left.value
-
-      error.message should include("Missing voyage embeddings model")
-      error.message should include(VoyageConfigKeys.VOYAGE_EMBEDDING_MODEL)
-    }
-
-    "prefer unified model format over legacy provider when both are set" in {
-      val (provider, cfg) = load(
-        """llm4s { embeddings { model = "voyage/voyage-3-large", provider = "openai", voyage { apiKey = "vk-unified" } } }"""
-      ).value
-
-      provider shouldBe "voyage"
-      cfg.model shouldBe "voyage-3-large"
     }
   }
 
@@ -104,18 +81,17 @@ class VoyageEmbeddingsSpec extends AnyWordSpec with Matchers with EitherValues {
 
     "load VoyageAI embeddings config via llm4s.*" in {
       val props = Map(
-        "llm4s.embeddings.provider"       -> "voyage",
+        "llm4s.embeddings.model"          -> "voyage/voyage-3-large",
         "llm4s.embeddings.voyage.baseUrl" -> "https://api.voyage.ai",
-        "llm4s.embeddings.voyage.model"   -> "voyage-3-large",
         "llm4s.embeddings.voyage.apiKey"  -> "vk-test"
       )
       withProps(props) {
-        val (provider, cfg) = Llm4sConfig.embeddings().fold(err => fail(err.toString), identity)
+        val cfg = Llm4sConfig.embeddings().fold(err => fail(err.toString), identity)
 
-        provider shouldBe "voyage"
-        cfg.baseUrl shouldBe "https://api.voyage.ai"
-        cfg.model shouldBe "voyage-3-large"
-        cfg.apiKey shouldBe "vk-test"
+        cfg.providerId.asString shouldBe "voyage"
+        cfg.baseUrl.asUrl shouldBe "https://api.voyage.ai"
+        cfg.model.asString shouldBe "voyage-3-large"
+        cfg.apiKey.map(_.reveal) shouldBe Some("vk-test")
       }
     }
 
@@ -125,20 +101,19 @@ class VoyageEmbeddingsSpec extends AnyWordSpec with Matchers with EitherValues {
         "llm4s.embeddings.voyage.apiKey" -> "vk-test"
       )
       withProps(props) {
-        val (provider, cfg) = Llm4sConfig.embeddings().fold(err => fail(err.toString), identity)
+        val cfg = Llm4sConfig.embeddings().fold(err => fail(err.toString), identity)
 
-        provider shouldBe "voyage"
-        cfg.model shouldBe "voyage-3"
-        cfg.baseUrl shouldBe "https://api.voyageai.com/v1"
-        cfg.apiKey shouldBe "vk-test"
+        cfg.providerId.asString shouldBe "voyage"
+        cfg.model.asString shouldBe "voyage-3"
+        cfg.baseUrl.asUrl shouldBe "https://api.voyageai.com/v1"
+        cfg.apiKey.map(_.reveal) shouldBe Some("vk-test")
       }
     }
 
     "report the dimensions of the configured Voyage model" in {
       withProps(Map("llm4s.embeddings.model" -> "voyage/voyage-3-lite", "llm4s.embeddings.voyage.apiKey" -> "vk")) {
         val settings = Llm4sConfig.textEmbeddingModel().value
-        settings.provider shouldBe "voyage"
-        settings.modelName shouldBe "voyage-3-lite"
+        settings.name shouldBe ModelName("voyage-3-lite")
         settings.dimensions shouldBe 512
       }
     }
@@ -147,33 +122,49 @@ class VoyageEmbeddingsSpec extends AnyWordSpec with Matchers with EitherValues {
   "EmbeddingClient.from" should {
 
     "build a Voyage client without a network call" in {
-      val cfg = EmbeddingProviderConfig(baseUrl = "https://api.voyage.ai", model = "voyage-3", apiKey = "vk-test")
-      EmbeddingClient.from("voyage", cfg).isRight shouldBe true
+      val cfg =
+        EmbeddingProviderConfig(
+          providerId = ProviderId("voyage"),
+          baseUrl = BaseUrl("https://api.voyage.ai"),
+          model = ModelName("voyage-3"),
+          apiKey = Some(Secret("vk-test"))
+        )
+      EmbeddingClient.from(cfg.withProviderId(ProviderId("voyage"))).isRight shouldBe true
     }
 
     "fold the voyageai alias onto voyage" in {
-      val cfg = EmbeddingProviderConfig(baseUrl = "https://api.voyage.ai", model = "voyage-3", apiKey = "vk-test")
-      EmbeddingClient.from("voyageai", cfg).isRight shouldBe true
+      val cfg =
+        EmbeddingProviderConfig(
+          providerId = ProviderId("voyage"),
+          baseUrl = BaseUrl("https://api.voyage.ai"),
+          model = ModelName("voyage-3"),
+          apiKey = Some(Secret("vk-test"))
+        )
+      EmbeddingClient.from(cfg.withProviderId(ProviderId("voyageai"))).isRight shouldBe true
     }
   }
 
   "ModelDimensionRegistry" should {
 
     "know the documented Voyage models" in {
-      ModelDimensionRegistry.getDimension("voyage", "voyage-3").value shouldBe 1024
+      ModelDimensionRegistry.dimension(ProviderId("voyage"), ModelName("voyage-3")).value shouldBe 1024
     }
 
     "give voyage-3-large its default size, not 1536" in {
-      ModelDimensionRegistry.getDimension("voyage", "voyage-3-large").value shouldBe 1024
+      ModelDimensionRegistry.dimension(ProviderId("voyage"), ModelName("voyage-3-large")).value shouldBe 1024
     }
 
     "resolve the voyageai alias and ignore the provider's case" in {
-      ModelDimensionRegistry.getDimension("voyageai", "voyage-3").value shouldBe 1024
-      ModelDimensionRegistry.getDimension("Voyage", "voyage-3").value shouldBe 1024
+      ModelDimensionRegistry.dimension(ProviderId("voyageai"), ModelName("voyage-3")).value shouldBe 1024
+      ModelDimensionRegistry.dimension(ProviderId("Voyage"), ModelName("voyage-3")).value shouldBe 1024
     }
 
     "name the model and provider when Voyage does not declare the model" in {
-      ModelDimensionRegistry.getDimension("voyage", "gpt-4o").left.value.formatted should include(
+      ModelDimensionRegistry
+        .dimension(ProviderId("voyage"), ModelName("gpt-4o"))
+        .left
+        .value
+        .formatted should include(
         "Unknown model 'gpt-4o' for provider 'voyage'"
       )
     }

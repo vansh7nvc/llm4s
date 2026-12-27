@@ -21,21 +21,24 @@ object FrozenDependencies {
 
   /** Heavy dependencies the carves moved out; no frozen module may resolve them. */
   val everywhere: Seq[Ban] = Seq(
-    Ban("org.apache.tika", "document parsing; belongs to llm4s-rag"),
-    Ban("org.apache.poi", "document parsing; belongs to llm4s-rag"),
-    Ban("org.apache.pdfbox", "document parsing; belongs to llm4s-rag"),
-    Ban("org.jsoup", "HTML parsing; belongs to llm4s-rag"),
+    Ban("org.apache.tika", "document parsing; belongs to llm4s-rag-documents"),
+    Ban("org.apache.poi", "document parsing; belongs to llm4s-rag-documents"),
+    Ban("org.apache.pdfbox", "document parsing; belongs to llm4s-rag-documents"),
+    Ban("org.jsoup", "HTML parsing; belongs to llm4s-rag-core"),
     Ban("com.alphacephei", "speech recognition (Vosk); belongs to llm4s-speech"),
     Ban("net.java.dev.jna", "native access for speech; belongs to llm4s-speech"),
-    Ban("software.amazon.awssdk", "cloud SDK; belongs to llm4s-rag or llm4s-bedrock"),
+    Ban("software.amazon.awssdk", "cloud SDK; belongs to llm4s-rag-s3 or llm4s-bedrock"),
     Ban("org.postgresql", "database driver; belongs to llm4s-memory-postgres or llm4s-rag"),
     Ban("org.xerial", "SQLite driver; belongs to llm4s-memory"),
     Ban("com.zaxxer", "connection pool; belongs to the Postgres modules"),
     Ban("io.prometheus", "metrics backend; belongs to llm4s-observability-prometheus"),
+    Ban("io.micrometer", "metrics facade; belongs to llm4s-observability-micrometer"),
     Ban("io.opentelemetry", "tracing backend; belongs to llm4s-observability-otel"),
     Ban("org.java-websocket", "WebSocket transport; belongs to llm4s-mcp"),
     Ban("org.neo4j", "graph database driver; belongs to llm4s-knowledgegraph-neo4j"),
-    Ban("com.azure", "Azure SDK; llm4s-openai reaches Azure through openai-java")
+    Ban("com.azure", "Azure SDK; llm4s-openai reaches Azure through openai-java"),
+    Ban("org.apache.pekko", "streaming runtime; belongs to llm4s-pekko"),
+    Ban("com.typesafe.akka", "Akka is not Apache-2.0 licensed; llm4s-pekko uses Apache Pekko instead")
   )
 
   /** Vendor SDKs: each belongs to exactly one provider module and to no other frozen module. */

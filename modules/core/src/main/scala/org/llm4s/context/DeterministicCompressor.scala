@@ -1,8 +1,10 @@
 package org.llm4s.context
 
-import org.llm4s.annotation.Stable
+import org.llm4s.annotation.Experimental
+import java.util.Locale
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
+import org.llm4s.util.CodePointBoundary
 import org.slf4j.LoggerFactory
 
 /**
@@ -18,7 +20,7 @@ import org.slf4j.LoggerFactory
  *
  * 1. '''Tool Compaction''' (always applied):
  *    - Compresses large JSON/YAML tool outputs
- *    - Externalizes binary content
+ *    - Externalizes large and binary content, when an [[ArtifactStore]] is given
  *    - Truncates verbose logs and error traces
  *
  * 2. '''Subjective Edits''' (optional, requires `enableSubjectiveEdits`):
@@ -29,7 +31,8 @@ import org.slf4j.LoggerFactory
  * ==Safety Guarantees==
  *
  * The compressor is designed to be '''safe''' and '''conservative''':
- *  - User messages are '''never''' modified
+ *  - User messages are '''never''' modified, by any rule this compressor applies
+ *  - Nothing is externalized without an [[ArtifactStore]]: a pointer to content nobody kept could not be resolved
  *  - Code blocks and JSON are preserved verbatim
  *  - Filler word removal only applies to "transcript-like" content
  *  - Truncation preserves first and last sentences
@@ -47,7 +50,7 @@ import org.slf4j.LoggerFactory
  * @see [[ToolOutputCompressor]] for the tool compaction implementation
  * @see [[CompressionRule]] for individual compression rules
  */
-@Stable
+@Experimental
 object DeterministicCompressor {
   private val logger = LoggerFactory.getLogger(getClass)
 
@@ -60,7 +63,8 @@ object DeterministicCompressor {
    * @param messages The messages to compress
    * @param tokenCounter Token counter for measuring compression progress
    * @param capTokens Target maximum token count
-   * @param artifactStore Optional store for externalized content (defaults to in-memory)
+   * @param artifactStore Store for externalized content. With `None` nothing is externalized: oversized tool output
+   *                      is compressed inline and binary content is left as it is
    * @param enableSubjectiveEdits Whether to apply filler word removal and truncation
    * @return Compressed messages, or an error if compression fails
    */
@@ -71,12 +75,11 @@ object DeterministicCompressor {
     artifactStore: Option[ArtifactStore] = None,
     enableSubjectiveEdits: Boolean = false
   ): Result[Seq[Message]] = {
-    val store = artifactStore.getOrElse(ArtifactStore.inMemory())
     val start = countTokens(messages, tokenCounter)
     logger.debug(s"Starting compression to cap=$capTokens (start=$start)")
 
     for {
-      afterTool       <- toolCompaction(messages, store)
+      afterTool       <- toolCompaction(messages, artifactStore)
       afterSubjective <- subjectivePassIfNeeded(afterTool, tokenCounter, capTokens, enableSubjectiveEdits)
     } yield {
       val end = countTokens(afterSubjective, tokenCounter)
@@ -88,10 +91,10 @@ object DeterministicCompressor {
   /** Step 1: single tool-output compaction pass (schema/log/binary aware). */
   private def toolCompaction(
     messages: Seq[Message],
-    store: ArtifactStore
+    store: Option[ArtifactStore]
   ): Result[Seq[Message]] =
     ToolOutputCompressor
-      .compressToolOutputs(messages, store)
+      .compress(messages, store)
       .map { out =>
         logger.debug("Tool compaction done")
         out
@@ -123,7 +126,7 @@ object DeterministicCompressor {
       if (currTokens <= capTokens || rules.isEmpty) curr
       else {
         val rule       = rules.head
-        val next       = rule.apply(curr)
+        val next       = rule.transform(curr)
         val nextTokens = countTokens(next, tokenCounter)
         val (advance, tokens) =
           if (nextTokens < currTokens) (next, nextTokens) else (curr, currTokens)
@@ -159,24 +162,44 @@ object DeterministicCompressor {
  *  - '''Measurable''': Token reduction can be calculated
  *
  * @param name Identifier for logging and debugging
- * @param apply The transformation function
+ * @param transform The transformation function
  */
-@Stable
-case class CompressionRule(name: String, apply: Seq[Message] => Seq[Message])
+@Experimental
+final case class CompressionRule private (name: String, transform: Seq[Message] => Seq[Message]) {
+
+  /** Sets the rule's identifier. */
+  def withName(name: String): CompressionRule = copy(name = name)
+
+  /** Sets the transformation function. */
+  def withTransform(transform: Seq[Message] => Seq[Message]): CompressionRule = copy(transform = transform)
+}
 
 /**
  * Built-in compression rules for common scenarios.
  *
  * ==Available Rules==
  *
+ * The text rules leave user messages alone: they rewrite assistant text only.
+ *
  *  - '''removeRedundantPhrases''': Removes "as I mentioned before", "like I said"
- *  - '''compressRepetitiveContent''': Deduplicates repeated sentences with "×N" markers
+ *  - '''compressRepetitiveContent''': Deduplicates repeated sentences with "×N" markers, keeping the line breaks
+ *    between the others; text with a code block or JSON in it is left alone
  *  - '''truncateVerboseResponses''': Summarizes very long assistant responses
  *  - '''removeFillerWords''': Cleans "um", "well", "you know" from transcripts
- *  - '''consolidateExamples''': Merges multiple example messages
+ *  - '''consolidateExamples''': Merges runs of example messages of one type (user, or assistant without tool calls)
  *  - '''compressToolOutputs''': Compresses large tool outputs (see [[ToolOutputCompressor]])
  */
+@Experimental
 object CompressionRule {
+
+  /**
+   * Creates a [[CompressionRule]].
+   *
+   * @param name Identifier for logging and debugging
+   * @param transform The transformation function
+   */
+  def apply(name: String, transform: Seq[Message] => Seq[Message]): CompressionRule =
+    new CompressionRule(name, transform)
 
   /** Removes phrases like "as I mentioned before", "like I said", etc. */
   val removeRedundantPhrases: CompressionRule = CompressionRule(
@@ -211,14 +234,12 @@ object CompressionRule {
 
   private def compressRedundantPhrases(message: Message): Message =
     message match {
-      case msg: UserMessage      => msg.copy(content = cleanupRedundancy(msg.content))
       case msg: AssistantMessage => msg.withContent(cleanupRedundancy(msg.content))
       case other                 => other
     }
 
   private def compressRepetitiveText(message: Message): Message =
     message match {
-      case msg: UserMessage      => msg.copy(content = reduceRepetition(msg.content))
       case msg: AssistantMessage => msg.withContent(reduceRepetition(msg.content))
       case other                 => other
     }
@@ -251,16 +272,21 @@ object CompressionRule {
     }
   }
 
+  /**
+   * Brings `content` within `targetTokens`, as `truncateAtWordBoundary` counts them. Up to three sentences are cut at a
+   * word boundary. Longer content keeps its first and last sentences around a marker, and that summary is cut too when
+   * it is still over the cap (#4076).
+   */
   private def summarizeContent(content: String, targetTokens: Int): String = {
     val sentences = content.split("\\.\\s+").filter(_.trim.nonEmpty)
     sentences.length match {
-      case 1           => truncateAtWordBoundary(content, targetTokens)
-      case n if n <= 3 => content
+      case n if n <= 3 => truncateAtWordBoundary(content, targetTokens)
       case n =>
         val firstSentence = sentences.head
-        val lastSentence  = sentences.last
-        val middleCount   = n - 2
-        s"$firstSentence. ...[summarized $middleCount sentences]... $lastSentence."
+        // The split leaves the content's own final full stop on the last sentence.
+        val lastSentence = if (sentences.last.endsWith(".")) sentences.last else s"${sentences.last}."
+        val middleCount  = n - 2
+        truncateAtWordBoundary(s"$firstSentence. ...[summarized $middleCount sentences]... $lastSentence", targetTokens)
     }
   }
 
@@ -269,7 +295,8 @@ object CompressionRule {
     val targetChars         = targetTokens * approxCharsPerToken
     if (content.length <= targetChars) content
     else {
-      val truncated = content.take(targetChars)
+      // Never ends inside a surrogate pair, so the model is not sent half an emoji (#4076).
+      val truncated = CodePointBoundary.take(content, targetChars)
       val lastSpace = truncated.lastIndexOf(' ')
       val finalCut  = if (lastSpace > targetChars * 0.8) truncated.take(lastSpace) else truncated
       s"$finalCut...[content capped for length]"
@@ -292,7 +319,7 @@ object CompressionRule {
   }
 
   private def isPreciseContent(content: String): Boolean = {
-    val lc = content.toLowerCase
+    val lc = content.toLowerCase(Locale.ROOT)
     detectContentStructure(content, lc) match {
       case ContentStructure.Code | ContentStructure.Json | ContentStructure.Quoted | ContentStructure.Error |
           ContentStructure.Config =>
@@ -322,106 +349,170 @@ object CompressionRule {
   }
 
   private def isTranscriptLike(content: String): Boolean = {
-    val lc          = content.toLowerCase
-    val fillerCount = Seq("um", "uh", "well", "you know", "like").count(lc.contains)
-    fillerCount >= 2 ||
-    lc.contains("let me think") ||
-    lc.contains("so basically") ||
-    lc.contains("i mean")
+    val lc = content.toLowerCase(Locale.ROOT)
+    TranscriptFillers.count(_.findFirstIn(lc).isDefined) >= 2 || TranscriptMarkers.exists(_.findFirstIn(lc).isDefined)
   }
 
+  // A transcript is told by words that are only ever fillers, matched as whole words. As substrings "um" is in
+  // "number" and "i mean" in "Hawaii means", and "well" and "like" are ordinary words ("works well", "tools like
+  // this"): any of them made a plain reply read as a transcript, which then lost its "well"s, "like"s and line
+  // breaks (#4110). The cleaner still removes "well" and "like" once a reply is a transcript.
+  private val TranscriptFillers = Seq("um", "uh", "you know").map(phrase => wholePhrase(phrase).r)
+  private val TranscriptMarkers = Seq("let me think", "so basically", "i mean").map(phrase => wholePhrase(phrase).r)
+
+  /**
+   * A pattern for `phrase` standing alone: no letter, combining mark, digit, `_` or `-` beside it, so a word with a
+   * non-ASCII letter next to it ("éum", "uḿ") or a hyphenated compound ("well-known") is not it. Detection and the
+   * cleaner both use it, so they agree on what a word is (`\b` is ASCII-only).
+   */
+  private def wholePhrase(phrase: String): String =
+    "(?<![\\p{L}\\p{M}\\p{N}_-])" + java.util.regex.Pattern.quote(phrase) + "(?![\\p{L}\\p{M}\\p{N}_-])"
+
+  /**
+   * Merges each run of two or more consecutive example messages into one. A run holds messages of one type only:
+   * all `UserMessage`s or all `AssistantMessage`s without tool calls. A message of another type ends the run, so a
+   * question is never merged with its answer, nor a tool call with its result, and a `SystemMessage` or
+   * `ToolMessage` is never merged at all.
+   */
   private def consolidateSimilarExamples(messages: Seq[Message]): Seq[Message] = {
+    def flush(accumulated: Seq[Message], run: Seq[Message]): Seq[Message] =
+      if (run.length >= 2) accumulated :+ consolidateExampleBlock(run) else accumulated ++ run
+
     @scala.annotation.tailrec
     def groupExampleBlocks(
       remaining: Seq[Message],
       accumulated: Seq[Message],
-      currentExampleBlock: Option[Seq[Message]]
+      run: Seq[Message]
     ): Seq[Message] =
       remaining match {
-        case Nil =>
-          currentExampleBlock match {
-            case Some(examples) if examples.length >= 2 => accumulated :+ consolidateExampleBlock(examples)
-            case Some(examples)                         => accumulated ++ examples
-            case None                                   => accumulated
-          }
-        case msg +: tail if containsExample(msg) =>
-          val newBlock = currentExampleBlock.getOrElse(Seq.empty) :+ msg
-          groupExampleBlocks(tail, accumulated, Some(newBlock))
+        case Nil => flush(accumulated, run)
+        case msg +: tail if isMergeableExample(msg) =>
+          if (run.headOption.forall(_.getClass == msg.getClass)) groupExampleBlocks(tail, accumulated, run :+ msg)
+          else groupExampleBlocks(tail, flush(accumulated, run), Seq(msg))
         case msg +: tail =>
-          currentExampleBlock match {
-            case Some(examples) if examples.length >= 2 =>
-              val consolidated = consolidateExampleBlock(examples)
-              groupExampleBlocks(tail, accumulated :+ consolidated :+ msg, None)
-            case Some(examples) =>
-              groupExampleBlocks(tail, accumulated ++ examples :+ msg, None)
-            case None =>
-              groupExampleBlocks(tail, accumulated :+ msg, None)
-          }
+          groupExampleBlocks(tail, flush(accumulated, run) :+ msg, Seq.empty)
       }
 
-    groupExampleBlocks(messages, Seq.empty, None)
+    groupExampleBlocks(messages, Seq.empty, Seq.empty)
   }
 
+  /** An example message that may join a run: a user message, or an assistant message without tool calls. */
+  private def isMergeableExample(message: Message): Boolean =
+    containsExample(message) && !Message.hasMedia(Seq(message)) && // media is never consolidated away
+      (message match {
+        case _: UserMessage              => true
+        case assistant: AssistantMessage => assistant.toolCalls.isEmpty
+        case _                           => false
+      })
+
+  /** One message in place of a run of two or more of one type (see `consolidateSimilarExamples`). */
   private def consolidateExampleBlock(examples: Seq[Message]): Message = {
     val exampleContents = examples.map(_.content)
     val n               = exampleContents.length
-    if (n == 1) examples.head
-    else {
-      val first = exampleContents.head
-      val last  = exampleContents.last
-      val consolidatedContent =
-        if (n == 2)
-          s"[Examples consolidated - 2 total]\n\nExample 1: $first\n\nExample 2: $last"
-        else {
-          val middleCount = n - 2
-          s"[Examples consolidated - $n total]\n\nFirst: $first\n\n...[+ $middleCount additional examples]...\n\nLast: $last"
-        }
-
-      examples.head match {
-        case _: UserMessage        => UserMessage(consolidatedContent)
-        case msg: AssistantMessage => msg.withContent(consolidatedContent)
-        case tool: ToolMessage     => tool.copy(content = consolidatedContent)
-        case _                     => UserMessage(consolidatedContent)
+    val first           = exampleContents.head
+    val last            = exampleContents.last
+    val consolidatedContent =
+      if (n == 2)
+        s"[Examples consolidated - 2 total]\n\nExample 1: $first\n\nExample 2: $last"
+      else {
+        val middleCount = n - 2
+        s"[Examples consolidated - $n total]\n\nFirst: $first\n\n...[+ $middleCount additional examples]...\n\nLast: $last"
       }
+
+    examples.head match {
+      case assistant: AssistantMessage => assistant.withContent(consolidatedContent)
+      case _                           => UserMessage(consolidatedContent) // a run is all user messages otherwise
     }
   }
 
-  private def cleanupRedundancy(content: String): String = {
-    val redundantPhrases = Seq(
-      "as I mentioned before",
-      "like I said",
-      "to reiterate",
-      "again",
-      "as previously stated",
-      "to repeat",
-      "once more"
-    )
-    redundantPhrases.foldLeft(content)((text, phrase) => text.replaceAll(s"(?i)\\b$phrase\\b,?\\s*", "")).trim
-  }
+  private def cleanupRedundancy(content: String): String =
+    RedundantOpeners
+      .foldLeft(content) { (text, opener) =>
+        opener.replaceAllIn(
+          text,
+          m => scala.util.matching.Regex.quoteReplacement(Option(m.group(1)).fold("")(_.toUpperCase(Locale.ROOT)))
+        )
+      }
+      .trim
+
+  /**
+   * A redundant phrase is dropped only as an aside that opens a sentence (the text's start, a line's start, or after
+   * `.`, `!` or `?`) and is followed by a comma, and the sentence's next letter is capitalised. Anywhere else the words
+   * carry meaning ("do not run it again", "try once more", "set it to repeat hourly") or belong to the sentence ("it
+   * failed like I said it would"), so they stay (#4134).
+   */
+  private val RedundantOpeners = Seq(
+    "as I mentioned before",
+    "like I said",
+    "to reiterate",
+    "again",
+    "as previously stated",
+    "to repeat",
+    "once more"
+  ).map(phrase => ("(?im)(?:^|(?<=[.!?]\\s{1,16}))" + java.util.regex.Pattern.quote(phrase) + ",\\s*(\\p{L})?").r)
 
   private def reduceRepetition(content: String): String = {
-    val sentences = content.split("\\.\\s+").filter(_.trim.nonEmpty)
-    if (sentences.length <= 1) content
-    else deduplicateWithCounts(sentences.toIndexedSeq).mkString(". ") + "."
+    val sentences = sentencesOf(content)
+    if (sentences.length <= 1 || holdsCodeOrJson(content)) content
+    else {
+      val kept = deduplicateWithCounts(sentences)
+      if (kept.length == sentences.length) content
+      else kept.map { case (sentence, end) => sentence + end }.mkString.stripTrailing
+    }
   }
 
-  private def deduplicateWithCounts(sentences: Seq[String]): Seq[String] = {
-    val (_, deduped) = sentences.foldLeft((Map.empty[String, Int], Seq.empty[String])) { case ((seen, acc), sentence) =>
-      val normalized = normalizeSentence(sentence)
-      seen.get(normalized) match {
-        case None => (seen + (normalized -> 1), acc :+ sentence)
-        case Some(count) =>
-          val newCount        = count + 1
-          val countedSentence = s"$sentence [×$newCount]"
-          val updatedAcc      = if (acc.nonEmpty) acc.init :+ countedSentence else Seq(countedSentence)
-          (seen + (normalized -> newCount), updatedAcc)
-      }
+  private def holdsCodeOrJson(content: String): Boolean =
+    detectContentStructure(content, content.toLowerCase(Locale.ROOT)) match {
+      case ContentStructure.Code | ContentStructure.Json => true
+      case _                                             => false
     }
-    deduped
+
+  // The full stop after the number of a list item ("2. Check the disk") ends no sentence.
+  private val SentenceEnd = "(?m)(?<!^[ \\t]{0,16}\\d{1,9})\\.\\s+".r
+
+  /**
+   * The sentences of `content`, each with its end as written: the full stop, if there is one, and the white space
+   * after it.
+   */
+  private def sentencesOf(content: String): Vector[(String, String)] = {
+    val ends = SentenceEnd.findAllMatchIn(content).toVector
+    val from = ends.lastOption.fold(0)(_.end)
+    val ended = (0 +: ends.map(_.end)).zip(ends).map { case (start, end) =>
+      (content.substring(start, end.start), end.matched)
+    }
+    val last = content.substring(from)
+    (ended :+ (last.stripSuffix(".") -> (if (last.endsWith(".")) "." else ""))).filter(_._1.trim.nonEmpty)
+  }
+
+  /**
+   * Keeps the first occurrence of each sentence, in its original position, and
+   * marks it with `[×N]` when the sentence occurs N > 1 times. Later copies are
+   * dropped; every other sentence is kept where it is. A dropped copy that ended
+   * a line or a paragraph still ends it.
+   */
+  private def deduplicateWithCounts(sentences: Seq[(String, String)]): Seq[(String, String)] = {
+    val (_, kept, counts) =
+      sentences.foldLeft((Map.empty[String, Int], Vector.empty[(String, String)], Vector.empty[Int])) {
+        case ((firstIndex, kept, counts), (sentence, end)) =>
+          val normalized = normalizeSentence(sentence)
+          firstIndex.get(normalized) match {
+            case None => (firstIndex + (normalized -> kept.length), kept :+ (sentence -> end), counts :+ 1)
+            case Some(i) =>
+              val (last, lastEnd) = kept.last
+              val ended =
+                if (end.count(_ == '\n') > lastEnd.count(_ == '\n')) kept.init :+ (last -> end) else kept
+              (firstIndex, ended, counts.updated(i, counts(i) + 1))
+          }
+      }
+    kept.zip(counts).map {
+      case (sentence, 1)            => sentence
+      case ((sentence, end), count) => (s"$sentence [×$count]", end)
+    }
   }
 
   private def normalizeSentence(sentence: String): String =
-    sentence.toLowerCase
+    sentence
+      .toLowerCase(Locale.ROOT)
       .replaceAll("\\s+", " ")
       .replaceAll("[.,;:!?]+$", "")
       .replaceAll("^[\\s\\-•]+", "")
@@ -429,12 +520,12 @@ object CompressionRule {
 
   private def cleanFillerWords(content: String, fillers: Set[String]): String =
     fillers
-      .foldLeft(content)((text, filler) => text.replaceAll(s"(?i)\\b$filler\\b,?\\s*", ""))
+      .foldLeft(content)((text, filler) => s"(?i)${wholePhrase(filler)},?\\s*".r.replaceAllIn(text, ""))
       .replaceAll("\\s+", " ")
       .trim
 
   private def containsExample(message: Message): Boolean = {
-    val lc = message.content.toLowerCase
+    val lc = message.content.toLowerCase(Locale.ROOT)
     lc.contains("example") || lc.contains("for instance")
   }
 }

@@ -1,6 +1,8 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.ProviderName
+import org.llm4s.types.ProviderModelTypes.ProviderName
+import org.llm4s.error.TroubleshootingLinks
+import org.llm4s.error.TroubleshootingLinks.Entry
 import org.llm4s.http.{ HttpResponse, MockHttpClient }
 import org.llm4s.testutil.FixtureChatConfig
 import org.scalatest.matchers.should.Matchers
@@ -24,8 +26,8 @@ class ProviderSectionIsolationSpec extends AnyWordSpec with Matchers:
     ConfigSource.string(
       s"""
          |llm4s {
+         |  defaultProvider = "$selected"
          |  providers {
-         |    provider = "$selected"
          |    good-one {
          |      provider = "fixturechat"
          |      model = "fixture-model"
@@ -67,7 +69,7 @@ class ProviderSectionIsolationSpec extends AnyWordSpec with Matchers:
     ).foreach { case (label, badSection) =>
       label should {
         "not stop provider(name) resolving the good section" in {
-          expectGood(Llm4sConfig.provider(config(badSection), "good-one"))
+          expectGood(Llm4sConfig.provider(config(badSection), ProviderName("good-one")))
         }
 
         "not stop defaultProvider() resolving the good section" in {
@@ -80,12 +82,14 @@ class ProviderSectionIsolationSpec extends AnyWordSpec with Matchers:
 
         "not stop listModels(name) for the good section" in {
           val http = new MockHttpClient(HttpResponse(200, """{"data":[{"id":"fixture-model"}]}""", Map.empty))
-          Llm4sConfig.listModels("good-one", config(badSection), http).map(_.map(_.name.asString)) shouldBe
+          Llm4sConfig
+            .listModels(ProviderName("good-one"), config(badSection), http)
+            .map(_.map(_.name.asString)) shouldBe
             Right(List("fixture-model"))
         }
 
         "still fail provider(name) for the bad section, naming it" in {
-          Llm4sConfig.provider(config(badSection), "bad-one") match
+          Llm4sConfig.provider(config(badSection), ProviderName("bad-one")) match
             case Left(err)  => err.message should include("bad-one")
             case Right(cfg) => fail(s"Expected the bad section to fail, got $cfg")
         }
@@ -97,11 +101,10 @@ class ProviderSectionIsolationSpec extends AnyWordSpec with Matchers:
         }
 
         "report the bad section, and only it, as an error from providerConfigs" in {
-          val (errors, configs) =
-            Llm4sConfig.providerConfigs(config(badSection)).fold(err => fail(err.toString), identity)
-          errors.keySet shouldBe Set(ProviderName("bad-one"))
-          errors(ProviderName("bad-one")).message should include("bad-one")
-          configs.keySet shouldBe Set(ProviderName("good-one"))
+          val sections = Llm4sConfig.providerConfigs(config(badSection)).fold(err => fail(err.toString), identity)
+          sections.keySet shouldBe Set(ProviderName("bad-one"), ProviderName("good-one"))
+          sections(ProviderName("bad-one")).left.toOption.map(_.message).getOrElse("") should include("bad-one")
+          sections(ProviderName("good-one")).isRight shouldBe true
         }
 
         "still fail the full providers() load, which validates every section" in {
@@ -113,7 +116,7 @@ class ProviderSectionIsolationSpec extends AnyWordSpec with Matchers:
 
   "The specific error for the bad section" should {
     "name the unset apiKey and how to bind it" in {
-      Llm4sConfig.provider(config(unsetApiKey), "bad-one") match
+      Llm4sConfig.provider(config(unsetApiKey), ProviderName("bad-one")) match
         case Left(err) =>
           err.message should include("Provider 'bad-one' (provider = fixturechat) is missing required fields")
           err.message should include(
@@ -123,7 +126,7 @@ class ProviderSectionIsolationSpec extends AnyWordSpec with Matchers:
     }
 
     "name the unregistered provider and the config path that asked for it" in {
-      Llm4sConfig.provider(config(missingModule), "bad-one") match
+      Llm4sConfig.provider(config(missingModule), ProviderName("bad-one")) match
         case Left(err) =>
           err.message should include("no-such-provider")
           err.message should include("llm4s.providers.bad-one.provider")
@@ -131,7 +134,7 @@ class ProviderSectionIsolationSpec extends AnyWordSpec with Matchers:
     }
 
     "name the key that could not be read" in {
-      Llm4sConfig.provider(config(unreadable), "bad-one") match
+      Llm4sConfig.provider(config(unreadable), ProviderName("bad-one")) match
         case Left(err) =>
           err.message should include("llm4s.providers.bad-one")
           err.message should include("headers")
@@ -143,14 +146,38 @@ class ProviderSectionIsolationSpec extends AnyWordSpec with Matchers:
     "still fail every lookup when the default names a section that does not exist" in {
       val source = config(unsetApiKey, selected = "missing-one")
       Llm4sConfig.defaultProvider(source).left.map(_.message) shouldBe
-        Left("Configured provider 'missing-one' was not found")
+        Left(
+          TroubleshootingLinks.configuration("Configured provider 'missing-one' was not found", Entry.ProviderNotFound)
+        )
       Llm4sConfig.defaultProviderName(source).left.map(_.message) shouldBe
-        Left("Configured provider 'missing-one' was not found")
+        Left(
+          TroubleshootingLinks.configuration("Configured provider 'missing-one' was not found", Entry.ProviderNotFound)
+        )
     }
 
     "still fail when the providers block itself is not an object" in {
       val source = ConfigSource.string("""llm4s { providers = "openai" }""")
-      Llm4sConfig.provider(source, "good-one").isLeft shouldBe true
+      Llm4sConfig.provider(source, ProviderName("good-one")).isLeft shouldBe true
       Llm4sConfig.defaultProvider(source).isLeft shouldBe true
+    }
+  }
+
+  "Llm4sConfig.providerBlock" should {
+    "read the default and every section without validating any of them" in {
+      val block = Llm4sConfig.providerBlock(config(unreadable, selected = "bad-one"))
+      block.map(_._1) shouldBe Right(Some(ProviderName("bad-one")))
+      val sections = block.map(_._2).getOrElse(Map.empty)
+      sections.keySet shouldBe Set(ProviderName("good-one"), ProviderName("bad-one"))
+      sections(ProviderName("good-one")).map(_.apiKey.map(_.asKey)) shouldBe Right(Some("good-key"))
+      sections(ProviderName("bad-one")).left.map(_.message.contains("headers")) shouldBe Left(true)
+    }
+
+    "read a configuration with no providers block as no default and no sections" in {
+      Llm4sConfig.providerBlock(ConfigSource.string("llm4s.other = 1")) shouldBe Right((None, Map.empty))
+    }
+
+    "fail on a configuration that cannot be parsed, or a block that is not an object" in {
+      Llm4sConfig.providerBlock(ConfigSource.string("llm4s { providers = ")).isLeft shouldBe true
+      Llm4sConfig.providerBlock(ConfigSource.string("""llm4s { providers = "openai" }""")).isLeft shouldBe true
     }
   }

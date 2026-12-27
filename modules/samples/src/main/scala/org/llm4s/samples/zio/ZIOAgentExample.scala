@@ -13,9 +13,22 @@ import zio.{ ZIO, ZIOAppDefault }
  * sbt "samples/runMain org.llm4s.samples.zio.ZIOAgentExample"
  * }}}
  *
- * Required environment:
- *   LLM_MODEL=openai/gpt-4o  (or any supported provider)
- *   OPENAI_API_KEY=sk-...
+ * The client comes from the default named provider, which `samples/src/main/resources/application.conf` sets to
+ * `ollama-local`. To use OpenAI instead, add a section in the git-ignored `application.local.conf` beside it:
+ * {{{
+ * llm4s {
+ *   providers {
+ *     openai-main {
+ *       provider = "openai"
+ *       model = "gpt-5.6-luna"
+ *     }
+ *   }
+ * }
+ * }}}
+ * then select it and give the key (`llm4s-openai` binds `OPENAI_API_KEY` to the provider's key):
+ * {{{
+ * export OPENAI_API_KEY=sk-... LLM4S_PROVIDER=openai-main
+ * }}}
  */
 object ZIOAgentExample extends ZIOAppDefault {
 
@@ -31,7 +44,7 @@ object ZIOAgentExample extends ZIOAppDefault {
       chunks <- client
         .streamComplete(Conversation(Seq(UserMessage("Count to 5 slowly."))))
         .runCollect
-      _ <- ZIO.debug(chunks.map(_.content.getOrElse("")).mkString)
+      _ <- ZIO.debug(chunks.map(_.contentDelta.getOrElse("")).mkString)
 
       // Agent with tool support
       agentZ <- client.agent("zio-agent-example")()

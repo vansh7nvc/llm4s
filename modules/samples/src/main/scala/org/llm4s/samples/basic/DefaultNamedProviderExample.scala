@@ -6,14 +6,18 @@ import org.llm4s.llmconnect.model.*
 import org.slf4j.LoggerFactory
 
 /**
+ * Sends one prompt to the default named provider: the section `llm4s.defaultProvider` names.
+ *
  * Demonstrates the new named-providers configuration path by:
- *  - loading the configured default provider name from `llm4s.providers.provider`
+ *  - loading the configured default provider name from `llm4s.defaultProvider`
  *  - loading the corresponding default [[org.llm4s.llmconnect.config.ProviderConfig]]
  *  - sending a single prompt
  *  - printing the response
  *
  * To run:
  *   sbt "samples/runMain org.llm4s.samples.basic.DefaultNamedProviderExample"
+ *
+ * @run sbt "samples/runMain org.llm4s.samples.basic.DefaultNamedProviderExample [prompt]"
  */
 object DefaultNamedProviderExample:
   def main(args: Array[String]): Unit =
@@ -40,7 +44,7 @@ object DefaultNamedProviderExample:
     result.fold(
       err =>
         logger.error("Failed to run default named provider example: {}", err.formatted)
-        logger.info("Check llm4s.providers.provider and the named provider entries in application.local.conf.")
+        logger.info("Check llm4s.defaultProvider and the named provider entries in application.local.conf.")
       ,
       { case (providerName, cfg, completion) =>
         logger.info("=== Default Named Provider Example ===")

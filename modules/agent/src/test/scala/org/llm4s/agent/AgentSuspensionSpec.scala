@@ -1,10 +1,12 @@
 package org.llm4s.agent
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.AgentFixture._
 import org.llm4s.agent.SpecTools.{ call, calling, Text }
 import org.llm4s.agent.graph.InterruptId
 import org.llm4s.agent.graph.middleware.ApprovalMiddleware
-import org.llm4s.agent.graph.tool.{ AgentTool, ToolContext, ToolOutcome }
+import org.llm4s.agent.graph.tool.{ AgentTool, ToolContent, ToolContext, ToolOutcome }
 import org.llm4s.llmconnect.model._
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -14,7 +16,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import scala.jdk.CollectionConverters._
 
 /** Parked turns: approvals from `ApprovalMiddleware`, questions from asking tools, and `resume`. */
-class AgentSuspensionSpec extends AnyFlatSpec with Matchers {
+class AgentSuspensionSpec extends AnyFlatSpec with TestTimeLimit with Matchers {
 
   final case class Confirm(prompt: String) derives ReadWriter
   final case class Answer(ok: Boolean) derives ReadWriter
@@ -23,20 +25,20 @@ class AgentSuspensionSpec extends AnyFlatSpec with Matchers {
 
   private val deploy = SpecTools.tool("deploy") { (a, _) =>
     ran.add(a.text)
-    ToolOutcome.Success(ujson.Str(s"deployed ${a.text}"))
+    ToolOutcome.success(ToolContent.Json(ujson.Str(s"deployed ${a.text}")))
   }
 
   private def agentOver(client: ScriptedLLMClient, tools: AgentTool[?]*): Agent =
     built(
       Agent
         .builder("assistant", client)
-        .withTools(SpecTools.set(tools*))
+        .withToolSet(SpecTools.set(tools*))
         .withMiddleware(new ApprovalMiddleware(request => Some(s"review ${request.call.id}")))
     )
 
   private def approvalsOf(result: AgentResult): Vector[InterruptId] = result.status match {
-    case AgentStatus.Suspended(approvals, _) => approvals.map(_._1)
-    case other                               => fail(s"expected Suspended, got $other")
+    case AgentStatus.Suspended(suspension) => suspension.approvals.map(_._1)
+    case other                             => fail(s"expected Suspended, got $other")
   }
 
   "A tool behind ApprovalMiddleware" should "suspend with one approval, and resume completes once approved" in {
@@ -59,7 +61,7 @@ class AgentSuspensionSpec extends AnyFlatSpec with Matchers {
     val slow = SpecTools.tool("deploy") { (_, _) =>
       entered.countDown()
       Thread.sleep(60_000) // interrupted by cancel
-      ToolOutcome.Success(ujson.Str("never"))
+      ToolOutcome.success(ToolContent.Json(ujson.Str("never")))
     }
     val client = ScriptedLLMClient.of(calling(call("c1", "deploy", "prod")), CompletionFixture.simple("shipped"))
     val agent  = agentOver(client, slow)
@@ -126,20 +128,20 @@ class AgentSuspensionSpec extends AnyFlatSpec with Matchers {
     val asker = new AgentTool.Asking[Text, Confirm, Answer](SpecTools.spec("confirm")) {
       def execute(args: Text, context: ToolContext): ToolOutcome = ask(Confirm(s"really ${args.text}?"))
       def resume(args: Text, question: Confirm, answer: Answer, context: ToolContext): ToolOutcome =
-        ToolOutcome.Success(ujson.Str(s"${question.prompt} ${answer.ok}"))
+        ToolOutcome.success(ToolContent.Json(ujson.Str(s"${question.prompt} ${answer.ok}")))
     }
     val client = ScriptedLLMClient.of(calling(call("c1", "confirm", "go")), CompletionFixture.simple("confirmed"))
-    val agent  = built(Agent.builder("assistant", client).withTools(SpecTools.set(asker)))
+    val agent  = built(Agent.builder("assistant", client).withToolSet(SpecTools.set(asker)))
 
     val parked = agent.run("ask me").value
     val (id, request) = parked.status match {
-      case AgentStatus.Suspended(approvals, questions) =>
-        approvals shouldBe empty
-        questions should have size 1
-        questions.head
+      case AgentStatus.Suspended(suspension) =>
+        suspension.approvals shouldBe empty
+        suspension.questions should have size 1
+        suspension.questions.head
       case other => fail(s"expected Suspended, got $other")
     }
-    request.call.id shouldBe "c1"
+    request.call.id shouldBe ToolCallId("c1")
     request.question shouldBe ujson.Obj("prompt" -> "really go?")
 
     val done = agent.resume(parked.threadId, Map(parked.reply(id, Answer(true)))).value

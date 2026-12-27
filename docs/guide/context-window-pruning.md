@@ -1,13 +1,23 @@
 ---
 layout: page
 title: Context Window Pruning
-nav_order: 11
-parent: User Guide
+description: "Keep a long conversation inside the model's context window with LLM4S pruning strategies: oldest first, middle out, recent turns and adaptive."
+search_title: "Context window pruning for LLM conversations in Scala"
+nav_order: 3
+parent: Agents
+grand_parent: User Guide
+type: guide
+module: llm4s-agent
 ---
 
 # Context Window Pruning Strategies
 
-Complete guide to LLM4S context window management and pruning strategies.
+Complete guide to LLM4S context window management and pruning strategies. `ContextWindowConfig`,
+`PruningStrategy` and `ContextWindowMiddleware` are in the agent runtime, `llm4s-agent`:
+
+```sbt
+libraryDependencies += "org.llm4s" %% "llm4s-agent" % "{{ site.data.project.latest_release }}"
+```
 
 ## Overview
 
@@ -18,7 +28,7 @@ As conversations grow, token counts increase, leading to:
 
 LLM4S provides context window management via `ContextWindowConfig` and `ContextWindowMiddleware`, with multiple pruning strategies to keep conversations within budget while preserving important context. The middleware trims what is sent to the model on each call; the thread keeps its full history.
 
-Two rules hold for every strategy: the current turn (the latest user message onward) is never pruned, so the request always starts with a user message and may exceed the budget; and a tool call is never separated from its result. The agent's system prompt is outside the budget.
+Two rules hold for every strategy: the current turn (the latest user message onward) is never pruned, so the request always starts with a user message and may exceed the budget; and a tool call is never separated from its result: a call is kept only with the tool results straight after it, matched by position as providers match them, so a provider that reuses ids (`call_0` on every turn) cannot keep a call whose result was pruned (#3249). The agent's system prompt is outside the budget.
 
 ## Configuration Basics
 
@@ -28,9 +38,9 @@ import org.llm4s.agent.graph.middleware.ContextWindowMiddleware
 
 val contextConfig = ContextWindowConfig(
   maxTokens = Some(4096),              // Keep max 4K tokens
-  maxMessages = Some(20),              // OR max 20 messages
+  maxMessages = Some(20),              // And max 20 messages: both limits apply
   preserveSystemMessage = true,        // Always keep system prompt
-  minRecentTurns = 3,                  // Keep last 3 user/assistant pairs
+  minRecentTurns = 3,                  // Never prune the last 3 turns
   pruningStrategy = PruningStrategy.OldestFirst  // How to prune
 )
 
@@ -38,8 +48,19 @@ val agent = Agent.builder("assistant", client)
   .withMiddleware(new ContextWindowMiddleware(contextConfig))
   .build()
 
-agent.flatMap(_.runMultiTurn("...", Seq(...)))
+agent.flatMap(_.runMultiTurn("What is a monad?", Seq("And a functor?", "How do the two relate?")))
 ```
+
+Two rules hold under every strategy:
+
+- **`maxTokens` and `maxMessages` are both limits.** With both set, the history is pruned when either is
+  exceeded, and what is kept satisfies both. `AdaptiveWindowing`'s window is one more token limit: with
+  `maxTokens` set as well, the smaller applies.
+- **The last `minRecentTurns` turns are never pruned**, even past a limit. A turn runs from a user message to the
+  next, so it includes the tool calls and results that answered it. The default is 1: the current turn is always
+  sent whole. A higher value keeps the recent conversation coherent, and can send more than the limits allow, so
+  leave room for it under the model's context window. The strategy prunes only the history before those turns,
+  with whatever budget they leave.
 
 ## Pruning Strategies
 
@@ -126,6 +147,8 @@ val config = ContextWindowConfig(
 ### 3. RecentTurnsOnly (For strict turn-based systems)
 
 **How it works:** Keeps only the last N complete conversation turns (user message + assistant response + tool calls).
+The turn count is a limit of its own: a longer history is pruned with or without `maxTokens` or `maxMessages`. When
+one of those is set and the N turns exceed it, the oldest of them are dropped until they fit.
 
 **Best for:**
 - ✅ Turn-based games or dialogues
@@ -147,7 +170,7 @@ val config = ContextWindowConfig(
   pruningStrategy = PruningStrategy.RecentTurnsOnly(5)
 )
 
-// Keeps exactly the last 5 user/assistant turn pairs
+// Sends at most the last 5 turns, however long the conversation
 // A "turn" = [User message] → [Assistant response] + optional [Tool messages]
 
 // Turn 1: User asks → Assistant responds (+ tool calls)
@@ -231,100 +254,89 @@ val scoreImportance: Seq[Message] => Seq[Message] = { messages =>
 
 ---
 
-### 5. AdaptiveWindowing (Intelligent auto-tuning)
+### 5. AdaptiveWindowing (a token budget from the model's size and prices)
 
-**How it works:** Automatically calculates the optimal context window based on:
-- Model's context size
-- Model tier (small, medium, large, extra-large)
-- Token pricing (input vs output cost)
-- Cost sensitivity preference
+**How it works:** `AdaptiveWindowing` turns a model's context window, and optionally its prices, into a token
+budget, then prunes oldest first to fit it. You pass the numbers; the
+[model registry](../reference/model-metadata) has them for the models it knows. The budget is:
+
+1. a share of `contextWindowSize` by size tier: 60% up to 32K tokens, 70% up to 100K, 75% up to 200K, 80% above;
+2. when both prices are given, reduced by up to 20%: by `inputCost / (inputCost + outputCost) * costSensitivity * 0.2`,
+   so expensive input and a high `costSensitivity` shrink it most;
+3. never below 1,000 tokens.
+
+`costSensitivity` (0.0 to 1.0, default 0.5) has an effect only when both prices are given.
 
 **Best for:**
-- ✅ Multi-model deployments (switch models without config changes)
-- ✅ Cost-conscious production systems
-- ✅ Quality-sensitive applications
-- ✅ Hybrid cost/quality optimization
-- ✅ When you want "set it and forget it"
-
-**Cost:**
-- 🟢 Excellent - Optimizes based on actual pricing
-- ✅ Adapts to model changes
-
-**Quality:**
-- 🟢 Good - Uses 70-80% of context window
-- ✅ Leaves room for model reasoning
+- Deployments that switch models: derive the budget from the model's own metadata instead of a hand-set `maxTokens`
+- Cost-conscious systems where input tokens dominate the bill
 
 **Example:**
 ```scala
-import org.llm4s.model.ModelMetadata
-import org.llm4s.agent.PruningStrategy
+import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }
 
-// From ModelMetadata (automatically available)
 val strategy = PruningStrategy.AdaptiveWindowing(
-  contextWindowSize = 128_000,           // gpt-4o context
+  contextWindowSize = 922_000,           // gpt-5.6-terra's input limit
   inputCostPerToken = Some(0.000005),    // $5 per 1M input tokens
   outputCostPerToken = Some(0.000015),   // $15 per 1M output tokens
-  preserveMinTurns = 3,
-  costSensitivity = 0.5  // Balanced (0=quality, 1=cost)
+  costSensitivity = 0.5                  // the default
 )
 
 val config = ContextWindowConfig(
-  pruningStrategy = strategy
+  pruningStrategy = strategy,
+  minRecentTurns = 3     // Kept even past the window
 )
 
-println(strategy.calculateOptimalWindow)  // Output: 89,600 tokens (70% * 128K)
-println(strategy.explanation)  // "AdaptiveWindowing: using 89,600 tokens (70% of 128K large model)"
+println(strategy.calculateOptimalWindow)  // 93600: 128000 * 0.75 (tier) * 0.975 (cost)
+println(strategy.explanation)             // AdaptiveWindowing: using 93600 tokens (73% of 128K large model)
 ```
 
-**Model tier adjustments:**
-
-| Model Size | Context | Multiplier | Adjusted Window | Use Case |
-|-----------|---------|-----------|-----------------|----------|
-| Small | 8K | 60% | 4.8K | Budget-conscious |
-| Medium | 100K | 70% | 70K | Balanced |
-| Large | 200K | 75% | 150K | Quality-focused |
-| Extra Large | 1M+ | 80% | 800K+ | Complex reasoning |
-
-**Cost sensitivity examples:**
+The same numbers from the model registry, for whichever model a section configures:
 
 ```scala
-// 🟡 Balanced (default)
-// Sensitivity = 0.5
-// Minimizes cost moderately while preserving quality
+import org.llm4s.agent.PruningStrategy
+import org.llm4s.model.ModelRegistryService
+import org.llm4s.types.Result
+import org.llm4s.types.ProviderModelTypes.ModelName
 
-val balanced = PruningStrategy.AdaptiveWindowing(
+def adaptiveFor(registry: ModelRegistryService, model: String): Result[PruningStrategy] =
+  registry.lookup(ModelName(model)).map { metadata =>
+    PruningStrategy.AdaptiveWindowing(
+      contextWindowSize = metadata.contextWindow.getOrElse(8192),
+      inputCostPerToken = metadata.pricing.inputCostPerToken,
+      outputCostPerToken = metadata.pricing.outputCostPerToken
+    )
+  }
+```
+
+**Size tiers** (without prices):
+
+| `contextWindowSize` | Share | Budget for a window of that size |
+|---|---|---|
+| up to 32,000 | 60% | 8,000 → 4,800; 32,000 → 19,200 |
+| 32,001 to 100,000 | 70% | 100,000 → 70,000 |
+| 100,001 to 200,000 | 75% | 128,000 → 96,000; 200,000 → 150,000 |
+| above 200,000 | 80% | 1,000,000 → 800,000 |
+
+**Cost sensitivity examples** (128K window, input $5 and output $15 per 1M tokens, so input is a quarter of the
+combined price):
+
+```scala
+import org.llm4s.agent.PruningStrategy
+
+def adaptive(sensitivity: Double) = PruningStrategy.AdaptiveWindowing(
   contextWindowSize = 128_000,
   inputCostPerToken = Some(0.000005),
   outputCostPerToken = Some(0.000015),
-  costSensitivity = 0.5
+  costSensitivity = sensitivity
 )
 
-// 🟢 Quality-focused
-// Sensitivity = 0.1
-// Use most of the available context, cost matters less
-val qualityFocused = PruningStrategy.AdaptiveWindowing(
-  contextWindowSize = 128_000,
-  costSensitivity = 0.1  // Low cost sensitivity
-)
-
-// 💰 Cost-optimized
-// Sensitivity = 0.9
-// Aggressively minimize token usage
-val costOptimized = PruningStrategy.AdaptiveWindowing(
-  contextWindowSize = 128_000,
-  costSensitivity = 0.9  // High cost sensitivity
-)
+adaptive(0.1).calculateOptimalWindow  // 95520: quality first, the window nearly untouched
+adaptive(0.5).calculateOptimalWindow  // 93600: balanced (the default)
+adaptive(0.9).calculateOptimalWindow  // 91680: cost first
 ```
 
-**Trade-offs:**
-| Aspect | Rating | Notes |
-|--------|--------|-------|
-| Token efficiency | ⭐⭐⭐⭐ | Auto-optimized |
-| Context continuity | ⭐⭐⭐⭐ | Preserves minimum turns |
-| Implementation | ⭐⭐⭐⭐⭐ | Recommended for production |
-| Use case fit | Universal | Works everywhere |
-
----
+Without prices, `costSensitivity` changes nothing: all three would be 96000.
 
 ## Strategy Comparison Matrix
 
@@ -334,7 +346,7 @@ val costOptimized = PruningStrategy.AdaptiveWindowing(
 | **MiddleOut** | Preserves bookends | Loses intermediate steps | ⭐⭐⭐ | ⭐⭐⭐⭐ | Complex reasoning |
 | **RecentTurnsOnly** | Consistent turn count | Loses older turns | ⭐⭐⭐⭐ | ⭐⭐ | Turn-based systems |
 | **Custom** | Maximum flexibility | Requires implementation | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | Special needs |
-| **AdaptiveWindowing** | Auto-optimized, scales | Needs model metadata | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | Production systems |
+| **AdaptiveWindowing** | Budget follows the model's size and prices | You supply the numbers | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | Several models |
 
 ---
 
@@ -371,7 +383,7 @@ val config = ContextWindowConfig(
   pruningStrategy = PruningStrategy.OldestFirst
 )
 // Enforces BOTH limits
-// Prunes when either limit exceeded
+// Prunes when either limit is exceeded, and keeps what satisfies both
 ```
 
 ### Pattern 4: Preserve Minimum Context
@@ -383,30 +395,20 @@ val config = ContextWindowConfig(
   minRecentTurns = 3,                    // Always keep last 3 turns
   pruningStrategy = PruningStrategy.RecentTurnsOnly(5)
 )
-// Guarantees minimum context is always available
-// Even if other limits would be exceeded
+// At most 5 turns are sent, fewer when they exceed maxMessages;
+// the last 3 are always sent, even past it
 ```
 
 ### Pattern 5: Adaptive Mode (Multi-model)
 
-```scala
-val strategy = if (isExpensiveModel) {
-  PruningStrategy.AdaptiveWindowing(
-    contextWindowSize = modelSize,
-    inputCostPerToken = Some(0.000010),
-    costSensitivity = 0.8  // Aggressive cost optimization
-  )
-} else {
-  PruningStrategy.AdaptiveWindowing(
-    contextWindowSize = modelSize,
-    inputCostPerToken = Some(0.000001),
-    costSensitivity = 0.3  // More quality-focused
-  )
-}
+Derive the budget from the configured model's metadata (`adaptiveFor` from
+[AdaptiveWindowing](#5-adaptivewindowing-a-token-budget-from-the-models-size-and-prices)), so a change of model
+changes the budget with it:
 
-val config = ContextWindowConfig(
-  pruningStrategy = strategy
-)
+```scala
+val config = adaptiveFor(registry, providerConfig.model.asString).map { strategy =>
+  ContextWindowConfig(pruningStrategy = strategy)
+}
 ```
 
 ---
@@ -416,14 +418,23 @@ val config = ContextWindowConfig(
 ### Calculate conversation cost
 
 ```scala
-val tokenCounter = ConversationTokenCounter.forModel("gpt-4o").get
-val conversationTokens = tokenCounter.countConversation(conversation)
+import org.llm4s.context.ConversationTokenCounter
+import org.llm4s.llmconnect.model.Conversation
+import org.llm4s.llmconnect.provider.OpenAITokenizers
+import org.llm4s.model.ModelRegistryService
+import org.llm4s.types.Result
+import org.llm4s.types.ProviderModelTypes.ModelName
 
-// Cost calculation
-val inputCostPerToken = 0.000005  // $5 per 1M tokens
-val totalCost = conversationTokens * inputCostPerToken
-
-println(s"Conversation: $conversationTokens tokens = \$$totalCost")
+// the input cost of sending `conversation` once, at the registry's price for the model:
+// exact for an OpenAI model (llm4s-openai), the cl100k_base approximation for any other
+def inputCost(registry: ModelRegistryService, model: String, conversation: Conversation): Result[Option[Double]] =
+  for {
+    counter  <- OpenAITokenizers.counterFor(model).orElse(ConversationTokenCounter.cl100k())
+    metadata <- registry.lookup(ModelName(model))
+  } yield {
+    val tokens = counter.countConversation(conversation)
+    metadata.pricing.inputCostPerToken.map(_ * tokens)
+  }
 ```
 
 ### Compare strategies
@@ -431,7 +442,6 @@ println(s"Conversation: $conversationTokens tokens = \$$totalCost")
 ```scala
 // Without pruning: 10,000 tokens = $0.05
 // With OldestFirst (keeping 50 messages): ~3,000 tokens = $0.015 (70% savings)
-// With AdaptiveWindowing: ~4,096 tokens = $0.020 (60% savings)
 
 // For 100 conversations per day:
 // Without: $5.00/day
@@ -454,9 +464,9 @@ println(s"Conversation: $conversationTokens tokens = \$$totalCost")
    preserveSystemMessage = true  // Default, always set this
    ```
 
-3. **Use AdaptiveWindowing for production** - Handles model changes automatically
+3. **Take window sizes from the model registry** - so a model change changes the budget
    ```scala
-   PruningStrategy.AdaptiveWindowing(contextWindowSize, costPerToken)
+   adaptiveFor(registry, model)   // see AdaptiveWindowing above
    ```
 
 4. **Monitor pruning events** - Log when and what gets removed
@@ -479,15 +489,18 @@ println(s"Conversation: $conversationTokens tokens = \$$totalCost")
    maxTokens = Some(70_000)
    ```
 
-3. **Use token limits without a tokenizer** - Falls back to word count estimation
+3. **Treat the default count as exact for every model** - The default counter is `cl100k_base`, an approximation
+   for non-OpenAI models; pass your model's counter for an exact one (`OpenAITokenizers.counterFor` in
+   `llm4s-openai`, or `ConversationTokenCounter.of` over your own `StringTokenizer`)
    ```scala
-   // Integrate ConversationTokenCounter for accuracy
+   val middleware: Result[ContextWindowMiddleware] =
+     OpenAITokenizers.counterFor("gpt-5.6-terra").map(counter => new ContextWindowMiddleware(config, counter.countMessage))
    ```
 
-4. **Hard-code window sizes** - Use AdaptiveWindowing instead
+4. **Hard-code window sizes** - Derive them from the model's metadata instead
    ```scala
-   // Bad: Fixed 4K window works only for specific models
-   // Good: AdaptiveWindowing scales with model changes
+   // Bad: a fixed 4K window suits only some models
+   // Good: AdaptiveWindowing from registry.lookup(model)
    ```
 
 ---
@@ -501,15 +514,25 @@ The thread's `AgentResult.messages` is the full history; to see what was sent, w
 with a small middleware of your own, placed after the context window middleware with `runsAfter`:
 
 ```scala
-import org.llm4s.agent.graph.middleware.{ AgentMiddleware, MiddlewareId }
+import org.llm4s.agent.graph.middleware.{
+  AgentMiddleware,
+  ContextWindowMiddleware,
+  MiddlewareId,
+  MiddlewareRef,
+  ModelContext,
+  ModelRequest,
+  ModelResponse
+}
+import org.llm4s.types.Result
+import org.slf4j.Logger
 
 class LogSentMessages(logger: Logger) extends AgentMiddleware {
   val id = MiddlewareId("log-sent-messages")
-  override def runsAfter = Set(MiddlewareId("context-window"))
+  override def runsAfter = Set(MiddlewareRef.ofType[ContextWindowMiddleware])
 
-  override def wrapModelCall(request: ModelRequest, context: RunContext)(
-    next: ModelRequest => Result[Completion]
-  ): Result[Completion] = {
+  override def wrapModelCall(request: ModelRequest, context: ModelContext)(
+    next: ModelRequest => Result[ModelResponse]
+  ): Result[ModelResponse] = {
     logger.info(s"Sending ${request.messages.length} messages")
     next(request)
   }
@@ -518,8 +541,8 @@ class LogSentMessages(logger: Logger) extends AgentMiddleware {
 
 ### Log pruning performance
 
-`ContextWindowMiddleware` takes an optional token counter (`new ContextWindowMiddleware(config, tokenCounter)`),
-and `AgentResult.usage` reports the tokens the provider actually billed across the thread, which is
+`ContextWindowMiddleware` takes an optional token counter (`new ContextWindowMiddleware(config, tokenCounter)`;
+the default counts with `cl100k_base`), and `AgentResult.usage` reports the tokens the provider actually billed across the thread, which is
 the number to compare with and without pruning:
 
 ```scala
@@ -562,14 +585,13 @@ val config = ContextWindowConfig(
 
 ### Issue: Conversations are too short
 
-**Cause:** minRecentTurns or preserveSystemMessage settings
+**Cause:** the limits are too tight for the recent turns, and only the current turn is protected by default
 
 **Solution:**
 ```scala
 val config = ContextWindowConfig(
-  maxTokens = Some(8192),
-  minRecentTurns = 1,              // Fewer forced turns
-  preserveSystemMessage = false,   // Allow system to be pruned if needed
+  maxTokens = Some(8192),          // A larger budget
+  minRecentTurns = 3,              // The last 3 turns are sent whatever the budget
   pruningStrategy = PruningStrategy.OldestFirst
 )
 ```
@@ -634,9 +656,13 @@ val config = ContextWindowConfig(
 | Need | Strategy | Reason |
 |------|----------|--------|
 | I just want a working solution | **OldestFirst** | Simplest, most reliable |
-| I'm building a production system | **AdaptiveWindowing** | Auto-scales with models |
+| I switch between models | **AdaptiveWindowing** | The budget follows each model's size and prices |
 | I have complex reasoning | **MiddleOut** | Preserves bookends |
 | I need precise control | **Custom** | Maximum flexibility |
 | I have turn-based logic | **RecentTurnsOnly** | Natural for turns |
 
-Choose **AdaptiveWindowing** for production systems that work across multiple models. Choose **OldestFirst** for everything else.
+Choose **AdaptiveWindowing**, built from the model registry, when the model changes between deployments. Choose
+**OldestFirst** with a `maxTokens` for everything else.
+
+Pruning drops whole messages. To keep more of what the old turns said, compact tool output and condense old history
+into digests before anything is dropped, with [Context management](context-management).

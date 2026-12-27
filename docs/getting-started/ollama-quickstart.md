@@ -1,8 +1,12 @@
 ---
 layout: page
 title: Ollama Quick Start
-parent: Getting Started
-nav_order: 5
+description: "Run LLM4S against Ollama for free local inference in Scala: install Ollama, pull a model, configure the provider and make your first call."
+search_title: "Run local LLMs from Scala with Ollama and LLM4S"
+parent: Try It With No API Key
+nav_order: 2
+grand_parent: Getting Started
+type: start
 ---
 
 # Ollama Quick Start Guide
@@ -27,7 +31,7 @@ Run LLM4S with Ollama for **free, local LLM inference** - no API keys required!
 - ✅ **Private** - Your data never leaves your machine
 - ✅ **Fast** - Low latency for local inference
 - ✅ **Offline** - Works without internet connection
-- ✅ **Multiple Models** - Easy model switching (llama2, mistral, phi, etc.)
+- ✅ **Multiple Models** - Easy model switching (llama3.1, mistral, phi3, etc.)
 
 Perfect for **development**, **testing**, and **production** workloads where privacy matters.
 
@@ -36,22 +40,26 @@ Perfect for **development**, **testing**, and **production** workloads where pri
 ## Prerequisites
 
 - **JDK 21**
-- **Scala 3.7.1**
-- **SBT 1.10.6+**
+- **Scala 3.7.x** (llm4s {{ site.data.project.latest_release }} is built with 3.7.1)
+- **sbt 1.10.6+**
 - **4-8GB RAM** (depending on model size)
 
 No API keys needed! 🎉
 
-From the release after `0.4.1`, Ollama support ships in its own artifact, alongside
-`llm4s-core`:
+Ollama support ships in its own artifact, alongside `llm4s-core`:
 
 ```scala
-libraryDependencies += "org.llm4s" %% "llm4s-ollama" % llm4sVersion
+val llm4sVersion = "{{ site.data.project.latest_release }}"
+
+libraryDependencies ++= Seq(
+  "org.llm4s" %% "llm4s-core"   % llm4sVersion,
+  "org.llm4s" %% "llm4s-ollama" % llm4sVersion,
+  "org.llm4s" %% "llm4s-agent"  % llm4sVersion  // only for the agent under "Tool Calling"
+)
 ```
 
-Adding it registers the provider; there is nothing else to wire up. In `0.4.1` and earlier,
-Ollama is part of `llm4s-core`. See the
-[installation guide](installation.md#for-ollama-local-models).
+Adding `llm4s-ollama` registers the provider; there is nothing else to wire up. See the
+[installation guide](installation#for-ollama-local-models).
 
 ---
 
@@ -118,11 +126,10 @@ ollama pull mistral
 | Model | Size | RAM Required | Best For | Pull Command |
 |-------|------|--------------|----------|--------------|
 | **mistral** | 4.1GB | 8GB | General purpose, fast | `ollama pull mistral` |
-| **llama2** | 3.8GB | 8GB | Good balance | `ollama pull llama2` |
-| **phi** | 1.6GB | 4GB | Lightweight, fast | `ollama pull phi` |
-| **neural-chat** | 4.1GB | 8GB | Conversational | `ollama pull neural-chat` |
+| **llama3.1** | 4.9GB | 8GB | General purpose, tool calling | `ollama pull llama3.1` |
+| **llama3.2** | 2.0GB | 8GB | Small, long context | `ollama pull llama3.2` |
+| **phi3** | 2.2GB | 4GB | Lightweight, fast | `ollama pull phi3` |
 | **codellama** | 3.8GB | 8GB | Code generation | `ollama pull codellama` |
-| **llama3.2** | 2.0GB | 8GB | Latest Llama | `ollama pull llama3.2` |
 | **gemma2** | 5.4GB | 8GB | Google's model | `ollama pull gemma2` |
 
 {: .tip }
@@ -152,22 +159,18 @@ libraryDependencies ++= Seq(
 )
 ```
 
-`llm4s-ollama` is a module on `main` that has not been published yet: in v0.4.1 and earlier the
-Ollama provider ships inside `llm4s-core`, so `llm4s-core` alone is enough there.
-
 ### Add an `ollama-local` section
 
 Create `src/main/resources/application.conf`:
 
 ```hocon
 llm4s {
+  defaultProvider = "ollama-local"          # the default: the name of a section below
   providers {
-    provider = "ollama-local"          # the default: the name of a section below
-
     ollama-local {
       provider = "ollama"
       model    = "mistral"
-      baseUrl  = "http://localhost:11434"   # required: Ollama has no default base URL
+      # baseUrl defaults to http://localhost:11434, where `ollama serve` listens
     }
   }
 }
@@ -181,8 +184,7 @@ variables yourself - the names are yours to choose:
       provider = "ollama"
       model    = "mistral"
       model    = ${?OLLAMA_MODEL}            # optional override from the environment
-      baseUrl  = "http://localhost:11434"
-      baseUrl  = ${?OLLAMA_BASE_URL}
+      baseUrl  = ${?OLLAMA_BASE_URL}         # unset: the default, http://localhost:11434
     }
 ```
 
@@ -233,7 +235,7 @@ sbt run
 ### Example Output
 
 ```
-✓ Response from mistral:
+Response from mistral:
 Scala is a statically-typed programming language that combines
 object-oriented and functional programming paradigms, running on
 the Java Virtual Machine (JVM).
@@ -263,7 +265,7 @@ Then run your program again without code changes!
 
 ## Step 6a: Write Your First LLM4S + Ollama/Llama3.2 App
 
-Llama 3.2 is Meta's latest with an impressive 128K context window. Perfect for processing large documents and long conversations.
+Llama 3.2 (1B and 3B) is small and has a 128K context window. Perfect for processing large documents and long conversations.
 
 For the code, use the same Scala example from **Step 5** - simply change the model in the
 `ollama-local` section of `application.conf` (run `ollama pull llama3.2` first):
@@ -412,9 +414,8 @@ object StreamingOllama extends App {
     client     <- LLMConnect.getClient(providerConfig)
     completion <- client.streamComplete(
       conversation,
-      CompletionOptions(),
-      chunk => chunk.content.foreach(print)  // Print tokens as they arrive
-    )
+      CompletionOptions()
+    )(chunk => chunk.contentDelta.foreach(print))  // Print tokens as they arrive
   } yield completion
 
   result match {
@@ -440,7 +441,8 @@ does not). Sending tools to any other model fails, and the client reports it ins
 Invalid tools: Ollama model 'llama3:latest' does not support tool calling (the server said: registry.ollama.ai/library/llama3:latest does not support tools). Use a model whose Ollama page lists the 'tools' capability, or send no tools.
 ```
 
-Pull a tool-capable model (`ollama pull llama3.1`) and set `OLLAMA_MODEL` to it:
+Pull a tool-capable model (`ollama pull llama3.1`) and set the section's `model` to it (or `OLLAMA_MODEL`, if you
+added that binding in Step 4):
 
 ```scala
 import org.llm4s.agent.Agent
@@ -462,7 +464,7 @@ object OllamaTools extends App {
       Schema.property("location", Schema.string("City or location name"))
     )
 
-  val getWeather = ToolBuilder[Map[String, Any], WeatherResult](
+  val getWeather = ToolBuilder[WeatherResult](
     "get_weather",
     "Get the current weather in a location",
     weatherSchema
@@ -471,11 +473,11 @@ object OllamaTools extends App {
       // Mock implementation
       WeatherResult(s"Weather in $location: Sunny, 72F")
     }
-  }.buildSafe()
+  }.build()
 
   val result = for {
     weatherTool    <- getWeather
-    tools          = new ToolRegistry(Seq(weatherTool))
+    tools <- ToolRegistry.of(Seq(weatherTool))
     providerConfig <- Llm4sConfig.defaultProvider()
     registry       <- Llm4sConfig.modelRegistryService()
     given ModelRegistryService = registry
@@ -503,10 +505,8 @@ Performance comparison running on Apple M1 Mac:
 | Model | Speed (tokens/sec) | Quality | Memory | Best Use Case |
 |-------|-------------------|---------|--------|---------------|
 | **mistral** | ~40 | ⭐⭐⭐⭐ | 8GB | General purpose, great balance |
-| **llama2** | ~35 | ⭐⭐⭐⭐ | 8GB | Conversational, creative |
-| **phi** | ~80 | ⭐⭐⭐ | 4GB | Quick tests, development |
+| **phi3** | ~70 | ⭐⭐⭐ | 4GB | Quick tests, development |
 | **codellama** | ~35 | ⭐⭐⭐⭐ | 8GB | Code generation |
-| **neural-chat** | ~40 | ⭐⭐⭐⭐ | 8GB | Dialogue, chat apps |
 
 {: .note }
 > Performance varies by hardware. These are approximate values on M1 MacBook Pro 16GB RAM.
@@ -518,11 +518,10 @@ Performance comparison running on Apple M1 Mac:
 ### Temperature Control
 
 ```scala
-CompletionOptions(
-  temperature = 0.7,  // Higher = more creative (0.0-2.0)
-  maxTokens = Some(1000),
-  topP = 0.9
-)
+CompletionOptions()
+  .withTemperature(0.7)  // Higher = more creative (0.0-2.0)
+  .withMaxTokens(1000)
+  .withTopP(0.9)
 ```
 
 ### Context Length
@@ -530,7 +529,7 @@ CompletionOptions(
 Ollama models have different context windows:
 
 - **mistral**: 8k tokens
-- **llama2**: 4k tokens
+- **llama3.1**: 128k tokens
 - **llama3.2**: 128k tokens
 - **codellama**: 16k tokens
 - **gemma2**: 8k tokens
@@ -562,7 +561,7 @@ ollama pull mistral
 **Problem**: Not enough RAM or CPU
 
 **Solutions**:
-- Use a smaller model: `ollama pull phi`
+- Use a smaller model: `ollama pull phi3`
 - Close other applications
 - Check if running on GPU (M-series Mac, CUDA GPU)
 
@@ -573,7 +572,7 @@ ollama pull mistral
 ollama list
 
 # Delete a model to free space
-ollama rm llama2
+ollama rm codellama
 ```
 
 ---
@@ -644,14 +643,14 @@ volumes:
 ```
 
 This assumes the app's `ollama-local` section binds the server address, as in Step 4:
-`baseUrl = "http://localhost:11434"` followed by `baseUrl = ${?OLLAMA_BASE_URL}`.
+`baseUrl = ${?OLLAMA_BASE_URL}`. Without the variable the section uses `http://localhost:11434`.
 
 ### Pre-pull Models
 
 ```bash
 # Pull models into Docker volume
 docker-compose exec ollama ollama pull mistral
-docker-compose exec ollama ollama pull llama2
+docker-compose exec ollama ollama pull llama3.1
 ```
 
 ---
@@ -702,17 +701,17 @@ docker-compose exec ollama ollama pull llama2
 > 💡 Pro Tip
 >
 > Use Ollama for development and testing, then switch to a cloud provider for production by
-> pointing `llm4s.providers.provider` at another section - add the provider's module
+> pointing `llm4s.defaultProvider` at another section - add the provider's module
 > (e.g. `llm4s-openai`) and a section such as:
 >
 > ```hocon
 > openai-main {
 >   provider = "openai"
->   model    = "gpt-4o"
+>   model    = "gpt-5.6-terra"
 > }
 > ```
 >
-> then set `provider = "openai-main"` (or `-Dllm4s.providers.provider=openai-main`). Only the
+> then set `provider = "openai-main"` (or `-Dllm4s.defaultProvider=openai-main`). Only the
 > selected section is validated, so `OPENAI_API_KEY` is needed only where `openai-main` is used.
 > See [Switching providers](configuration#switching-providers).
 >

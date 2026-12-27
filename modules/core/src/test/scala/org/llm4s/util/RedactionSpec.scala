@@ -5,18 +5,6 @@ import org.scalatest.matchers.should.Matchers
 
 class RedactionSpec extends AnyFlatSpec with Matchers {
 
-  "Redaction.secret" should "mask any string value" in {
-    Redaction.secret("sk-abc123") shouldBe "***"
-  }
-
-  "Redaction.secretOpt" should "mask Some values" in {
-    Redaction.secretOpt(Some("secret")) shouldBe "Some(***)"
-  }
-
-  it should "show None" in {
-    Redaction.secretOpt(None) shouldBe "None"
-  }
-
   "Redaction.truncateForLog" should "return short strings unchanged" in {
     Redaction.truncateForLog("short") shouldBe "short"
   }
@@ -107,20 +95,60 @@ class RedactionSpec extends AnyFlatSpec with Matchers {
     Redaction.redact(input) shouldBe input
   }
 
-  "Redaction.redactForLogging" should "redact and truncate" in {
+  "Redaction.safeBody" should "redact and truncate" in {
     val input    = "Key: sk-proj-abc123def456ghi789jkl012mno345 " + "X" * 1000
-    val redacted = Redaction.redactForLogging(input, maxLength = 100)
+    val redacted = Redaction.safeBody(input, maxLength = 100)
     redacted should include("[REDACTED]")
     (redacted should not).include("sk-proj")
     redacted should include("truncated")
   }
 
-  "Redaction.safe" should "handle strings" in {
-    val result = Redaction.safe("Key: sk-proj-abc123def456ghi789jkl012mno345")
-    result should include("[REDACTED]")
+  // ==========================================================================
+  // Cloud vendors' credential names (#3948)
+  // ==========================================================================
+
+  private def CloudSecret: String = "Zq9CloudSecretValue4471"
+
+  "Redaction.isCredentialName" should "name AWS's and Azure's secret keys as credentials (#3948)" in {
+    Seq(
+      "SecretAccessKey",
+      "secretAccessKey",
+      "aws_secret_access_key",
+      "AWS_SECRET_ACCESS_KEY",
+      "SharedAccessKey",
+      "Ocp-Apim-Subscription-Key",
+      "subscriptionKey",
+      "AccountKey",
+      "accountKey",
+      "AZURE_SPEECH_KEY"
+    ).foreach(name => withClue(name)(Redaction.isCredentialName(name) shouldBe true))
   }
 
-  it should "handle null" in {
-    Redaction.safe(null) shouldBe "null"
+  it should "still leave identifiers and keys that are not credentials alone (#3948)" in {
+    Seq("AccessKeyId", "aws_access_key_id", "idempotency_key", "cache_key", "partition_key", "max_tokens", "key")
+      .foreach(name => withClue(name)(Redaction.isCredentialName(name) shouldBe false))
+  }
+
+  "Redaction.redact" should "mask the secret of an AWS credentials document, not only its token (#3948)" in {
+    val text   = s"""{"AccessKeyId":"AKIDEXAMPLE","SecretAccessKey":"$CloudSecret","Token":"tok-$CloudSecret"}"""
+    val masked = Redaction.redact(text)
+    (masked should not).include(CloudSecret)
+    masked should include("AKIDEXAMPLE")
+    val json = ujson.write(Redaction.redact(ujson.read(text)))
+    (json should not).include(CloudSecret)
+    json should include("AKIDEXAMPLE")
+  }
+
+  it should "mask AWS and Azure keys in headers, assignments and connection strings (#3948)" in {
+    Seq(
+      s"aws_secret_access_key = $CloudSecret",
+      s"AWS_SECRET_ACCESS_KEY=$CloudSecret",
+      s"Ocp-Apim-Subscription-Key: $CloudSecret",
+      s"DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=$CloudSecret;EndpointSuffix=core.windows.net",
+      s"Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=root;SharedAccessKey=$CloudSecret",
+      s"AZURE_SPEECH_KEY=$CloudSecret",
+      s"""{"Ocp-Apim-Subscription-Key":"$CloudSecret"}""",
+      s"""{"accountKey":"$CloudSecret"}"""
+    ).foreach(text => withClue(text)((Redaction.redact(text) should not).include(CloudSecret)))
   }
 }

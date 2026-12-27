@@ -1,6 +1,6 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.*
+import org.llm4s.types.ProviderModelTypes.*
 import org.llm4s.llmconnect.config.{ ContextWindowResolver, OpenAICompatibleConfig, ProviderConfig }
 import org.llm4s.llmconnect.provider.OpenAICompatibleProvider
 import org.llm4s.model.{ ModelCapabilities, ModelMetadata, ModelMode, ModelPricing, ModelRegistryService }
@@ -8,6 +8,7 @@ import org.llm4s.types.Result
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import pureconfig.ConfigSource
+import org.llm4s.llmconnect.spi.ProviderConfigContext
 
 /**
  * Where the generic `openai-compatible` provider gets its context window (#1217): the section's own
@@ -25,8 +26,8 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
   /** Loads one `openai-compatible` section through the whole named-provider path. */
   private def load(baseUrl: String, model: String, extra: String = ""): Result[ProviderConfig] =
     val hocon =
-      s"""llm4s.providers {
-         |  provider = "t"
+      s"""llm4s.defaultProvider = "t"
+         |llm4s.providers {
          |  t {
          |    provider = "openai-compatible"
          |    baseUrl = "$baseUrl"
@@ -34,7 +35,7 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
          |    $extra
          |  }
          |}""".stripMargin
-    Llm4sConfig.provider(ConfigSource.string(hocon), "t")
+    Llm4sConfig.provider(ConfigSource.string(hocon), ProviderName("t"))
 
   private def generic(result: Result[ProviderConfig]): OpenAICompatibleConfig =
     result match
@@ -63,13 +64,13 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
     }
 
     "take xAI's window" in {
-      window("https://api.x.ai/v1", "grok-2") shouldBe 131072
+      window("https://api.x.ai/v1", "grok-4.7") shouldBe 500000
     }
 
     "take Together's window from either of its hosts" in {
-      val model = "Qwen/Qwen3-235B-A22B-Instruct-2507-tput"
-      window("https://api.together.xyz/v1", model) shouldBe 262000
-      window("https://api.together.ai/v1", model) shouldBe 262000
+      val model = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+      window("https://api.together.xyz/v1", model) shouldBe 131072
+      window("https://api.together.ai/v1", model) shouldBe 131072
     }
 
     "infer the host whatever the case, with a port, or with a trailing slash" in {
@@ -116,10 +117,10 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
     "supply the window for an endpoint the host table does not know" in {
       window(
         "https://llm-gateway.internal.example/v1",
-        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
         """registryProvider = "groq""""
       ) shouldBe
-        128000
+        131072
     }
 
     "switch the host inference off, so a provider with no such model gives the default" in {
@@ -167,7 +168,7 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
       val cfg = generic(
         load(
           "https://api.fireworks.ai/inference/v1",
-          "accounts/fireworks/models/qwen3-coder-480b-instruct-bf16",
+          "accounts/fireworks/models/qwen3-next-80b-a3b-instruct",
           "reserveCompletion = 4096"
         )
       )
@@ -181,9 +182,8 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
     }
 
     "take the default when the registry lists the model with no input limit" in {
-      // Together's registry entry for this model carries no max_input_tokens, which is why the recipe keeps
-      // its hand-set contextWindow.
-      window("https://api.together.ai/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo") shouldBe Default
+      // Together's registry entry for this model carries no max_input_tokens.
+      window("https://api.together.ai/v1", "moonshotai/Kimi-K2-Instruct") shouldBe Default
     }
   }
 
@@ -205,11 +205,11 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
   }
 
   // ---------------------------------------------------------------------------------------------
-  // the recipes in docs/guide/providers.md, as written there
+  // the recipes in docs/reference/providers/openai-compatible.md, as written there
   // ---------------------------------------------------------------------------------------------
 
   private def recipe(name: String, body: String): OpenAICompatibleConfig =
-    generic(Llm4sConfig.provider(ConfigSource.string(s"llm4s.providers {\n$body\n}"), name))
+    generic(Llm4sConfig.provider(ConfigSource.string(s"llm4s.providers {\n$body\n}"), ProviderName(name)))
 
   "the recipes in the providers guide" should {
 
@@ -253,7 +253,7 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
       ).contextWindow shouldBe 200000
     }
 
-    "keep the hand-set window of the recipes whose model the registry cannot give" in {
+    "give Together's and xAI's the registry's window" in {
       recipe(
         "together-main",
         """together-main {
@@ -261,21 +261,21 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
           |  baseUrl = "https://api.together.ai/v1"
           |  model = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
           |  apiKey = ${?TOGETHER_API_KEY}
-          |  contextWindow = 131072
           |}""".stripMargin
       ).contextWindow shouldBe 131072
 
       recipe(
-        "xai-main",
-        """xai-main {
+        "xai-generic",
+        """xai-generic {
           |  provider = "openai-compatible"
           |  baseUrl = "https://api.x.ai/v1"
           |  model = "grok-4.7"
           |  apiKey = ${?XAI_API_KEY}
-          |  contextWindow = 500000
           |}""".stripMargin
       ).contextWindow shouldBe 500000
+    }
 
+    "keep the hand-set window of the recipes whose model the registry cannot give" in {
       recipe(
         "nim-cloud",
         """nim-cloud {
@@ -286,11 +286,34 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
           |  contextWindow = 128000
           |}""".stripMargin
       ).contextWindow shouldBe 128000
+
+      recipe(
+        "uberllm-main",
+        """uberllm-main {
+          |  provider = "openai-compatible"
+          |  baseUrl = "https://api.uberllm.dev/v1"
+          |  model = "openai/gpt-5.6-luna"
+          |  apiKey = ${?UBERLLM_API_KEY}   # keys start with ull_
+          |  contextWindow = 922000         # the model's context_length in GET /v1/models
+          |}""".stripMargin
+      ).contextWindow shouldBe 922000
+
+      recipe(
+        "hopscotch-main",
+        """hopscotch-main {
+          |  provider = "openai-compatible"
+          |  baseUrl = "https://api.hopscotchlabs.ai/v1"
+          |  model = "z-ai/glm-5.3"
+          |  apiKey = ${?HOPSCOTCH_API_KEY}   # keys at https://platform.hopscotchlabs.ai/keys
+          |  contextWindow = 1000000          # uniblock.context_window_tokens in GET /v1/models
+          |}""".stripMargin
+      ).contextWindow shouldBe 1000000
     }
 
     "explain why those recipes keep it: without it the provider would use the default" in {
-      window("https://api.together.ai/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo") shouldBe Default
-      window("https://api.x.ai/v1", "grok-4.7") shouldBe Default
+      window("https://integrate.api.nvidia.com/v1", "meta/llama-3.3-70b-instruct") shouldBe Default
+      window("https://api.uberllm.dev/v1", "openai/gpt-5.6-luna") shouldBe Default
+      window("https://api.hopscotchlabs.ai/v1", "z-ai/glm-5.3") shouldBe Default
     }
 
     "give the gateway example, which names its registry provider, Groq's window for the model" in {
@@ -299,10 +322,10 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
         """internal-gateway {
           |  provider = "openai-compatible"
           |  baseUrl = "https://llm-gateway.internal.example/v1"   # not a known host, so name the registry provider
-          |  model = "llama-3.1-8b-instant"
-          |  registryProvider = "groq"                             # the window comes from groq/llama-3.1-8b-instant
+          |  model = "openai/gpt-oss-120b"
+          |  registryProvider = "groq"                             # the window comes from groq/openai/gpt-oss-120b
           |}""".stripMargin
-      ).contextWindow shouldBe 128000
+      ).contextWindow shouldBe 131072
     }
   }
 
@@ -312,13 +335,11 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
 
   private def entry(modelId: String, provider: String, maxInput: Option[Int]): ModelMetadata =
     ModelMetadata(
-      modelId = modelId,
-      provider = provider,
+      modelId = ModelName(modelId),
+      provider = ProviderId(provider),
       mode = ModelMode.Chat,
       maxInputTokens = maxInput,
       maxOutputTokens = Some(4096),
-      inputCostPerToken = None,
-      outputCostPerToken = None,
       capabilities = ModelCapabilities(),
       pricing = ModelPricing(),
       deprecationDate = None
@@ -336,7 +357,7 @@ class OpenAICompatibleRegistryContextWindowSpec extends AnyWordSpec with Matcher
     )
     for
       named  <- NamedProviderConfigValidator.validate(ProviderName("t"), raw)
-      config <- OpenAICompatibleProvider.buildConfig("t", named)(using resolver)
+      config <- OpenAICompatibleProvider.buildConfig(named, ProviderConfigContext("t", resolver))
     yield generic(Right(config)).contextWindow
 
   "buildConfig, against a registry of two providers that list the same model name" should {

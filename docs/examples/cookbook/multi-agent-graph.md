@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Several agents in one graph
+description: "Ask two specialist agents in parallel and let an editor agent combine their views, using an LLM4S agent graph in Scala."
+search_title: "A multi-agent graph in Scala: parallel agents and an editor"
 parent: Cookbook
 grand_parent: Examples
 nav_order: 13
+type: recipe
 ---
 
 # Several agents in one graph
@@ -24,6 +27,7 @@ and `TypedAgent`, removed in [#1330](https://github.com/llm4s/llm4s/issues/1330)
 The whole program, [`MultiAgentGraphRecipe.scala`](https://github.com/llm4s/llm4s/blob/main/modules/samples/src/main/scala/org/llm4s/samples/cookbook/MultiAgentGraphRecipe.scala). `script` is the stand-in for a model that answers without a
 network or a key; `demo` runs the recipe and returns what to print.
 
+{% raw %}
 ```scala
 package org.llm4s.samples.cookbook
 
@@ -139,7 +143,7 @@ object MultiAgentGraphRecipe extends RecipeApp {
         case StreamEvent.Durable(record) =>
           events.add(record.event.productPrefix + record.nodeId.fold("")(n => s"@$n")): Unit
           record.event match {
-            case RunEvent.RunCompleted | RunEvent.RunCancelled | RunEvent.RunTimedOut | _: RunEvent.RunFailed |
+            case RunEvent.RunCompleted | RunEvent.RunCancelled(_) | RunEvent.RunTimedOut(_) | _: RunEvent.RunFailed |
                 _: RunEvent.RunSuspended =>
               ended.countDown()
             case _ => ()
@@ -177,6 +181,7 @@ object MultiAgentGraphRecipe extends RecipeApp {
     }
 }
 ```
+{% endraw %}
 
 ## Run it
 
@@ -185,7 +190,7 @@ sbt "samples/runMain org.llm4s.samples.cookbook.MultiAgentGraphRecipe"          
 sbt "samples/runMain org.llm4s.samples.cookbook.MultiAgentGraphRecipe --live"   # the provider your configuration names
 ```
 
-The first command needs nothing but sbt. The second uses the section `llm4s.providers.provider` names; see
+The first command needs nothing but sbt. The second uses the section `llm4s.defaultProvider` names; see
 [running the samples](../../getting-started/configuration#running-the-samples). CI runs every recipe against its scripted client, and checks
 that the program on this page is the source file, so what you read here compiles and works.
 

@@ -26,7 +26,7 @@ class MCPServerSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       .`object`[Map[String, Any]]("Ping parameters")
       .withProperty(Schema.property("message", Schema.string("Message to echo back")))
 
-    def pingHandler(params: SafeParameterExtractor): Either[String, String] =
+    def pingHandler(params: SafeParameterExtractor): Either[org.llm4s.toolapi.ToolHandlerError, String] =
       params.getString("message").map(msg => s"Echo: $msg")
 
     val failSchema = Schema.`object`[Map[String, Any]]("Fail parameters")
@@ -45,19 +45,19 @@ class MCPServerSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       Right(42)
     }
 
-    val pingTool = ToolBuilder[Map[String, Any], String]("ping", "Echoes a message", pingSchema)
+    val pingTool = ToolBuilder[String]("ping", "Echoes a message", pingSchema)
       .withHandler(pingHandler)
-      .buildSafe()
+      .build()
       .fold(e => fail(s"ping tool failed: ${e.formatted}"), identity)
 
-    val failTool = ToolBuilder[Map[String, Any], String]("fail_tool", "Always fails", failSchema)
-      .withHandler(failHandler)
-      .buildSafe()
+    val failTool = ToolBuilder[String]("fail_tool", "Always fails", failSchema)
+      .withHandler(params => failHandler(params).left.map(org.llm4s.toolapi.ToolHandlerError.failed))
+      .build()
       .fold(e => fail(s"fail tool failed: ${e.formatted}"), identity)
 
-    val intTool = ToolBuilder[Map[String, Any], Int]("int_tool", "Returns integer", intSchema)
-      .withHandler(intHandler)
-      .buildSafe()
+    val intTool = ToolBuilder[Int]("int_tool", "Returns integer", intSchema)
+      .withHandler(params => intHandler(params).left.map(org.llm4s.toolapi.ToolHandlerError.failed))
+      .build()
       .fold(e => fail(s"int tool failed: ${e.formatted}"), identity)
 
     val options = MCPServerOptions(0, "/mcp", "TestServer", "1.0.0")
@@ -94,7 +94,7 @@ class MCPServerSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         val execResult = clientTools.find(_.name == "ping").get.execute(args)
 
         execResult.isRight should be(true)
-        val successMsg = execResult.fold(e => fail(s"Expected success but got: ${e.getMessage}"), identity).str
+        val successMsg = execResult.fold(e => fail(s"Expected success but got: ${e.message}"), identity).str
         successMsg should include("Echo: Hello World")
 
       } finally client.close()
@@ -117,14 +117,14 @@ class MCPServerSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       statusLine should include("413")
     }
 
-    it("should return 200 for a POST notification (no id field)") {
+    it("should return 202 for a POST notification (no id field)") {
       val conn = openConn(port, "/mcp", "POST")
       conn.setDoOutput(true)
       conn.setRequestProperty("Content-Type", "application/json")
       conn.getOutputStream.write(
         """{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""".getBytes("UTF-8")
       )
-      conn.getResponseCode shouldBe 200
+      conn.getResponseCode shouldBe 202
     }
 
     it("should return a JSON-RPC parse error for a POST with malformed JSON") {
@@ -132,19 +132,19 @@ class MCPServerSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       conn.setDoOutput(true)
       conn.setRequestProperty("Content-Type", "application/json")
       conn.getOutputStream.write("not-json-at-all".getBytes("UTF-8"))
-      conn.getResponseCode shouldBe 200
-      val body = scala.io.Source.fromInputStream(conn.getInputStream).mkString
+      conn.getResponseCode shouldBe 400
+      val body = scala.io.Source.fromInputStream(conn.getErrorStream).mkString
       body should include("Parse error")
     }
 
-    it("should return a parse error for a POST body with id but un-parseable as JsonRpcRequest") {
+    it("should return Invalid Request for a POST body with id but un-parseable as JsonRpcRequest") {
       val conn = openConn(port, "/mcp", "POST")
       conn.setDoOutput(true)
       conn.setRequestProperty("Content-Type", "application/json")
       conn.getOutputStream.write("""{"id":"x","invalid":true}""".getBytes("UTF-8"))
-      conn.getResponseCode shouldBe 200
-      val body = scala.io.Source.fromInputStream(conn.getInputStream).mkString
-      body should include("Parse error")
+      conn.getResponseCode shouldBe 400
+      val body = scala.io.Source.fromInputStream(conn.getErrorStream).mkString
+      body should include(MCPErrorCodes.INVALID_REQUEST.toString)
     }
 
     it("should return METHOD_NOT_FOUND for an unknown JSON-RPC method") {
@@ -162,7 +162,7 @@ class MCPServerSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       body should include("Method not found")
     }
 
-    it("should return INVALID_REQUEST for tools/list with an unknown session ID") {
+    it("should answer 404 for tools/list with an unknown session ID (#3081)") {
       val conn = openConn(port, "/mcp", "POST")
       conn.setDoOutput(true)
       conn.setRequestProperty("Content-Type", "application/json")
@@ -171,12 +171,10 @@ class MCPServerSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       conn.getOutputStream.write(
         """{"jsonrpc":"2.0","id":"s1","method":"tools/list","params":{}}""".getBytes("UTF-8")
       )
-      conn.getResponseCode shouldBe 200
-      val body = scala.io.Source.fromInputStream(conn.getInputStream).mkString
-      body should include("Invalid session")
+      conn.getResponseCode shouldBe 404
     }
 
-    it("should return TOOL_NOT_FOUND error for an unknown tool name") {
+    it("should answer an unknown tool name with invalid params (#3081)") {
       val sessionId = initializeSession(port)
       val conn      = openConn(port, "/mcp", "POST")
       conn.setDoOutput(true)
@@ -189,7 +187,8 @@ class MCPServerSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       )
       conn.getResponseCode shouldBe 200
       val body = scala.io.Source.fromInputStream(conn.getInputStream).mkString
-      body should include("Tool not found")
+      body should include("Unknown tool")
+      body should include("-32602")
     }
 
     it("should return an isError result when a tool returns Left (failure)") {

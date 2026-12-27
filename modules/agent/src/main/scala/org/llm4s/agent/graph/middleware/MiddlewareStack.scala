@@ -1,9 +1,8 @@
 package org.llm4s.agent.graph.middleware
 
-import org.llm4s.agent.graph.{ GraphError, RunContext, StateKey }
+import org.llm4s.agent.graph.{ GraphError, StateKey, StateUpdate }
 import org.llm4s.agent.graph.tool.{ AgentTool, ToolContext, ToolOutcome }
 import org.llm4s.error.{ CancelledError, LLMError, ValidationError }
-import org.llm4s.llmconnect.model.Completion
 import org.llm4s.types.Result
 
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -21,8 +20,8 @@ import scala.util.{ Failure, Success, Try }
  * `CancelledError`, restoring the interrupt flag at once, which each enclosing wrapper sees as its
  * `next`'s result. The innermost function is not guarded; its caller guards it.
  */
-final class MiddlewareStack private (val ordered: Vector[AgentMiddleware]):
-  import MiddlewareStack.ToolChainResult
+final private[agent] class MiddlewareStack private (val ordered: Vector[AgentMiddleware]):
+  import MiddlewareStack.{ Hooked, ToolChainResult, WriteCheck }
 
   /** Every middleware's contributed tools, in stack order. */
   val tools: Vector[AgentTool[?]] = ordered.flatMap(_.tools)
@@ -30,34 +29,79 @@ final class MiddlewareStack private (val ordered: Vector[AgentMiddleware]):
   /** The union of every middleware's `writes`. */
   val writes: Set[StateKey[?, ?]] = ordered.flatMap(_.writes).toSet
 
-  /** Runs each `beforeAgent` in stack order, threading the input; the first `Left` stops. */
-  private[graph] def beforeAgent(input: String, context: RunContext): Result[String] =
-    ordered.foldLeft[Result[String]](Right(input))((acc, m) =>
-      acc.flatMap(value => guarded(m)(m.beforeAgent(value, context)))
+  /**
+   * Runs each `admit` in stack order, threading the query; the first `Left` stops. A question is refused, naming the
+   * middleware that asked it: admission cannot suspend the turn (#2854).
+   */
+  private[agent] def admit(query: String, context: AdmissionContext): Result[String] =
+    ordered.foldLeft[Result[String]](Right(query))((acc, m) =>
+      acc.flatMap(text =>
+        guarded(m)(m.admit(text, context)) match
+          case Left(_: MiddlewareAsked) =>
+            Left(
+              ValidationError(
+                "admit",
+                s"middleware '${m.id.value}' asked a question from admit, which cannot suspend the turn: ask from beforeAgent"
+              )
+            )
+          case other => other
+      )
     )
 
-  /** Runs each `afterAgent` in reverse stack order, threading the answer; the first `Left` stops. */
-  private[graph] def afterAgent(answer: String, context: RunContext): Result[String] =
-    ordered.reverse.foldLeft[Result[String]](Right(answer))((acc, m) =>
-      acc.flatMap(value => guarded(m)(m.afterAgent(value, context)))
+  /**
+   * Runs each `beforeAgent` in stack order, threading the input; the first `Left` stops. Each middleware's
+   * update is kept with its id, in the order the hooks ran, and checked by `check` as its hook returns: an
+   * undeclared write stops the fold too, and is in `check` whatever the caller makes of the `Left`.
+   */
+  private[graph] def beforeAgent(input: String, context: ModelContext, check: WriteCheck): Result[Hooked] =
+    boundary(ordered, input, check)((m, text) => m.beforeAgent(text, context))
+
+  /** Runs each `afterAgent` in reverse stack order, threading the answer, as [[beforeAgent]] does. */
+  private[graph] def afterAgent(answer: String, context: ModelContext, check: WriteCheck): Result[Hooked] =
+    boundary(ordered.reverse, answer, check)((m, text) => m.afterAgent(text, context))
+
+  private def boundary(in: Vector[AgentMiddleware], text: String, check: WriteCheck)(
+    hook: (AgentMiddleware, String) => Result[BoundaryResult]
+  ): Result[Hooked] =
+    in.foldLeft[Result[Hooked]](Right(Hooked(text, Vector.empty)))((acc, m) =>
+      acc.flatMap(done =>
+        guarded(m)(hook(m, done.text)).flatMap { r =>
+          if check(m, r.update) then Right(Hooked(r.text, done.updates :+ (m.id -> r.update)))
+          else Left(check.failure.getOrElse(ValidationError("middleware update", "undeclared write")))
+        }
+      )
     )
 
-  /** Runs the model call through every `wrapModelCall`, the first outermost, with `innermost` at the centre. */
-  private[graph] def wrapModelCall(request: ModelRequest, context: RunContext)(
-    innermost: ModelRequest => Result[Completion]
-  ): Result[Completion] =
+  /** Every middleware's prompt sections, in stack order, each with the id of the middleware that gave it. */
+  private[graph] def promptSections(context: ModelContext): Result[Vector[(MiddlewareId, PromptSection)]] =
+    ordered.foldLeft[Result[Vector[(MiddlewareId, PromptSection)]]](Right(Vector.empty))((acc, m) =>
+      acc.flatMap(done => guarded(m)(m.promptSections(context)).map(found => done ++ found.map(m.id -> _)))
+    )
+
+  /**
+   * Runs the model call through every `wrapModelCall`, the first outermost, with `innermost` at the centre. The
+   * update parts a wrapper adds are attributed to it as it returns, and `check` checks them against its own
+   * `writes` then - so an undeclared write is found also in a response an outer wrapper discards, or turns into a
+   * `Left` or a question.
+   */
+  private[graph] def wrapModelCall(request: ModelRequest, context: ModelContext, check: WriteCheck)(
+    innermost: ModelRequest => Result[ModelResponse]
+  ): Result[ModelResponse] =
     val chain = ordered.foldRight(innermost) { (m, next) => (req: ModelRequest) =>
-      guarded(m)(m.wrapModelCall(req, context)(next))
+      guarded(m)(m.wrapModelCall(req, context)(next)).map { r =>
+        r.parts.collect { case (None, u) => u }.foreach(check(m, _))
+        r.claimedBy(m.id)
+      }
     }
     chain(request)
 
   /**
    * Runs the tool call through every `wrapToolCall`, the first outermost, with `innermost` at the
-   * centre, and says who raised a resulting `NeedsApproval`.
+   * centre, and says who raised a resulting `NeedsApproval` or `Ask`.
    *
-   * A layer raised it when its own result is `NeedsApproval` and none of the results its `next`
+   * A layer raised it when its own result is `NeedsApproval` or `Ask` and none of the results its `next`
    * returned - however often it was called - is that same value (by reference); otherwise that inner
-   * result's attribution stands, and the innermost function's own `NeedsApproval` is attributed to the tool.
+   * result's attribution stands, and the innermost function's own is attributed to the tool.
    */
   private[graph] def wrapToolCall(request: ToolCallRequest, context: ToolContext)(
     innermost: () => ToolOutcome
@@ -73,8 +117,8 @@ final class MiddlewareStack private (val ordered: Vector[AgentMiddleware]):
           inner.add(result)
           result.outcome
         guardedTool(m)(m.wrapToolCall(request, context)(next)) match
-          case asked: ToolOutcome.NeedsApproval =>
-            inner.asScala.find(_.outcome.eq(asked)).getOrElse(ToolChainResult(asked, Some(m.id)))
+          case raised @ (_: ToolOutcome.NeedsApproval | _: ToolOutcome.Ask[?]) =>
+            inner.asScala.find(_.outcome.eq(raised)).getOrElse(ToolChainResult(raised, Some(m.id)))
           case other => ToolChainResult(other, None)
     layer(0)
 
@@ -105,9 +149,34 @@ final class MiddlewareStack private (val ordered: Vector[AgentMiddleware]):
           case None => GraphError.MiddlewareFailed(m.id.value, thrown)
         ToolOutcome.Fatal(error)
 
-object MiddlewareStack:
+private[agent] object MiddlewareStack:
 
-  /** What a tool call's chain returned; `raisedBy` is set when `outcome` is `NeedsApproval`: `None` = the tool, `Some(id)` = that middleware. */
+  /** What a boundary hook's stack returned: the threaded text, and each middleware's update in the order the hooks ran. */
+  final private[graph] case class Hooked(text: String, updates: Vector[(MiddlewareId, StateUpdate)]):
+    def update: StateUpdate = updates.foldLeft(StateUpdate.empty)((acc, u) => acc.combine(u._2))
+
+  /**
+   * The undeclared writes a step's hooks returned, recorded as each hook returns - whatever the step's outcome, so
+   * neither a later hook's `Left` or question nor a wrapper that discards a response hides one. Thread-safe.
+   */
+  final private[graph] class WriteCheck:
+    private val problems = new ConcurrentLinkedQueue[String]()
+
+    /** Whether `update` touches only `m`'s `writes`; records each key it does not declare. */
+    def apply(m: AgentMiddleware, update: StateUpdate): Boolean =
+      val undeclared =
+        update.operations.map(_.key.id).filterNot(k => m.writes.exists(_.id == k)).distinct
+      undeclared.foreach(k =>
+        problems.add(s"middleware '${m.id.value}' updated '${k.value}', which it does not declare"): Unit
+      )
+      undeclared.isEmpty
+
+    /** Every undeclared write recorded, as one `ValidationError`; `None` when there was none. */
+    def failure: Option[ValidationError] =
+      val found = problems.asScala.toList.distinct
+      Option.when(found.nonEmpty)(ValidationError("middleware update", found))
+
+  /** What a tool call's chain returned; for a `NeedsApproval` or an `Ask`, `raisedBy` says who: `None` = the tool, `Some(id)` = that middleware. */
   final private[graph] case class ToolChainResult(outcome: ToolOutcome, raisedBy: Option[MiddlewareId])
 
   /** No middleware: every chain is its innermost function. */
@@ -129,14 +198,16 @@ object MiddlewareStack:
 
   /**
    * Orders `middleware` topologically by `runsBefore` / `runsAfter` (`a.runsBefore(b)` and
-   * `b.runsAfter(a)` are the same edge, `a` outside `b`), breaking ties by registration order.
-   * One `ValidationError` lists every invalid id, duplicate id, constraint naming an id that is not
-   * registered, cycle, and tool name contributed twice by one middleware or by more than one.
+   * `b.runsAfter(a)` are the same edge, `a` outside `b`), breaking ties by registration order. A constraint names
+   * the other by id or by type ([[MiddlewareRef]]); an optional one that names nothing registered is ignored.
+   * One `ValidationError` lists every invalid id, duplicate id, required constraint naming a middleware that is not
+   * registered, cycle, and tool name contributed twice by one middleware or by more than one; when there is none, the
+   * order is checked against every middleware's [[AgentMiddleware.placement]], and one `ValidationError` lists each
+   * middleware that runs inside one it must run outside.
    */
   def of(middleware: AgentMiddleware*): Result[MiddlewareStack] =
     val all   = middleware.toVector
     val nodes = all.map(_.id).distinct
-    val known = nodes.toSet
 
     val invalid = nodes
       .filterNot(id => IdPattern.matches(id.value))
@@ -144,20 +215,31 @@ object MiddlewareStack:
 
     val duplicates = nodes
       .filter(id => all.count(_.id == id) > 1)
-      .map(id => s"duplicate middleware id '${id.value}'")
+      .map { id =>
+        // an id the agent uses itself: the clash is with a middleware the user never registered
+        val why =
+          MiddlewareId.reserved.get(id).fold("")(p => s": the id is reserved for $p, which the agent installs itself")
+        s"duplicate middleware id '${id.value}'$why"
+      }
 
+    // the middleware a reference of `m` names: by id, the one with it; by type, every other one of the type
+    def named(m: AgentMiddleware, ref: MiddlewareRef): Vector[MiddlewareId] =
+      all.filter(other => ref.matches(other) && !(ref.byType && (other eq m))).map(_.id).distinct
+
+    // a required reference that names nothing fails closed; an optional one (`ifPresent`) is then ignored
     val unknown = all.flatMap { m =>
-      def check(kind: String, ids: Set[MiddlewareId]): Vector[String] =
-        ids.toVector
-          .filterNot(known.contains)
-          .map(_.value)
+      def check(kind: String, refs: Set[MiddlewareRef]): Vector[String] =
+        refs.toVector
+          .filter(ref => !ref.optional && named(m, ref).isEmpty)
+          .map(_.missing)
           .sorted
-          .map(u => s"middleware '${m.id.value}': $kind names unknown middleware '$u'")
+          .map(missing => s"middleware '${m.id.value}': $kind names $missing")
       check("runsAfter", m.runsAfter) ++ check("runsBefore", m.runsBefore)
     }.distinct
 
     val edges: Set[(MiddlewareId, MiddlewareId)] = all.flatMap { m =>
-      m.runsBefore.filter(known.contains).map(m.id -> _) ++ m.runsAfter.filter(known.contains).map(_ -> m.id)
+      m.runsBefore.toVector.flatMap(named(m, _)).map(m.id -> _) ++
+        m.runsAfter.toVector.flatMap(named(m, _)).map(_ -> m.id)
     }.toSet
     val successors: Map[MiddlewareId, Vector[MiddlewareId]] =
       nodes.map(n => n -> nodes.filter(s => edges.contains(n -> s))).toMap
@@ -190,8 +272,23 @@ object MiddlewareStack:
     val problems = (invalid ++ duplicates ++ unknown ++ cycles ++ clashes).toList
     if problems.nonEmpty then Left(ValidationError("middleware stack", problems))
     else
-      val byId = all.map(m => m.id -> m).toMap
-      Right(new MiddlewareStack(order.map(byId)))
+      val byId    = all.map(m => m.id -> m).toMap
+      val ordered = order.map(byId)
+      misplaced(ordered).toList match
+        case Nil       => Right(new MiddlewareStack(ordered))
+        case misplaced => Left(ValidationError("middleware stack", misplaced))
+
+  /**
+   * Every pair of `ordered` (outermost first) where a middleware's [[AgentMiddleware.placement]] requires it to run
+   * outside another that runs outside it, described with the fix.
+   */
+  private def misplaced(ordered: Vector[AgentMiddleware]): Vector[String] =
+    for
+      (inner, at) <- ordered.zipWithIndex
+      outer       <- ordered.take(at)
+      required    <- inner.placement(outer).toVector
+    yield s"middleware '${inner.id.value}' must run outside '${outer.id.value}' (${required.reason}), but runs " +
+      s"inside it: register '${inner.id.value}' before '${outer.id.value}'"
 
   /**
    * One cycle per strongly connected component of `blocked` that has one, starting and ending at

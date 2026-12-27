@@ -27,15 +27,16 @@ package org.llm4s.toolapi.builtin
  * import org.llm4s.toolapi.builtin.filesystem._
  * import org.llm4s.toolapi.ToolRegistry
  *
- * // Read-only tools with default config (blocked: /etc, /var, /sys, /proc, /dev)
+ * // Read-only tools with default config (blocked: FileConfig.DefaultBlockedPaths)
  * for {
  *   readFile <- ReadFileTool.toolSafe
  *   listDir  <- ListDirectoryTool.toolSafe
  *   fileInfo <- FileInfoTool.toolSafe
- * } yield new ToolRegistry(Seq(readFile, listDir, fileInfo))
+ *   registry <- ToolRegistry.of(Seq(readFile, listDir, fileInfo))
+ * } yield registry
  *
  * // Or use the convenience val
- * readOnlyToolsSafe.map(tools => new ToolRegistry(tools))
+ * readOnlyToolsSafe.flatMap(ToolRegistry.of)
  *
  * // Tools with custom restrictions
  * val config = FileConfig(
@@ -46,7 +47,8 @@ package org.llm4s.toolapi.builtin
  * for {
  *   readFile <- ReadFileTool.createSafe(config)
  *   listDir  <- ListDirectoryTool.createSafe(config)
- * } yield new ToolRegistry(Seq(readFile, listDir))
+ *   registry <- ToolRegistry.of(Seq(readFile, listDir))
+ * } yield registry
  *
  * // Write tool with explicit allowlist
  * val writeConfig = WriteConfig(
@@ -56,16 +58,24 @@ package org.llm4s.toolapi.builtin
  *
  * for {
  *   writeTool <- WriteFileTool.createSafe(writeConfig)
- * } yield new ToolRegistry(Seq(writeTool))
+ *   registry <- ToolRegistry.of(Seq(writeTool))
+ * } yield registry
  * }}}
  */
 package object filesystem {
 
   /**
+   * Why `e` failed, for a tool's error message: the exception's class and its message, so a failure whose message is
+   * only a path (`NoSuchFileException: /x`) still says what went wrong (#3056).
+   */
+  private[filesystem] def reason(e: Throwable): String =
+    Option(e.getMessage).filter(_.nonEmpty).fold(e.getClass.getSimpleName)(m => s"${e.getClass.getSimpleName}: $m")
+
+  /**
    * All file system tools with default configuration (read-only, excludes write),
    * returning a Result for safe error handling.
    */
-  val readOnlyToolsSafe: org.llm4s.types.Result[Seq[org.llm4s.toolapi.ToolFunction[_, _]]] = for {
+  val readOnlyToolsSafe: org.llm4s.types.Result[Seq[org.llm4s.toolapi.ToolFunction[_]]] = for {
     readFile <- ReadFileTool.toolSafe
     listDir  <- ListDirectoryTool.toolSafe
     fileInfo <- FileInfoTool.toolSafe

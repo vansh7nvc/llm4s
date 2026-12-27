@@ -1,6 +1,6 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.*
+import org.llm4s.types.ProviderModelTypes.*
 import org.llm4s.http.{ HttpResponse, Llm4sHttpClient, MockHttpClient }
 import org.llm4s.llmconnect.spi.ProviderRegistry
 import org.llm4s.types.ProviderModelTypes.ModelName
@@ -72,6 +72,14 @@ class OllamaModelListerSpec extends AnyFunSuite with Matchers:
         fail(s"Expected discovered Ollama models, got error: ${err.message}")
   }
 
+  test("Ollama lister drops a trailing slash from the base URL (#3647)") {
+    val config   = namedConfig(ProviderId("ollama"), "llama3.1", baseUrl = Some("http://localhost:11434/"))
+    val mockHttp = MockHttpClient(HttpResponse(200, """{"models":[]}""", Map.empty))
+
+    OllamaModelLister.listModels(config, mockHttp) shouldBe Right(Nil)
+    mockHttp.lastUrl shouldBe Some("http://localhost:11434/api/tags")
+  }
+
   test("Ollama lister fails clearly for unsupported providers") {
     val config = namedConfig(
       ProviderId("openai"),
@@ -91,11 +99,26 @@ class OllamaModelListerSpec extends AnyFunSuite with Matchers:
   }
 
   test("the registered Ollama provider exposes its model lister") {
-    val result = ProviderRegistry.default.get(ProviderId("ollama"))
+    val result = ProviderRegistry.default.resolve(ProviderId("ollama"))
 
     result match
       case Right(descriptor) =>
         descriptor.modelLister shouldBe Some(OllamaModelLister)
       case Left(err) =>
         fail(s"Expected the Ollama provider to be registered, got error: ${err.message}")
+  }
+
+  test("Ollama lister keeps a failed listing's request id and Retry-After on its ServiceError (#2266)") {
+    val config = namedConfig(ProviderId("ollama"), "llama3.1", baseUrl = Some("http://localhost:11434"))
+    val response = HttpResponse(
+      503,
+      """{"error":"overloaded"}""",
+      Map("x-request-id" -> Seq("req-2266"), "retry-after" -> Seq("12"))
+    )
+    OllamaModelLister.listModels(config, MockHttpClient(response)) match
+      case Left(err: org.llm4s.error.ServiceError) =>
+        err.status shouldBe 503
+        err.requestId shouldBe Some("req-2266")
+        err.retryAfter shouldBe Some(scala.concurrent.duration.DurationInt(12).seconds)
+      case other => fail(s"Expected a ServiceError, got $other")
   }

@@ -1,5 +1,6 @@
 package org.llm4s.agent
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.agent.AgentFixture._
 import org.llm4s.agent.graph.{ InterruptId, RunConfig, RunStatus, ThreadId }
 import org.llm4s.agent.graph.middleware.ApprovalMiddleware
@@ -18,17 +19,17 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
   final case class Echoed(text: String) derives ReadWriter
 
   /** A tool that echoes its `text` argument, as `{"text": ...}`. */
-  private def echoTool(name: String = "echo"): ToolFunction[Map[String, Any], Echoed] =
-    ToolBuilder[Map[String, Any], Echoed](
+  private def echoTool(name: String = "echo"): ToolFunction[Echoed] =
+    ToolBuilder[Echoed](
       name,
       "Echoes its text",
       Schema.`object`[Map[String, Any]]("Echo parameters").withRequiredField("text", Schema.string("Text to echo"))
     ).withHandler(extractor => extractor.getString("text").map(Echoed(_)))
-      .buildSafe()
+      .build()
       .fold(e => fail(s"tool did not build: $e"), identity)
 
   private def toolCalls(calls: (String, String, ujson.Value)*): Completion = {
-    val message = AssistantMessage(None, calls.map((id, name, args) => ToolCall(id, name, args)))
+    val message = AssistantMessage(None, calls.map((id, name, args) => ToolCall(ToolCallId(id), name, args)))
     CompletionFixture.withMessage(message)
   }
 
@@ -46,7 +47,7 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
       toolCalls(("c1", "echo", ujson.Obj("text" -> "one")), ("c2", "echo", ujson.Obj("text" -> "two"))),
       CompletionFixture.simple("both echoed")
     )
-    val agent  = built(Agent.builder("assistant", client).withTools(new ToolRegistry(Seq(echoTool()))))
+    val agent  = built(Agent.builder("assistant", client).withTools(ToolRegistry.of(Seq(echoTool())).toOption.get))
     val result = agent.run("echo twice").value
 
     result.answer shouldBe Some("both echoed")
@@ -62,14 +63,14 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
     val agent = built(
       Agent
         .builder("assistant", client)
-        .withTools(new ToolRegistry(Seq(echoTool())))
+        .withTools(ToolRegistry.of(Seq(echoTool())).toOption.get)
         .withCompletionOptions(CompletionOptions().withTemperature(0.2).withMaxTokens(77))
     )
     agent.run("q").value
 
     val options = client.calls.head._2
     options.tools.map(_.name) shouldBe Seq("echo")
-    options.temperature shouldBe 0.2
+    options.temperature shouldBe Some(0.2)
     options.maxTokens shouldBe Some(77)
   }
 
@@ -79,7 +80,7 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
       CompletionFixture.simple("done")
     )
     val tools  = ToolSet.of(AgentTool.fromToolFunction(echoTool())).fold(e => fail(e.message), identity)
-    val result = built(Agent.builder("assistant", client).withTools(tools)).run("q").value
+    val result = built(Agent.builder("assistant", client).withToolSet(tools)).run("q").value
 
     result.messages.collect { case t: ToolMessage => t.content }.head should include("set")
   }
@@ -89,7 +90,7 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
       toolCalls(("c1", "echo", ujson.Obj("wrong" -> "argument"))),
       CompletionFixture.simple("handled")
     )
-    val result = built(Agent.builder("assistant", client).withTools(new ToolRegistry(Seq(echoTool()))))
+    val result = built(Agent.builder("assistant", client).withTools(ToolRegistry.of(Seq(echoTool())).toOption.get))
       .run("q")
       .value
 
@@ -103,14 +104,14 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
       toolCalls(("c2", "echo", ujson.Obj("text" -> "b"))),
       CompletionFixture.withUsage("done", prompt = 100, completion = 7)
     )
-    val result = built(Agent.builder("assistant", client).withTools(new ToolRegistry(Seq(echoTool()))))
+    val result = built(Agent.builder("assistant", client).withTools(ToolRegistry.of(Seq(echoTool())).toOption.get))
       .run("q")
       .value
 
     result.usage.requestCount shouldBe 3
     result.usage.inputTokens shouldBe (10 + 10 + 100)
     result.usage.outputTokens shouldBe (20 + 20 + 7)
-    result.usage.byModel.keySet shouldBe Set("test-model")
+    result.usage.byModel.keySet shouldBe Set(ModelName("test-model"))
   }
 
   it should "send the system prompt first on every call, and never store it" in {
@@ -122,7 +123,7 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
       Agent
         .builder("assistant", client)
         .withSystemPrompt("You are terse.")
-        .withTools(new ToolRegistry(Seq(echoTool())))
+        .withTools(ToolRegistry.of(Seq(echoTool())).toOption.get)
     )
     val result = agent.run("q").value
 
@@ -192,15 +193,15 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
     val agent = built(
       Agent
         .builder("assistant", client)
-        .withTools(new ToolRegistry(Seq(echoTool())))
+        .withTools(ToolRegistry.of(Seq(echoTool())).toOption.get)
         .withMiddleware(new ApprovalMiddleware(_ => Some("every call is reviewed")))
     )
     val parked = agent.run("q").value
 
     val approvals = parked.status match {
-      case AgentStatus.Suspended(approvals, questions) =>
-        questions shouldBe empty
-        approvals
+      case AgentStatus.Suspended(suspension) =>
+        suspension.questions shouldBe empty
+        suspension.approvals
       case other => fail(s"expected Suspended, got $other")
     }
     approvals.map(_._2.call.id) shouldBe Vector("c1")
@@ -224,9 +225,16 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
   }
 
   "AgentBuilder.build" should "refuse two tools with one name" in {
+    // ToolRegistry.of refuses the pair itself (#2816); a registry of another kind may still hold one
+    ToolRegistry.of(Seq(echoTool(), echoTool())).left.map(_.message).left.toOption.get should include("echo")
+    val twice = new ToolRegistry {
+      def tools: Seq[org.llm4s.toolapi.ToolFunction[?]] = Seq(echoTool(), echoTool())
+      def execute(request: org.llm4s.toolapi.ToolCallRequest): Either[org.llm4s.toolapi.ToolCallError, ujson.Value] =
+        Left(org.llm4s.toolapi.ToolCallError.UnknownFunction(request.functionName))
+    }
     val error = Agent
       .builder("assistant", ScriptedLLMClient.of())
-      .withTools(new ToolRegistry(Seq(echoTool(), echoTool())))
+      .withTools(twice)
       .build()
       .fold(identity, _ => fail("expected a refusal"))
 
@@ -301,7 +309,7 @@ class AgentRunSpec extends AnyFlatSpec with Matchers {
     version(Agent.builder("assistant", a)) should not be version(Agent.builder("assistant", a).withSystemPrompt("p"))
     version(Agent.builder("assistant", a)) should not be version(Agent.builder("assistant", a).withMaxSteps(3))
     version(Agent.builder("assistant", a)) should not be version(
-      Agent.builder("assistant", a).withTools(new ToolRegistry(Seq(echoTool())))
+      Agent.builder("assistant", a).withTools(ToolRegistry.of(Seq(echoTool())).toOption.get)
     )
     version(Agent.builder("assistant", a)).matches("[0-9a-f]{64}") shouldBe true
     built(Agent.builder("assistant", a)).loop.graph.id shouldBe "assistant"

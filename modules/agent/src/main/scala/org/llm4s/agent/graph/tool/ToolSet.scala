@@ -1,7 +1,8 @@
 package org.llm4s.agent.graph.tool
 
+import org.llm4s.annotation.Experimental
 import org.llm4s.error.ValidationError
-import org.llm4s.toolapi.ToolFunction
+import org.llm4s.toolapi.{ ToolFunction, ToolHandlerError }
 import org.llm4s.types.Result
 
 /**
@@ -9,10 +10,23 @@ import org.llm4s.types.Result
  * only through [[ToolSet.of]], so every name is valid and unique, every argument schema is an
  * object, and every schema keyword is one the validator checks.
  */
-final class ToolSet private (val tools: Vector[AgentTool[?]], val validator: ToolArgumentValidator):
+@Experimental
+final class ToolSet private (
+  val tools: Vector[AgentTool[?]],
+  val validator: ToolArgumentValidator,
+  /** Tools checked by another validator than [[validator]], by name: a subagent's granted tools (design 4.45). */
+  private[agent] val byTool: Map[String, ToolArgumentValidator] = Map.empty
+):
   private val byName: Map[String, AgentTool[?]] = tools.map(t => t.spec.name -> t).toMap
 
+  /** The validator that checks the arguments of tool `name`. */
+  private[agent] def validatorOf(name: String): ToolArgumentValidator = byTool.getOrElse(name, validator)
+
   def get(name: String): Option[AgentTool[?]] = byName.get(name)
+
+  /** This set with a run's client tools after its own; the run's admission has checked them (RFC 0017). */
+  private[agent] def offering(more: ClientTools): ToolSet =
+    if more.isEmpty then this else new ToolSet(tools ++ more.tools, validator, byTool)
 
   /**
    * The tool definitions in OpenAI's strict format, in order, for callers that send definitions
@@ -26,19 +40,20 @@ final class ToolSet private (val tools: Vector[AgentTool[?]], val validator: Too
    * spec's name, description and schema whose handler refuses to run, since `ToolLoop` executes
    * agent tools itself.
    */
-  def toolFunctions: Seq[ToolFunction[?, ?]] = tools.map(ToolSet.toolFunction)
+  def toolFunctions: Seq[ToolFunction[?]] = tools.map(ToolSet.toolFunction)
 
+@Experimental
 object ToolSet:
-  private def toolFunction(tool: AgentTool[?]): ToolFunction[?, ?] = tool match
+  private def toolFunction(tool: AgentTool[?]): ToolFunction[?] = tool match
     case adapted: AgentTool.FromToolFunction => adapted.function
     case other                               => standIn(other.spec)
 
-  private def standIn[A](spec: AgentToolSpec[A]): ToolFunction[A, ujson.Value] =
-    ToolFunction[A, ujson.Value](
+  private def standIn[A](spec: AgentToolSpec[A]): ToolFunction[ujson.Value] =
+    ToolFunction[ujson.Value](
       spec.name,
       spec.description,
       spec.schema,
-      _ => Left(s"Tool '${spec.name}' is executed by ToolLoop, not directly")
+      _ => Left(ToolHandlerError.failed(s"Tool '${spec.name}' is executed by ToolLoop, not directly"))
     )
 
   val empty: ToolSet = new ToolSet(Vector.empty, ToolArgumentValidator.default)
@@ -52,7 +67,14 @@ object ToolSet:
    * every tool's parameters as an object), or a keyword in a tool's
    * [[AgentToolSpec.argumentSchema]] that `validator` does not support.
    */
-  def of(validator: ToolArgumentValidator, tools: AgentTool[?]*): Result[ToolSet] =
+  def of(validator: ToolArgumentValidator, tools: AgentTool[?]*): Result[ToolSet] = of(validator, Map.empty, tools*)
+
+  /** [[of]], with the tools `byTool` names checked by their own validator rather than `validator` (design 4.45). */
+  private[agent] def of(
+    validator: ToolArgumentValidator,
+    byTool: Map[String, ToolArgumentValidator],
+    tools: AgentTool[?]*
+  ): Result[ToolSet] =
     val all   = tools.toVector
     val names = all.map(_.spec.name)
     val invalid = names.distinct.collect {
@@ -66,10 +88,12 @@ object ToolSet:
         s"tool '${t.spec.name}': argument schema must be an object (type: object)"
     }
     val unsupported = all.flatMap { t =>
-      validator
+      byTool
+        .getOrElse(t.spec.name, validator)
         .unsupported(t.spec.argumentSchema)
         .map(path => s"tool '${t.spec.name}': unsupported schema keyword at $path")
     }
     invalid ++ duplicates ++ notObject ++ unsupported match
-      case Vector() => Right(new ToolSet(all, validator))
+      // kept whole: the loop adds the middleware's tools to the set later, a granted middleware's among them
+      case Vector() => Right(new ToolSet(all, validator, byTool))
       case problems => Left(ValidationError("tool set", problems.toList))

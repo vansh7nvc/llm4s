@@ -1,5 +1,7 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.graph.GraphTestSupport.*
 import org.llm4s.types.Result
 import org.scalatest.EitherValues
@@ -17,21 +19,49 @@ import scala.jdk.CollectionConverters.*
  * subscribed before the run's claim - sees them, less the live events sent before it joined, while
  * the store's reads race commits and live events (#1731).
  */
-class SubscriptionOrderStressSpec extends AnyFlatSpec with Matchers with EitherValues {
+class SubscriptionOrderStressSpec extends AnyFlatSpec with TestTimeLimit with Matchers with EitherValues {
   given ExecutionContext = ExecutionContext.global
 
   /** Reads the log when called and returns it after a random pause, so a read races commits. */
   final private class JitteryStore extends Checkpointer {
-    val underlying                                 = InMemoryCheckpointer()
-    def commit(threadId: ThreadId, commit: Commit) = underlying.commit(threadId, commit)
-    def latest(threadId: ThreadId)                 = underlying.latest(threadId)
+    val underlying                                                             = InMemoryCheckpointer()
+    def commit(threadId: ThreadId, commit: Commit)                             = underlying.commit(threadId, commit)
+    def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+    def renew(
+      threadId: ThreadId,
+      token: org.llm4s.agent.graph.FencingToken,
+      ttl: scala.concurrent.duration.FiniteDuration
+    ) =
+      underlying.renew(threadId, token, ttl)
+    def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+    def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+    def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
     def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int): Result[Vector[EventRecord]] = {
       val page = underlying.eventsAfter(threadId, afterSeq, limit)
       if ThreadLocalRandom.current().nextInt(4) > 0 then Thread.sleep(0, ThreadLocalRandom.current().nextInt(800000))
       page
     }
     def compactEvents(threadId: ThreadId, beforeSeq: Long) = underlying.compactEvents(threadId, beforeSeq)
-    def deleteThread(threadId: ThreadId)                   = underlying.deleteThread(threadId)
+    def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+      underlying.deleteThread(threadId, token, fence)
+    def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+    def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+    def incompleteThreads(
+      tenantId: Option[org.llm4s.agent.graph.TenantId],
+      after: Option[org.llm4s.agent.graph.ThreadCursor],
+      limit: Int
+    ) = underlying.incompleteThreads(tenantId, after, limit)
+    def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+      underlying.latestOfRuns(threadId, runIds)
+    def sweep(
+      policy: org.llm4s.agent.graph.SweepPolicy,
+      after: Option[org.llm4s.agent.graph.ThreadId],
+      guard: org.llm4s.agent.graph.SweepGuard
+    ) =
+      underlying.sweep(policy, after, guard)
+    def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+    def checkpoint(threadId: ThreadId, checkpointId: String)            = underlying.checkpoint(threadId, checkpointId)
+    def prune(threadId: ThreadId, policy: RetentionPolicy)              = underlying.prune(threadId, policy)
   }
 
   /** `steps` nodes in a line, each sending `live` progress events and then one custom event. */
@@ -59,7 +89,7 @@ class SubscriptionOrderStressSpec extends AnyFlatSpec with Matchers with EitherV
 
   private def key(e: StreamEvent): String = e match {
     case StreamEvent.Durable(r) => s"d${r.seq}"
-    case l: StreamEvent.Live    => s"l${l.runId}:${l.payload}"
+    case StreamEvent.Live(l)    => s"l${l.runId}:${l.payload}"
     case other                  => other.toString
   }
 

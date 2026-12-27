@@ -9,11 +9,19 @@ import org.llm4s.toolapi.builtin.search.{ ExaSearchTool, ExaSearchConfig }
 import org.llm4s.agent.Agent
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.samples.util.AgentResults
-import org.llm4s.types.TryOps
+import org.llm4s.syntax.toResult
 import org.slf4j.LoggerFactory
 import pureconfig.ConfigSource
 import scala.util.Try
 
+/**
+ * Checks the claims in a text against Exa web search results, using the configured model to extract the claims and
+ * judge each one against what the search found.
+ *
+ * The text is `llm4s.samples.cookbook.hallucinationDetector.text` in the samples' `application.conf`.
+ *
+ * @needs api-key `EXA_API_KEY` for Exa search, and a configured provider
+ */
 object HallucinationDetector {
   private val logger = LoggerFactory.getLogger(getClass)
 
@@ -66,13 +74,11 @@ object HallucinationDetector {
           )
         )
 
-        exaToolResult match {
+        exaToolResult.flatMap(tool => ToolRegistry.of(List(tool))) match {
           case Left(error) =>
             logger.error("Failed to create Exa search tool: {}", error.formatted)
 
-          case Right(exaSearchTool) =>
-            val registry = new ToolRegistry(List(exaSearchTool))
-
+          case Right(registry) =>
             // Use the typed config loaded at the edge
             val text = detectorConfig.text
 

@@ -1,5 +1,7 @@
 package org.llm4s.rag
 
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ModelName, ProviderId }
+import org.llm4s.security.Secret
 import org.llm4s.it.Tier
 import org.llm4s.it.tags.Ollama
 import org.llm4s.llmconnect.{ EmbeddingClient, LLMClient }
@@ -45,7 +47,7 @@ class RAGPipelineOllamaIntegrationSpec extends AnyFlatSpec with Matchers with Be
 
   private val pgUrl      = sys.env.get("PGVECTOR_TEST_URL")
   private val pgUser     = sys.env.getOrElse("PGVECTOR_USER", "postgres")
-  private val pgPassword = sys.env.getOrElse("PGVECTOR_PASSWORD", "postgres")
+  private val pgPassword = Secret(sys.env.getOrElse("PGVECTOR_PASSWORD", "postgres"))
 
   private val vectorTable  = "rag_pipeline_ollama_vectors"
   private val keywordTable = "rag_pipeline_ollama_keywords"
@@ -72,9 +74,14 @@ class RAGPipelineOllamaIntegrationSpec extends AnyFlatSpec with Matchers with Be
   private lazy val llmAvailable: Boolean        = ollamaServes(llmModel)
 
   private lazy val embeddingClient: EmbeddingClient =
-    new EmbeddingClient(
+    EmbeddingClient(
       OllamaEmbeddingProvider.fromConfig(
-        EmbeddingProviderConfig(baseUrl = ollamaBaseUrl, model = embeddingModel, apiKey = "not-required")
+        EmbeddingProviderConfig(
+          providerId = ProviderId("ollama"),
+          baseUrl = BaseUrl(ollamaBaseUrl),
+          model = ModelName(embeddingModel),
+          apiKey = Some(Secret("not-required"))
+        )
       )
     )
 
@@ -133,21 +140,24 @@ class RAGPipelineOllamaIntegrationSpec extends AnyFlatSpec with Matchers with Be
       delegate.complete(conversation, options)
     }
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
-    ): Result[Completion] = delegate.streamComplete(conversation, options, onChunk)
+    ): Result[Completion] = delegate.streamComplete(conversation, options)(onChunk)
 
-    override def getContextWindow(): Int     = delegate.getContextWindow()
-    override def getReserveCompletion(): Int = delegate.getReserveCompletion()
-    override def close(): Unit               = delegate.close()
+    override def contextWindow: Int     = delegate.contextWindow
+    override def reserveCompletion: Int = delegate.reserveCompletion
+    override def close(): Unit          = delegate.close()
   }
 
   private def newOllamaClient(): OllamaClient =
-    new OllamaClient(
-      OllamaConfig(model = llmModel, baseUrl = ollamaBaseUrl, contextWindow = 8192, reserveCompletion = 4096)
-    )
+    OllamaClient(
+      OllamaConfig(
+        model = ModelName(llmModel),
+        baseUrl = BaseUrl(ollamaBaseUrl),
+        contextWindow = 8192,
+        reserveCompletion = 4096
+      )
+    ).fold(e => fail(e.message), identity)
 
   private def buildInMemoryRag(): RAG = {
     val config = RAGConfig.default
@@ -202,7 +212,7 @@ class RAGPipelineOllamaIntegrationSpec extends AnyFlatSpec with Matchers with Be
   private def ownTablesPresent(): List[String] =
     pgUrl.toList.flatMap { url =>
       Try {
-        Using.resource(java.sql.DriverManager.getConnection(url, pgUser, pgPassword)) { conn =>
+        Using.resource(java.sql.DriverManager.getConnection(url, pgUser, pgPassword.reveal)) { conn =>
           List(vectorTable, keywordTable).filter { table =>
             Using.resource(conn.prepareStatement("SELECT to_regclass(?) IS NOT NULL")) { stmt =>
               stmt.setString(1, table)
@@ -226,7 +236,7 @@ class RAGPipelineOllamaIntegrationSpec extends AnyFlatSpec with Matchers with Be
   private def dropOwnTables(): Unit =
     pgUrl.foreach { url =>
       Try {
-        Using.resource(java.sql.DriverManager.getConnection(url, pgUser, pgPassword)) { conn =>
+        Using.resource(java.sql.DriverManager.getConnection(url, pgUser, pgPassword.reveal)) { conn =>
           Using.resource(conn.createStatement()) { stmt =>
             stmt.execute(s"DROP TABLE IF EXISTS $vectorTable")
             stmt.execute(s"DROP TABLE IF EXISTS $keywordTable")

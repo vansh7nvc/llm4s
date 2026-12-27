@@ -1,7 +1,10 @@
 ---
 layout: page
 title: Community
-nav_order: 8
+description: "Join the LLM4S community: Discord, GitHub issues and contributions, the starter kit, talks and Google Summer of Code."
+search_title: "LLM4S community: Discord, GitHub and contributing"
+nav_order: 10
+type: community
 ---
 
 # Community
@@ -33,7 +36,7 @@ Show your support and stay updated:
 
 ### Contribute
 
-We welcome contributions! **Please read the [Contributing Guide](/reference/contributing) before opening your first PR.** It covers project conventions, PR requirements, and what we expect from contributors.
+We welcome contributions! **Please read the [Contributing Guide](/contribute/contributing) before opening your first PR.** It covers project conventions, PR requirements, and what we expect from contributors.
 
 - **Report Bugs** - [Open an issue](https://github.com/llm4s/llm4s/issues/new)
 - **Suggest Features** - Share your ideas
@@ -41,7 +44,7 @@ We welcome contributions! **Please read the [Contributing Guide](/reference/cont
 - **Improve Docs** - Help others learn
 - **Share Examples** - Show how you use LLM4S
 
-[Contributing Guide →](/reference/contributing){: .btn .btn-primary }
+[Contributing Guide →](/contribute/contributing){: .btn .btn-primary }
 
 ### Issue Tracker
 
@@ -77,15 +80,17 @@ LLM4S has been presented at various conferences and meetups:
 
 ### Conference Talks
 
-- **Scala Days 2025** - [Slides](https://github.com/llm4s/llm4s/tree/main/docs/image_assets/scala-days-2025)
-- **London Scala User Group** - [Materials](https://github.com/llm4s/llm4s/tree/main/docs/image_assets/london-scala)
-- **Bay Area Scala Enthusiasts** - [Resources](https://github.com/llm4s/llm4s/tree/main/docs/image_assets/bay-area-scala)
+- **Scala Days 2025**, Lausanne - [Talk info](https://scaladays.org/editions/2025/talks/scala-meets-genai-build-the), [Recording](https://www.youtube.com/watch?v=5od95FbNjiI)
+- **London Scala User Group**, August 2025 - [Meetup event](https://www.meetup.com/london-scala/events/308564399/)
+- **Bay Area Scala**, February 2025 - [Event info](https://lu.ma/5fz2y9or), [Recording](https://www.youtube.com/watch?v=SXybj2P3_DE&t=779s)
+
+Every talk, with its slides, recordings and write-ups, is listed in the [talks archive](https://github.com/llm4s/llm4s#talks--presentations-archive); photos and banners are in [`docs/image_assets/talks`](https://github.com/llm4s/llm4s/tree/main/docs/image_assets/talks).
 
 ### Google Summer of Code
 
 LLM4S participated in Google Summer of Code 2025:
 
-- [GSoC Materials](https://github.com/llm4s/llm4s/tree/main/docs/image_assets/google-summer-of-code-2025)
+- [GSoC Materials](https://github.com/llm4s/llm4s/tree/main/docs/image_assets/gsoc_assets/gsoc_2025)
 - Project presentations and outcomes
 
 [View all talks →](https://github.com/llm4s/llm4s/tree/main/docs/image_assets)
@@ -136,11 +141,45 @@ _(Community projects will be featured here)_
 
 ### Success Stories
 
-Using LLM4S in production? We'd love to hear about it! Share your story in Discord.
+#### Scala Teams: an adopter that builds LLM4S too
+
+[Scala Teams](https://scalateams.com) uses LLM4S as the multi-provider LLM layer of **Spec Manager**, its AI
+spec-authoring and code-generation tool, on `llm4s-core` and `llm4s-anthropic` (since November 2026). It is the first
+organisation in [ADOPTERS.md](https://github.com/llm4s/llm4s/blob/main/ADOPTERS.md).
+
+Its team also builds LLM4S itself:
+
+- **[Gordon Cooke](https://www.linkedin.com/in/gordoncooke/)** ([@jwgcooke](https://github.com/jwgcooke)), founder
+  of Scala Teams, proposed the provider-neutral cost controls of [#2115](https://github.com/llm4s/llm4s/issues/2115)
+  and wrote [RFC 0008: Generation controls and reported adjustments](../rfcs/0008-generation-controls)
+  ([#2445](https://github.com/llm4s/llm4s/pull/2445)), accepted for 1.0. He also fixed streamed Anthropic usage, so
+  input and cache token counts are read from `message_start` ([#2428](https://github.com/llm4s/llm4s/pull/2428)).
+- **Qasim Nadeem** ([@q-nadeem](https://github.com/q-nadeem)) is implementing RFC 0008, one stacked pull request at
+  a time.
+- **Shakeeb** works with them on the Scala Teams side of the RFC 0008 work.
+
+What RFC 0008 has delivered so far:
+
+- **Merged:** every `Completion` reports the options a provider could not honour, as `Completion.adjustments`
+  ([#2532](https://github.com/llm4s/llm4s/pull/2532)), and agent runs see them on each call's `ModelCallCompleted`
+  event ([#2617](https://github.com/llm4s/llm4s/pull/2617)).
+- **In review:** thinking and effort metadata in `ModelCapabilities`
+  ([#2618](https://github.com/llm4s/llm4s/pull/2618)), thinking separated from `ReasoningEffort`
+  ([#2619](https://github.com/llm4s/llm4s/pull/2619)), an explicit cache key for `CachingLLMClient`
+  ([#2620](https://github.com/llm4s/llm4s/pull/2620)), provider-side prompt caching
+  ([#2622](https://github.com/llm4s/llm4s/pull/2622)) and Gemini's `thinkingConfig`
+  ([#2623](https://github.com/llm4s/llm4s/pull/2623)).
+
+Thank you, Scala Teams! An adopter's entry says only what its authors wrote, and listing is not an endorsement.
+
+Using LLM4S in production? We'd love to hear about it! Add yourself to
+[ADOPTERS.md](https://github.com/llm4s/llm4s/blob/main/ADOPTERS.md) by pull request, or share your story in Discord.
 
 ---
 
 ## 📅 Events
+
+The [Events page](/events/) lists upcoming talks, the next Dev Hour, and recordings and slides of past talks.
 
 ### LLM4S Dev Hours
 
@@ -221,6 +260,16 @@ For feature requests:
 - **Discord**: Join for real-time updates
 - **Roadmap**: [View the roadmap](/reference/roadmap)
 
+### Follow LLM4S
+
+{% include follow-links.html style="buttons" %}
+
+### Follow our co-founder, Kannupriya Kalra
+
+{% include follow-links.html style="buttons" cofounder=true %}
+
+Discord: `kannupriyakalra_46520`
+
 ### Release Notifications
 
 Get notified of new releases:
@@ -235,7 +284,7 @@ Get notified of new releases:
 
 ### Start Here
 
-1. **Read the [Contributing Guide](/reference/contributing)** — covers PR requirements, code standards, and the submission process
+1. **Read the [Contributing Guide](/contribute/contributing)** — covers PR requirements, code standards, and the submission process
 2. **Pick a [`good first issue`](https://github.com/llm4s/llm4s/labels/good%20first%20issue)** — start small, build trust
 3. **Comment on the issue** before starting work — avoids duplicate effort
 
@@ -247,7 +296,7 @@ Get notified of new releases:
 - **Features** - After 1-2 merged PRs, take on features
 - **Examples** - Add sample applications
 
-[Contributing Guide →](/reference/contributing){: .btn .btn-primary }
+[Contributing Guide →](/contribute/contributing){: .btn .btn-primary }
 
 ---
 

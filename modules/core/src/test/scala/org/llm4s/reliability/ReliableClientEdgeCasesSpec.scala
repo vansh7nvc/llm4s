@@ -1,9 +1,11 @@
 package org.llm4s.reliability
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.error._
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
 import org.llm4s.metrics.{ ErrorKind, MetricsCollector }
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -22,19 +24,17 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
       behavior()
     }
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = {
       callCount.incrementAndGet()
       behavior()
     }
 
-    override def getContextWindow(): Int     = 8192
-    override def getReserveCompletion(): Int = 1024
-    override def validate(): Result[Unit]    = Right(())
-    override def close(): Unit               = ()
+    override def contextWindow: Int       = 8192
+    override def reserveCompletion: Int   = 1024
+    override def validate(): Result[Unit] = Right(())
+    override def close(): Unit            = ()
   }
 
   class SequentialMockClient(responses: Seq[() => Result[Completion]]) extends LLMClient {
@@ -45,19 +45,17 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
       responses(idx % responses.size)()
     }
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
-    override def validate(): Result[Unit]    = Right(())
-    override def close(): Unit               = ()
+    override def contextWindow: Int       = 4096
+    override def reserveCompletion: Int   = 512
+    override def validate(): Result[Unit] = Right(())
+    override def close(): Unit            = ()
   }
 
-  class TestMetricsCollector extends MetricsCollector {
+  class TestMetricsCollector extends MetricsCollector with ReliabilityRecordings {
     val retryAttempts             = new AtomicInteger(0)
     val circuitBreakerTransitions = scala.collection.mutable.ListBuffer[String]()
     val recordedErrors            = scala.collection.mutable.ListBuffer[ErrorKind]()
@@ -72,15 +70,15 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
     override def addTokens(provider: String, model: String, inputTokens: Long, outputTokens: Long): Unit = ()
     override def recordCost(provider: String, model: String, costUsd: Double): Unit                      = ()
 
-    override def recordRetryAttempt(provider: String, attemptNumber: Int): Unit =
+    override def onRetry(provider: String): Unit =
       retryAttempts.incrementAndGet()
 
-    override def recordCircuitBreakerTransition(provider: String, newState: String): Unit =
+    override def onTransition(provider: String, newState: String): Unit =
       circuitBreakerTransitions.synchronized {
         circuitBreakerTransitions += newState
       }
 
-    override def recordError(errorKind: ErrorKind, provider: String): Unit =
+    override def onError(errorKind: ErrorKind, provider: String): Unit =
       recordedErrors.synchronized {
         recordedErrors += errorKind
       }
@@ -89,9 +87,8 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
   private val testConversation = Conversation(List(UserMessage("test")))
   private val testCompletion = Completion(
     id = "test-id",
-    created = 0L,
-    content = "response",
-    model = "test-model",
+    created = Instant.EPOCH,
+    model = ModelName("test-model"),
     message = AssistantMessage(content = "response")
   )
 
@@ -101,14 +98,13 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
 
   "ReliableClient.streamComplete" should "apply reliability to streaming" in {
     val mockClient = new MockClient(() => Right(testCompletion))
-    val reliable = new ReliableClient(
+    val reliable = ReliableClient(
       mockClient,
       "test",
-      ReliabilityConfig.default,
-      None
+      ReliabilityConfig.default
     )
 
-    val result = reliable.streamComplete(testConversation, onChunk = _ => ())
+    val result = reliable.streamComplete(testConversation)(_ => ())
     result shouldBe Right(testCompletion)
     mockClient.callCount.get() shouldBe 1
   }
@@ -127,17 +123,17 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
       deadline = None
     )
 
-    val reliable = new ReliableClient(mockClient, "test", config, None)
-    val result   = reliable.streamComplete(testConversation, onChunk = _ => ())
+    val reliable = ReliableClient(mockClient, "test", config)
+    val result   = reliable.streamComplete(testConversation)(_ => ())
     result shouldBe Right(testCompletion)
     mockClient.callCount.get() shouldBe 2
   }
 
   it should "pass through directly when disabled" in {
     val mockClient = new MockClient(() => Right(testCompletion))
-    val reliable   = new ReliableClient(mockClient, "test", ReliabilityConfig.disabled, None)
+    val reliable   = ReliableClient(mockClient, "test", ReliabilityConfig.disabled)
 
-    val result = reliable.streamComplete(testConversation, onChunk = _ => ())
+    val result = reliable.streamComplete(testConversation)(_ => ())
     result shouldBe Right(testCompletion)
   }
 
@@ -147,7 +143,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
 
   "ReliableClient.validate" should "delegate to underlying" in {
     val mockClient = new MockClient(() => Right(testCompletion))
-    val reliable   = new ReliableClient(mockClient, "test", ReliabilityConfig.default, None)
+    val reliable   = ReliableClient(mockClient, "test", ReliabilityConfig.default)
     reliable.validate() shouldBe Right(())
   }
 
@@ -156,21 +152,21 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
     val mockClient = new MockClient(() => Right(testCompletion)) {
       override def close(): Unit = closed = true
     }
-    val reliable = new ReliableClient(mockClient, "test", ReliabilityConfig.default, None)
+    val reliable = ReliableClient(mockClient, "test", ReliabilityConfig.default)
     reliable.close()
     closed shouldBe true
   }
 
-  "ReliableClient.getContextWindow" should "delegate to underlying" in {
+  "ReliableClient.contextWindow" should "delegate to underlying" in {
     val mockClient = new MockClient(() => Right(testCompletion))
-    val reliable   = new ReliableClient(mockClient, "test", ReliabilityConfig.default, None)
-    reliable.getContextWindow() shouldBe 8192
+    val reliable   = ReliableClient(mockClient, "test", ReliabilityConfig.default)
+    reliable.contextWindow shouldBe 8192
   }
 
-  "ReliableClient.getReserveCompletion" should "delegate to underlying" in {
+  "ReliableClient.reserveCompletion" should "delegate to underlying" in {
     val mockClient = new MockClient(() => Right(testCompletion))
-    val reliable   = new ReliableClient(mockClient, "test", ReliabilityConfig.default, None)
-    reliable.getReserveCompletion() shouldBe 1024
+    val reliable   = ReliableClient(mockClient, "test", ReliabilityConfig.default)
+    reliable.reserveCompletion shouldBe 1024
   }
 
   // ==========================================================================
@@ -189,7 +185,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
     var fakeTime = 0L
     val metrics  = new TestMetricsCollector()
     val reliable =
-      new ReliableClient(mockClient, "test", config, Some(metrics), clock = () => Instant.ofEpochMilli(fakeTime))
+      ReliableClient(mockClient, "test", config).withMetrics(metrics).withClock(() => Instant.ofEpochMilli(fakeTime))
 
     // Open the circuit
     reliable.complete(testConversation)
@@ -219,7 +215,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
     )
 
     var fakeTime = 0L
-    val reliable = new ReliableClient(mockClient, "test", config, None, clock = () => Instant.ofEpochMilli(fakeTime))
+    val reliable = ReliableClient(mockClient, "test", config).withClock(() => Instant.ofEpochMilli(fakeTime))
 
     // Open the circuit
     reliable.complete(testConversation)
@@ -250,17 +246,15 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
 
     var fakeTime = 0L
     val metrics  = new TestMetricsCollector()
-    val reliable = new ReliableClient(
+    val reliable = ReliableClient(
       mockClient,
       "test",
-      config,
-      Some(metrics),
-      clock = () => {
-        val t = fakeTime
-        fakeTime += 100 // advance 100ms per clock read
-        Instant.ofEpochMilli(t)
-      }
-    )
+      config
+    ).withMetrics(metrics).withClock { () =>
+      val t = fakeTime
+      fakeTime += 100 // advance 100ms per clock read
+      Instant.ofEpochMilli(t)
+    }
 
     val result = reliable.complete(testConversation)
     result match {
@@ -274,7 +268,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
   // ==========================================================================
 
   "ReliableClient without deadline" should "exhaust all retry attempts" in {
-    val mockClient = new MockClient(() => Left(RateLimitError("test", 1.milli)))
+    val mockClient = new MockClient(() => Left(RateLimitError(ProviderId("test"), 1.milli)))
 
     val config = ReliabilityConfig(
       retryPolicy = RetryPolicy.fixedDelay(maxAttempts = 3, delay = 10.millis),
@@ -283,7 +277,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
     )
 
     val metrics  = new TestMetricsCollector()
-    val reliable = new ReliableClient(mockClient, "test", config, Some(metrics))
+    val reliable = ReliableClient(mockClient, "test", config).withMetrics(metrics)
 
     val result = reliable.complete(testConversation)
     result.isLeft shouldBe true
@@ -301,7 +295,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
     )
 
     val metrics  = new TestMetricsCollector()
-    val reliable = new ReliableClient(mockClient, "test", config, Some(metrics))
+    val reliable = ReliableClient(mockClient, "test", config).withMetrics(metrics)
 
     reliable.complete(testConversation)
     metrics.recordedErrors should not be empty
@@ -321,7 +315,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
     )
 
     val metrics  = new TestMetricsCollector()
-    val reliable = new ReliableClient(mockClient, "test", config, Some(metrics))
+    val reliable = ReliableClient(mockClient, "test", config).withMetrics(metrics)
 
     // Open the circuit
     reliable.complete(testConversation)
@@ -340,7 +334,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
     var attempt = 0
     val mockClient = new MockClient(() => {
       attempt += 1
-      if (attempt < 2) Left(RateLimitError("test", 100.millis))
+      if (attempt < 2) Left(RateLimitError(ProviderId("test"), 100.millis))
       else Right(testCompletion)
     })
 
@@ -350,7 +344,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
       deadline = Some(30.seconds)
     )
 
-    val reliable = new ReliableClient(mockClient, "test", config, None)
+    val reliable = ReliableClient(mockClient, "test", config)
     val result   = reliable.complete(testConversation)
     result shouldBe Right(testCompletion)
     mockClient.callCount.get() shouldBe 2
@@ -375,7 +369,7 @@ class ReliableClientEdgeCasesSpec extends AnyFlatSpec with Matchers {
       deadline = None
     )
 
-    val reliable = new ReliableClient(mockClient, "test", config, None)
+    val reliable = ReliableClient(mockClient, "test", config)
 
     // Fail once
     reliable.complete(testConversation)

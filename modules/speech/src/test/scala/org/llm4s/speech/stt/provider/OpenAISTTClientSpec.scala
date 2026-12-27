@@ -1,6 +1,7 @@
 package org.llm4s.speech.stt.provider
 
-import org.llm4s.speech.{ AudioInput, AudioMeta, StubHttpClient }
+import org.llm4s.security.Secret
+import org.llm4s.speech.{ AudioInput, AudioMeta, EndlessStream, StubHttpClient }
 import org.llm4s.speech.config.STTConfig
 import org.llm4s.speech.io.WavFileGenerator
 import org.llm4s.speech.stt.{ STTError, STTOptions }
@@ -11,7 +12,7 @@ import java.nio.file.Files
 
 class OpenAISTTClientSpec extends AnyFlatSpec with Matchers {
 
-  private val cfg = STTConfig("openai", "whisper-1", "sk-test-key", "https://api.openai.com")
+  private val cfg = STTConfig("openai", "whisper-1", Secret("sk-test-key"), "https://api.openai.com")
 
   private val pcm = Array.fill[Byte](3200)(7)
   private val wav =
@@ -30,6 +31,17 @@ class OpenAISTTClientSpec extends AnyFlatSpec with Matchers {
     request.headers("Authorization") shouldBe "Bearer sk-test-key"
     request.field("model") shouldBe Some("whisper-1")
     request.fileContents("file") shouldBe wav
+  }
+
+  it should "refuse a blank apiKey before any request, rather than send an empty bearer" in {
+    for key <- Seq("", "  ") do
+      val http = StubHttpClient.json(200, """{"text":"hi"}""")
+      new OpenAISTTClient(cfg.copy(apiKey = Secret(key)), http)
+        .transcribe(AudioInput.BytesAudio(wav, 16000))
+        .left
+        .toOption
+        .get shouldBe a[org.llm4s.error.ConfigurationError]
+      http.requests shouldBe empty
   }
 
   it should "delete the temporary file it staged for byte input" in {
@@ -60,6 +72,18 @@ class OpenAISTTClientSpec extends AnyFlatSpec with Matchers {
     new OpenAISTTClient(cfg, http).transcribe(AudioInput.StreamAudio(new java.io.ByteArrayInputStream(wav), 16000))
 
     http.only.fileContents("file") shouldBe wav
+  }
+
+  it should "refuse a stream over the 25 MB upload limit without reading it to its end or sending it (#4138)" in {
+    val http   = StubHttpClient.json(200, """{"text":"hi"}""")
+    val stream = new EndlessStream
+
+    val result = new OpenAISTTClient(cfg, http).transcribe(AudioInput.StreamAudio(stream, 16000))
+
+    result.isLeft shouldBe true
+    result.left.toOption.get.message should include("longer than")
+    stream.bytesRead shouldBe OpenAISTTClient.MaxUploadBytes + 1
+    http.requests shouldBe empty
   }
 
   it should "send the ISO 639-1 language and the prompt" in {

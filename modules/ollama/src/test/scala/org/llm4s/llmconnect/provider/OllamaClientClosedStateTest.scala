@@ -1,5 +1,7 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.llm4s.error.ConfigurationError
@@ -19,8 +21,8 @@ class OllamaClientClosedStateTest extends AnyFlatSpec with Matchers {
   private given ModelRegistryService = org.llm4s.model.ModelRegistryTestSupport.defaultService()
 
   private def createTestConfig: OllamaConfig = OllamaConfig(
-    model = "llama3",
-    baseUrl = "http://example.invalid:11434",
+    model = ModelName("llama3"),
+    baseUrl = BaseUrl("http://example.invalid:11434"),
     contextWindow = 8192,
     reserveCompletion = 4096
   )
@@ -53,9 +55,8 @@ class OllamaClientClosedStateTest extends AnyFlatSpec with Matchers {
     // Attempt to call streamComplete()
     val result = client.streamComplete(
       createTestConversation,
-      CompletionOptions(),
-      _ => chunksReceived += 1
-    )
+      CompletionOptions()
+    )(_ => chunksReceived += 1)
 
     result.isLeft shouldBe true
     result.left.toOption.get shouldBe a[ConfigurationError]
@@ -80,7 +81,7 @@ class OllamaClientClosedStateTest extends AnyFlatSpec with Matchers {
   }
 
   it should "include model name in the closed error message" in {
-    val config = createTestConfig.withModel("mistral")
+    val config = createTestConfig.withModel(ModelName("mistral"))
     val client = new OllamaClient(config)
 
     client.close()
@@ -89,5 +90,17 @@ class OllamaClientClosedStateTest extends AnyFlatSpec with Matchers {
 
     result.isLeft shouldBe true
     result.left.toOption.get.message should include("mistral")
+  }
+
+  it should "leave an HTTP client supplied to apply open when closed, and close one it built (#2341)" in {
+    val http = new org.llm4s.http.MockHttpClient(org.llm4s.http.HttpResponse(200, "{}"))
+    val supplied = OllamaClient(createTestConfig, org.llm4s.llmconnect.LlmClientOptions().withHttpClient(http))
+      .fold(e => fail(e.message), identity)
+    supplied.close()
+    http.closed shouldBe false
+
+    val owned = OllamaClient(createTestConfig).fold(e => fail(e.message), identity)
+    owned.close()
+    owned.complete(createTestConversation, CompletionOptions()).isLeft shouldBe true
   }
 }

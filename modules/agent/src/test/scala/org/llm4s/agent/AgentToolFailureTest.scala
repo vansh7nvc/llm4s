@@ -19,29 +19,31 @@ class AgentToolFailureTest extends AnyFlatSpec with Matchers {
   implicit val toolResultRW: ReadWriter[ToolResult] = macroRW[ToolResult]
 
   /** A tool with optional `item` and `quantity` whose handler fails with `errorMessage`. */
-  def createFailingTool(name: String, errorMessage: String): Result[ToolFunction[Map[String, Any], ToolResult]] = {
+  def createFailingTool(name: String, errorMessage: String): Result[ToolFunction[ToolResult]] = {
     val schema = Schema
       .`object`[Map[String, Any]]("Tool parameters")
       .withProperty(Schema.property("item", Schema.string("Item name")))
       .withProperty(Schema.property("quantity", Schema.number("Quantity")))
 
-    ToolBuilder[Map[String, Any], ToolResult](name, "Test tool that fails", schema)
-      .withHandler(_ => Left(errorMessage))
-      .buildSafe()
+    ToolBuilder[ToolResult](name, "Test tool that fails", schema)
+      .withHandler(_ => Left(ToolHandlerError.failed(errorMessage)))
+      .build()
   }
 
   /** Runs one call of `tool` with `arguments`, then a final answer; returns the turn's result. */
   private def runFailing(
-    tool: ToolFunction[?, ?],
+    tool: ToolFunction[?],
     arguments: ujson.Value,
     callId: String = "call_123"
   ): AgentResult = {
-    val call = ToolCall(callId, tool.name, arguments)
+    val call = ToolCall(ToolCallId(callId), tool.name, arguments)
     val client = ScriptedLLMClient.of(
       CompletionFixture.withMessage(AssistantMessage(None, Seq(call))),
       CompletionFixture.simple("The tool failed, sorry.")
     )
-    built(Agent.builder("assistant", client).withTools(new ToolRegistry(Seq(tool)))).run("Use the tool").value
+    built(Agent.builder("assistant", client).withTools(ToolRegistry.of(Seq(tool)).toOption.get))
+      .run("Use the tool")
+      .value
   }
 
   private def onlyToolMessage(result: AgentResult): ToolMessage = {
@@ -53,14 +55,14 @@ class AgentToolFailureTest extends AnyFlatSpec with Matchers {
   /** Arguments the failing tools' schema accepts, so their handler runs and fails. */
   private val validArgs = ujson.Obj("item" -> "apple", "quantity" -> 1)
 
-  private def failing(name: String, error: String): ToolFunction[Map[String, Any], ToolResult] =
+  private def failing(name: String, error: String): ToolFunction[ToolResult] =
     createFailingTool(name, error).fold(e => fail(s"Setup failed: ${e.formatted}"), identity)
 
   "Agent" should "give a tool called with null arguments a non-empty error result, and complete" in {
     val result  = runFailing(failing("add_inventory_item", "unused"), ujson.Null)
     val message = onlyToolMessage(result)
 
-    message.toolCallId shouldBe "call_123"
+    message.toolCallId shouldBe ToolCallId("call_123")
     message.content should not be empty
     message.validate.isRight shouldBe true
     result.answer shouldBe Some("The tool failed, sorry.")
@@ -85,9 +87,9 @@ class AgentToolFailureTest extends AnyFlatSpec with Matchers {
 
   it should "give a missing required argument an error result naming it, before the handler runs" in {
     val schema = Schema.`object`[Map[String, Any]]("Tool parameters").withRequiredField("query", Schema.string("Query"))
-    val search = ToolBuilder[Map[String, Any], ToolResult]("search_tool", "Search for items", schema)
+    val search = ToolBuilder[ToolResult]("search_tool", "Search for items", schema)
       .withHandler(extractor => extractor.getString("query").map(q => ToolResult(s"Found: $q")))
-      .buildSafe()
+      .build()
       .fold(e => fail(e.formatted), identity)
 
     val message = onlyToolMessage(runFailing(search, ujson.Obj()))
@@ -107,7 +109,7 @@ class AgentToolFailureTest extends AnyFlatSpec with Matchers {
     json("toolName").str shouldBe "nonexistent_tool"
     json("errorType").str shouldBe "unknown_function"
     json("message").str should include("is not a recognized tool")
-    json("error").str should include("Tool call 'nonexistent_tool'")
+    json.obj.get("error") shouldBe None
     json.obj.get("parameterErrors") shouldBe None
   }
 
@@ -251,12 +253,12 @@ class AgentToolFailureTest extends AnyFlatSpec with Matchers {
 
   "MissingParameter.getMessage" should "include available parameters when present" in {
     val error = ToolParameterError.MissingParameter("query", "string", List("q", "search", "term"))
-    error.getMessage should include("available: q, search, term")
+    error.message should include("available: q, search, term")
   }
 
   "MissingParameter.getMessage" should "not include available hint when list is empty" in {
     val error = ToolParameterError.MissingParameter("query", "string", Nil)
-    error.getMessage shouldBe "required parameter 'query' (type: string) is missing"
-    (error.getMessage should not).include("available")
+    error.message shouldBe "required parameter 'query' (type: string) is missing"
+    (error.message should not).include("available")
   }
 }

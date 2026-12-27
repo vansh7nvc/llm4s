@@ -17,7 +17,7 @@ import java.security.MessageDigest
  * before it is sent - pruned, compressed, summarised, edited, a handoff's view of it - so rather than
  * have each of them remember to unseal later turns, the client checks at the point of sending:
  *
- *  - [[bind]], when a completion arrives, records in [[AssistantMessage.thinkingBinding]] a
+ *  - [[bind]], when a completion arrives, records in [[org.llm4s.llmconnect.model.AssistantMessage.thinkingBinding AssistantMessage.thinkingBinding]] a
  *    [[fingerprint]] of the request that produced it and of the [[ReplayOrigin]] that produced it;
  *  - [[replayable]], when a conversation is sent, unseals every assistant message whose binding does
  *    not match the fingerprint of the conversation before it now, sent to the origin about to be
@@ -41,6 +41,12 @@ import java.security.MessageDigest
  * message that only moves unseals turns it need not have, which costs only the replay, never a
  * rejected request. Everything else on the request - effort, token limits, sampling, the endpoint -
  * is outside what the providers check, and outside the fingerprint.
+ *
+ * `CompletionOptions.thinking` is outside it too (RFC 0008, decision 4). Anthropic documents, for
+ * its API and Bedrock alike, that a change of thinking configuration between turns is allowed, and
+ * that one within a turn "doesn't error" but disables thinking for that request; either way the
+ * signed blocks stay valid, and only the prompt cache is invalidated. Fingerprinting `thinking`
+ * would unseal blocks that could have been replayed.
  *
  * Every client serialises a conversation as a deterministic function of exactly these inputs, so
  * an unchanged fingerprint means an unchanged wire prefix.
@@ -68,7 +74,7 @@ private[llm4s] object ThinkingReplay {
    * `messages` as they may be sent to `origin`, the provider and model about to be called: every
    * assistant message whose sealed thinking is bound to that origin and to the conversation before
    * it as it is now kept as it is, every other sealed one unsealed (see
-   * [[AssistantMessage.unsealed]]). Indices are unchanged.
+   * [[org.llm4s.llmconnect.model.AssistantMessage.unsealed AssistantMessage.unsealed]]). Indices are unchanged.
    */
   def replayable(origin: ReplayOrigin, messages: Seq[Message], options: CompletionOptions): Seq[Message] =
     if (!messages.exists { case am: AssistantMessage => am.hasSealedThinking; case _ => false }) messages
@@ -94,8 +100,8 @@ private[llm4s] object ThinkingReplay {
    * history must PRESERVE the signatures, and Gemini 3 answers HTTP 400 when the current turn's
    * required function-call signature is missing - so pruning or compressing earlier turns must not
    * unseal them. What still unseals: a change of provider or model ([[replayableOrigin]]), and any
-   * edit to the carrying message itself ([[AssistantMessage.withContent]] and
-   * [[AssistantMessage.withToolCalls]] unseal, and the client attaches a signature only to a part
+   * edit to the carrying message itself ([[org.llm4s.llmconnect.model.AssistantMessage.withContent AssistantMessage.withContent]] and
+   * [[org.llm4s.llmconnect.model.AssistantMessage.withToolCalls AssistantMessage.withToolCalls]] unseal, and the client attaches a signature only to a part
    * that still spells what it did).
    */
   def bindOrigin(origin: ReplayOrigin, message: AssistantMessage): AssistantMessage =
@@ -144,14 +150,30 @@ private[llm4s] object ThinkingReplay {
     update(digest, "\u0000system")
     messages.foreach { case s: SystemMessage => feed(digest, s); case _ => () }
     update(digest, "\u0000tools")
-    options.tools.foreach(t => update(digest, t.toOpenAITool(strict = false).render()))
+    options.tools.foreach(t => update(digest, t.toolDefinition(strict = false).render()))
     update(digest, "\u0000format")
     options.responseFormat.foreach(f => update(digest, f.toString))
     update(digest, "\u0000messages")
     digest
   }
 
-  private def feed(digest: MessageDigest, message: Message): Unit = update(digest, write(message))
+  private def feed(digest: MessageDigest, message: Message): Unit = update(digest, encoded(message))
+
+  // What the fingerprint is taken over. It is the stored JSON of the message, except that an assistant message
+  // keeps the shape it was stored in until #2809 (nested under `data`, its text under `contentOpt`): a
+  // fingerprint is compared with one made earlier, so its encoding must never change, or every binding made
+  // before would stop matching and its sealed thinking would be sent unsealed.
+  private[provider] def encoded(message: Message): String = message match {
+    case am: AssistantMessage =>
+      val data = ujson.Obj(
+        "contentOpt" -> am.text.fold[ujson.Value](ujson.Null)(ujson.Str(_)),
+        "toolCalls"  -> ujson.read(write(am.toolCalls))
+      )
+      if (am.thinking.nonEmpty) data("thinking") = ujson.read(write(am.thinking))
+      am.thinkingBinding.foreach(b => data("thinkingBinding") = b)
+      ujson.write(ujson.Obj("type" -> ujson.Str("assistant"), "data" -> data))
+    case other => write(other)
+  }
 
   // each part length-prefixed, so no two different sequences of parts hash alike
   private def update(digest: MessageDigest, part: String): Unit = {
@@ -160,7 +182,7 @@ private[llm4s] object ThinkingReplay {
     digest.update(bytes)
   }
 
-  private def hex(digest: MessageDigest): String = digest.digest().map(b => f"$b%02x").mkString
+  private def hex(digest: MessageDigest): String = org.llm4s.util.Hex.of(digest.digest())
 }
 
 /**

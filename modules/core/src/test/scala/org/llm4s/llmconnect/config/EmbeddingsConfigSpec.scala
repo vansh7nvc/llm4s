@@ -29,18 +29,17 @@ class EmbeddingsConfigSpec extends AnyWordSpec with Matchers {
   "Llm4sConfig.embeddings" should {
     "load embeddings config via llm4s.*" in {
       val props = Map(
-        "llm4s.embeddings.provider"                 -> "fixtureembedding",
+        "llm4s.embeddings.model"                    -> "fixtureembedding/fixture-embed-large",
         "llm4s.embeddings.fixtureembedding.baseUrl" -> "https://embeddings.example.test",
-        "llm4s.embeddings.fixtureembedding.model"   -> "fixture-embed-large",
         "llm4s.embeddings.fixtureembedding.apiKey"  -> "vk-test"
       )
       withProps(props) {
-        val (provider, cfg) =
+        val cfg =
           Llm4sConfig.embeddings().fold(err => fail(err.toString), identity)
-        provider shouldBe "fixtureembedding"
-        cfg.baseUrl shouldBe "https://embeddings.example.test"
-        cfg.model shouldBe "fixture-embed-large"
-        cfg.apiKey shouldBe "vk-test"
+        cfg.providerId.asString shouldBe "fixtureembedding"
+        cfg.baseUrl.asUrl shouldBe "https://embeddings.example.test"
+        cfg.model.asString shouldBe "fixture-embed-large"
+        cfg.apiKey.map(_.reveal) shouldBe Some("vk-test")
       }
     }
   }

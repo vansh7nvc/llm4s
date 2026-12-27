@@ -1,5 +1,6 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.annotation.Experimental
 import org.llm4s.trace.{ TraceEvent, Tracing }
 import org.llm4s.types.Result
 import org.slf4j.LoggerFactory
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory
  * through `AgentTracing` instead, which adds usage and `AgentRunEnded`; use `attach` for graphs of
  * your own.
  */
+@Experimental
 object TracingSubscriber:
 
   private val logger = LoggerFactory.getLogger(getClass)
@@ -28,9 +30,10 @@ object TracingSubscriber:
     runtime: GraphRuntime,
     threadId: ThreadId,
     tracing: Tracing,
-    afterSeq: Long = 0L
+    afterSeq: Long = 0L,
+    config: RunConfig = RunConfig()
   ): Result[Subscription] =
-    runtime.subscribe(threadId, afterSeq)(listener(threadId, tracing))
+    runtime.subscribe(threadId, afterSeq, config = config)(listener(threadId, tracing))
 
   /** The listener [[attach]] subscribes: traces each durable event, and logs a disconnection. */
   private[agent] def listener(threadId: ThreadId, tracing: Tracing): StreamEvent => Unit = {

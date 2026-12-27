@@ -1,8 +1,13 @@
 ---
 layout: page
 title: ZIO Integration
-parent: User Guide
-nav_order: 15
+description: "Use LLM4S with ZIO: llm4s-zio wraps LLMClient and Agent in ZIO effects, with ZLayer, ZIO Streams and LLMError in the error channel."
+search_title: "LLM4S with ZIO: LLM calls and agents as effects"
+parent: Frameworks and Runtimes
+nav_order: 503
+grand_parent: User Guide
+type: guide
+module: llm4s-zio
 ---
 
 # ZIO Integration
@@ -15,7 +20,7 @@ thread pool and surfacing `LLMError` directly in the ZIO error channel.
 
 ```scala
 // build.sbt
-libraryDependencies += "org.llm4s" %% "llm4s-zio" % "<version>"
+libraryDependencies += "org.llm4s" %% "llm4s-zio" % "{{ site.data.project.latest_release }}"
 ```
 
 ## LLMClientZ
@@ -24,8 +29,8 @@ libraryDependencies += "org.llm4s" %% "llm4s-zio" % "<version>"
 
 ### Acquire via ZLayer
 
-Use `LLMClientZ.layer` to load provider config from the environment, build the
-client, and release it on scope exit:
+Use `LLMClientZ.layer` to load the default provider section of your `application.conf` (the one
+`llm4s.defaultProvider` names), build the client, and release it on scope exit:
 
 ```scala
 import org.llm4s.llmconnect.model.{Conversation, UserMessage}
@@ -42,6 +47,9 @@ object MyApp extends ZIOAppDefault {
     } yield ()).provide(LLMClientZ.layer)
 }
 ```
+
+For another section of `llm4s.providers`, name it: `LLMClientZ.layerFor(ProviderName("anthropic-main"))`
+(`ProviderName` is `org.llm4s.types.ProviderModelTypes.ProviderName`).
 
 ### Wrap an existing client
 
@@ -62,7 +70,7 @@ first and the stream then fails with the `LLMError`:
 ```scala
 client
   .streamComplete(conversation)
-  .map(_.content.getOrElse(""))
+  .map(_.contentDelta.getOrElse(""))
   .runCollect
   .map(_.mkString)
 ```
@@ -74,7 +82,7 @@ client
 
 ```scala
 for {
-  agentZ <- client.agent("assistant")(_.withTools(myTools).withSystemPrompt("You are concise."))
+  agentZ <- client.agent("assistant")(_.withTools(tools).withSystemPrompt("You are concise."))
   result <- agentZ.run("Summarise this")
   _      <- ZIO.debug(result.answer.toString)
 } yield ()
@@ -89,11 +97,27 @@ for {
 } yield s2
 ```
 
+## Streaming a run
+
+`agentZ.stream(threadId, query)` runs one turn on a named thread and returns a
+`ZStream[Any, LLMError, AgentStreamItem]`: every event of the turn, then `Done(result)`. `streamResume(threadId, answers)`
+and `streamRecover(threadId)` are `resume` and `recover` as streams. A refused start or a failed turn fails the stream
+with the `LLMError`. A slow consumer loses live events and receives a `StreamEvent.LiveGap` instead; it does not cancel
+the run. Interrupting the stream, or stopping it early with `take`, cancels the turn and returns once it has ended, leaving
+the thread for `recover`.
+
 ## Cancellation
 
 Cancellation is by thread interrupt, matching the llm4s core contract. `LLMClientZ.complete`, `AgentZ` and the streaming
 methods all run the provider call on an interruptible blocking thread, so cancelling the fiber (or
 a timeout) interrupts the call instead of waiting for it to finish.
+
+## Serving an agent over HTTP
+
+[Serving an Agent over HTTP](http-reference-apps) includes a tested ZIO HTTP app over `AgentZ`: `POST /chat` answers
+as JSON and `POST /chat/stream` streams `AgentZ.stream` as server-sent events, with errors mapped to HTTP statuses and
+the run cancelled when the client disconnects. Run it with
+`sbt "examplesHttp/runMain org.llm4s.examples.http.ziohttp.ZioChatServerMain --fake"`.
 
 ## Error handling
 
@@ -112,16 +136,19 @@ The variables llm4s reads, such as `OPENAI_API_KEY`, are listed in
 The provider and model are chosen by a named section in `application.conf`; see
 [Named provider sections](../getting-started/configuration#named-provider-sections).
 
-### Differences from `Agent`
+## Differences from `Agent`
 
 `AgentZ` is a deliberately thin wrapper over `Agent.start` and `AgentRun.await`. It exposes `run`,
 `continueConversation`, `recover` and `resume`, each taking a `RunConfig` and returning
-`ZIO[Any, LLMError, AgentResult]`. It does not expose a named `ThreadId` on `run` (each `run` starts a
+`ZIO[Any, LLMError, AgentResult]`, `abandon`, and the streaming methods below. It does not expose a named `ThreadId` on `run` (each `run` starts a
 new thread, and `continueConversation` continues the thread of a previous result) or `history`; for
 those, build the `Agent` yourself and call `agent.start(...)` inside `ZIO.attemptBlocking`.
 
 Interrupting the fiber (or a timeout) cancels the run and returns once its turn has ended, so the
-thread can be recovered at once with `recover`.
+thread can be recovered at once with `recover` - or closed without running anything again with
+`abandon(threadId, reason)`, which wraps `Agent.abandon` and returns `ZIO[Any, LLMError, Unit]`. A one-shot
+`run(query)`'s thread has an id no result carries, so a `run` that fails or is interrupted forgets its thread once the
+turn has ended, as `Agent.run` does; to keep a turn for `recover`, name its thread with `stream(threadId, query)`.
 
 Errors arrive in the `LLMError` channel: a provider, tool or middleware failure is a `GraphError`
 (a provider error is `GraphError.NodeFailed(cause)`; an exception thrown by user code arrives as a

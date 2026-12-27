@@ -1,14 +1,15 @@
 package org.llm4s.config
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
 import org.llm4s.annotation.Stable
-import org.llm4s.config.ProvidersConfigModel.{ ApiKey, NamedProviderConfig, ProviderId }
+import org.llm4s.types.ProviderModelTypes.{ ApiKey, ModelName, ProviderId }
 import org.llm4s.error.ValidationError
-import org.llm4s.http.Llm4sHttpClient
+import org.llm4s.http.{ HttpResponse, Llm4sHttpClient }
 import org.llm4s.http.HttpResponse.*
 import org.llm4s.llmconnect.config.OpenAIConfig
-import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.llmconnect.provider.OpenAICompatibleUrls
 import org.llm4s.types.Result
-import org.llm4s.util.BoundedJson
+import org.llm4s.util.{ BoundedJson, Redaction }
 
 import scala.concurrent.duration.*
 
@@ -44,7 +45,7 @@ object ProviderModelListers:
    */
   def openAICompatible(
     provider: ProviderId,
-    defaultBaseUrl: String,
+    defaultBaseUrl: BaseUrl,
     modelsPath: String = "/models",
     extraHeaders: Map[String, String] = Map.empty,
     apiKeyRequired: Boolean = true,
@@ -58,11 +59,21 @@ object ProviderModelListers:
           baseUrl = normalized.baseUrlOrDefault(defaultBaseUrl)
           headers = requestHeaders(normalized, apiKey, sectionHeaders(normalized), extraHeaders)
           response <- httpClient
-            .get(s"${baseUrl.asUrl}$modelsPath", headers = headers, timeout = 10.seconds)
-            .mapServiceError(provider.asString, "Failed to discover models")
-          okResponse <- response.ensureSuccess(provider.asString)
-          json       <- readBody(okResponse.body)
-          models     <- parseModels(json, provider)
+            .get(OpenAICompatibleUrls.endpoint(baseUrl, modelsPath), headers = headers, timeout = 10.seconds)
+            .mapServiceError(provider, "Failed to discover models")
+          // The body of a rejection may echo the bearer (an exchanged access token, or the key) back.
+          okResponse <-
+            if response.statusCode >= 200 && response.statusCode < 300 then Right(response)
+            else
+              Left(
+                HttpResponse.serviceError(
+                  response,
+                  provider,
+                  Redaction.safeBody(response.body, 512)
+                )
+              )
+          json   <- readBody(okResponse.body)
+          models <- parseModels(json, provider)
         yield models
 
   /**

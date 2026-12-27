@@ -1,5 +1,6 @@
 package org.llm4s.reliability
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.error._
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.{
@@ -10,6 +11,7 @@ import org.llm4s.llmconnect.model.{
   StreamedChunk,
   UserMessage
 }
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.metrics.{ ErrorKind, MetricsCollector }
 import org.llm4s.types.Result
 import org.scalatest.funsuite.AnyFunSuite
@@ -32,20 +34,18 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       behavior()
     }
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
-    override def validate(): Result[Unit]    = Right(())
-    override def close(): Unit               = ()
+    override def contextWindow: Int       = 4096
+    override def reserveCompletion: Int   = 512
+    override def validate(): Result[Unit] = Right(())
+    override def close(): Unit            = ()
   }
 
   // Test metrics collector
-  class TestMetricsCollector extends MetricsCollector {
+  class TestMetricsCollector extends MetricsCollector with ReliabilityRecordings {
     val retryAttempts             = new AtomicInteger(0)
     val circuitBreakerTransitions = scala.collection.mutable.ListBuffer[String]()
     val recordedErrors            = scala.collection.mutable.ListBuffer[ErrorKind]()
@@ -61,15 +61,15 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
 
     override def recordCost(provider: String, model: String, costUsd: Double): Unit = ()
 
-    override def recordRetryAttempt(provider: String, attemptNumber: Int): Unit =
+    override def onRetry(provider: String): Unit =
       retryAttempts.incrementAndGet()
 
-    override def recordCircuitBreakerTransition(provider: String, newState: String): Unit =
+    override def onTransition(provider: String, newState: String): Unit =
       circuitBreakerTransitions.synchronized {
         circuitBreakerTransitions += newState
       }
 
-    override def recordError(errorKind: ErrorKind, provider: String): Unit =
+    override def onError(errorKind: ErrorKind, provider: String): Unit =
       recordedErrors.synchronized {
         recordedErrors += errorKind
       }
@@ -78,19 +78,17 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
   val testConversation = Conversation(List(UserMessage("test")))
   val testCompletion = Completion(
     id = "test-id",
-    created = System.currentTimeMillis(),
-    content = "response",
-    model = "test-model",
+    created = Instant.now(),
+    model = ModelName("test-model"),
     message = AssistantMessage(content = "response", toolCalls = List.empty)
   )
 
   test("ReliableClient succeeds on first attempt without retries") {
     val mockClient = new MockClient(() => Right(testCompletion))
-    val reliableClient = new ReliableClient(
+    val reliableClient = ReliableClient(
       mockClient,
       "test",
-      ReliabilityConfig.default,
-      None
+      ReliabilityConfig.default
     )
 
     val result = reliableClient.complete(testConversation)
@@ -114,7 +112,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     )
 
     val metrics        = new TestMetricsCollector()
-    val reliableClient = new ReliableClient(mockClient, "test", config, Some(metrics))
+    val reliableClient = ReliableClient(mockClient, "test", config).withMetrics(metrics)
 
     val result = reliableClient.complete(testConversation)
 
@@ -124,7 +122,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
   }
 
   test("ReliableClient does not retry non-retryable errors") {
-    val authError  = AuthenticationError("Invalid API key", "test")
+    val authError  = AuthenticationError(ProviderId("test"), "Invalid API key")
     val mockClient = new MockClient(() => Left(authError))
 
     val config = ReliabilityConfig(
@@ -133,7 +131,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
 
     val result = reliableClient.complete(testConversation)
 
@@ -142,7 +140,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
   }
 
   test("ReliableClient does not retry 4xx ServiceError") {
-    val serviceError = ServiceError(400, "test", "Bad request")
+    val serviceError = ServiceError(400, ProviderId("test"), "Bad request")
     val mockClient   = new MockClient(() => Left(serviceError))
 
     val config = ReliabilityConfig(
@@ -151,7 +149,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
 
     val result = reliableClient.complete(testConversation)
 
@@ -163,7 +161,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     var attemptCount = 0
     val mockClient = new MockClient(() => {
       attemptCount += 1
-      if (attemptCount < 2) Left(ServiceError(500, "test", "Internal server error"))
+      if (attemptCount < 2) Left(ServiceError(500, ProviderId("test"), "Internal server error"))
       else Right(testCompletion)
     })
 
@@ -173,7 +171,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
 
     val result = reliableClient.complete(testConversation)
 
@@ -191,7 +189,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     )
 
     val metrics        = new TestMetricsCollector()
-    val reliableClient = new ReliableClient(mockClient, "test", config, Some(metrics))
+    val reliableClient = ReliableClient(mockClient, "test", config).withMetrics(metrics)
 
     // Make 3 failing requests
     reliableClient.complete(testConversation)
@@ -207,7 +205,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     val result          = reliableClient.complete(testConversation)
 
     result match {
-      case Left(e: ServiceError) if e.httpStatus == 503 && e.provider == "circuit-breaker" => succeed
+      case Left(e: org.llm4s.error.CircuitOpenError) if e.provider == ProviderId("test") && !e.probing => succeed
       case _ => fail("Expected circuit breaker error")
     }
 
@@ -231,7 +229,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     var fakeTime = 0L
     val metrics  = new TestMetricsCollector()
     val reliableClient =
-      new ReliableClient(mockClient, "test", config, Some(metrics), clock = () => Instant.ofEpochMilli(fakeTime))
+      ReliableClient(mockClient, "test", config).withMetrics(metrics).withClock(() => Instant.ofEpochMilli(fakeTime))
 
     // Open the circuit
     reliableClient.complete(testConversation)
@@ -269,7 +267,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     var fakeTime = 0L
     val metrics  = new TestMetricsCollector()
     val reliableClient =
-      new ReliableClient(mockClient, "test", config, Some(metrics), clock = () => Instant.ofEpochMilli(fakeTime))
+      ReliableClient(mockClient, "test", config).withMetrics(metrics).withClock(() => Instant.ofEpochMilli(fakeTime))
 
     // Open the circuit
     reliableClient.complete(testConversation)
@@ -301,7 +299,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
 
     var fakeTime = 0L
     val reliableClient =
-      new ReliableClient(mockClient, "test", config, None, clock = () => Instant.ofEpochMilli(fakeTime))
+      ReliableClient(mockClient, "test", config).withClock(() => Instant.ofEpochMilli(fakeTime))
 
     // Open the circuit
     reliableClient.complete(testConversation) // fail #1
@@ -332,7 +330,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = Some(0.millis)
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
     val result         = reliableClient.complete(testConversation)
 
     result match {
@@ -352,7 +350,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = Some(1.second)
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
     val result         = reliableClient.complete(testConversation)
 
     Thread.interrupted() shouldBe true
@@ -374,7 +372,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = Some(10.seconds)
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
     val result         = reliableClient.complete(testConversation)
 
     Thread.interrupted() shouldBe true
@@ -396,7 +394,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     )
 
     val reliableClient =
-      new ReliableClient(mockClient, "test", config, None, clock = () => Instant.ofEpochMilli(times.dequeue()))
+      ReliableClient(mockClient, "test", config).withClock(() => Instant.ofEpochMilli(times.dequeue()))
     val result = reliableClient.complete(testConversation)
 
     result match {
@@ -414,8 +412,8 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     val config = ReliabilityConfig.default
       .withRetryPolicy(RetryPolicy.exponentialBackoff(maxAttempts = 3, baseDelay = 1.millis))
       .withCircuitBreaker(CircuitBreakerConfig(failureThreshold = 1))
-      .withoutDeadline
-    val client = new ReliableClient(mockClient, "test-provider", config)
+      .withDeadline(None)
+    val client = ReliableClient(mockClient, "test-provider", config)
     val result = client.complete(testConversation)
     val flag   = Thread.interrupted()
     flag shouldBe true
@@ -433,7 +431,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
     val result         = reliableClient.complete(testConversation)
 
     Thread.interrupted() shouldBe true
@@ -455,7 +453,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
     val result         = reliableClient.complete(testConversation)
 
     Thread.interrupted() shouldBe true
@@ -467,7 +465,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
   }
 
   test("Custom retry policy does not retry 4xx ServiceError by default") {
-    val serviceError = ServiceError(400, "test", "Bad request")
+    val serviceError = ServiceError(400, ProviderId("test"), "Bad request")
     val mockClient   = new MockClient(() => Left(serviceError))
 
     val config = ReliabilityConfig(
@@ -480,7 +478,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
     val result         = reliableClient.complete(testConversation)
 
     result shouldBe Left(serviceError)
@@ -491,7 +489,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     var attemptCount = 0
     val mockClient = new MockClient(() => {
       attemptCount += 1
-      if (attemptCount < 2) Left(ServiceError(500, "test", "Internal server error"))
+      if (attemptCount < 2) Left(ServiceError(500, ProviderId("test"), "Internal server error"))
       else Right(testCompletion)
     })
 
@@ -505,7 +503,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
     val result         = reliableClient.complete(testConversation)
 
     result shouldBe Right(testCompletion)
@@ -543,17 +541,14 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       circuitBreaker = CircuitBreakerConfig(failureThreshold = 10, recoveryTimeout = 1.minute, successThreshold = 2),
       deadline = Some(deadline)
     )
-    val client = new ReliableClient(
+    val client = ReliableClient(
       mockClient,
       "test",
-      config,
-      None,
-      clock = time.clock,
-      sleep = delay => {
-        waits += delay
-        time.advance(delay + waitOvershoot)
-      }
-    )
+      config
+    ).withClock(time.clock).withSleep { delay =>
+      waits += delay
+      time.advance(delay + waitOvershoot)
+    }
     def run(): Result[Completion] = client.complete(testConversation)
   }
 
@@ -613,7 +608,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
 
     // Create thread pool
     val executor                      = Executors.newFixedThreadPool(20)
@@ -650,11 +645,10 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       Left(TimeoutError("timeout", 1.second, "test"))
     })
 
-    val reliableClient = new ReliableClient(
+    val reliableClient = ReliableClient(
       mockClient,
       "test",
-      ReliabilityConfig.disabled,
-      None
+      ReliabilityConfig.disabled
     )
 
     val result = reliableClient.complete(testConversation)
@@ -664,7 +658,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
   }
 
   test("ReliableClient preserves original error type after retries") {
-    val rateLimitError = RateLimitError("test", 1.milli)
+    val rateLimitError = RateLimitError(ProviderId("test"), 1.milli)
     val mockClient     = new MockClient(() => Left(rateLimitError))
 
     val config = ReliabilityConfig(
@@ -674,7 +668,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     )
 
     val metrics        = new TestMetricsCollector()
-    val reliableClient = new ReliableClient(mockClient, "test", config, Some(metrics))
+    val reliableClient = ReliableClient(mockClient, "test", config).withMetrics(metrics)
 
     val result = reliableClient.complete(testConversation)
 
@@ -687,7 +681,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     // Simulates a rate-limiting middleware composed inside the retry loop: every
     // rejection it produces is already recorded (RateLimitOrigin.LocalThrottle), so
     // ReliableClient's terminal-failure handler must not record it a second time.
-    val localRejection = RateLimitError.local("test-provider")
+    val localRejection = RateLimitError.local(ProviderId("test-provider"))
     val mockClient     = new MockClient(() => Left(localRejection))
 
     val config = ReliabilityConfig(
@@ -696,26 +690,26 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    // A rate limit without a retryAfter hint waits RateLimitError.DefaultRetryDelay (30 s); record the
+    // A rate limit without a retryAfter hint waits RetryPolicy.DefaultRateLimitDelay (30 s); record the
     // waits rather than sleeping through them.
     val waits   = scala.collection.mutable.ArrayBuffer.empty[FiniteDuration]
     val metrics = new TestMetricsCollector()
     val reliableClient =
-      new ReliableClient(mockClient, "test-provider", config, Some(metrics), sleep = delay => waits += delay)
+      ReliableClient(mockClient, "test-provider", config).withMetrics(metrics).withSleep(delay => waits += delay)
 
     val result = reliableClient.complete(testConversation)
 
     result shouldBe Left(localRejection)
     mockClient.callCount.get() shouldBe 3
     metrics.recordedErrors shouldBe empty
-    waits.toList shouldBe List(RateLimitError.DefaultRetryDelay, RateLimitError.DefaultRetryDelay)
+    waits.toList shouldBe List(RetryPolicy.DefaultRateLimitDelay, RetryPolicy.DefaultRateLimitDelay)
   }
 
   test("ReliableClient still records a genuine upstream RateLimitError once, on the terminal attempt") {
     // The default origin (UpstreamProvider) is never recorded by anyone else, so
     // ReliableClient must remain the sole recorder for it - the fix above must not
     // silently drop metrics for real provider-side 429s.
-    val upstreamRejection = RateLimitError("anthropic")
+    val upstreamRejection = RateLimitError(ProviderId("anthropic"))
     val mockClient        = new MockClient(() => Left(upstreamRejection))
 
     val config = ReliabilityConfig(
@@ -727,14 +721,14 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
     val waits   = scala.collection.mutable.ArrayBuffer.empty[FiniteDuration]
     val metrics = new TestMetricsCollector()
     val reliableClient =
-      new ReliableClient(mockClient, "anthropic", config, Some(metrics), sleep = delay => waits += delay)
+      ReliableClient(mockClient, "anthropic", config).withMetrics(metrics).withSleep(delay => waits += delay)
 
     val result = reliableClient.complete(testConversation)
 
     result shouldBe Left(upstreamRejection)
     mockClient.callCount.get() shouldBe 2
     metrics.recordedErrors.toList shouldBe List(ErrorKind.RateLimit)
-    waits.toList shouldBe List(RateLimitError.DefaultRetryDelay)
+    waits.toList shouldBe List(RetryPolicy.DefaultRateLimitDelay)
   }
 
   test("ReliableClient.resetCircuitBreaker resets state correctly") {
@@ -746,7 +740,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       deadline = None
     )
 
-    val reliableClient = new ReliableClient(mockClient, "test", config, None)
+    val reliableClient = ReliableClient(mockClient, "test", config)
 
     // Open the circuit
     reliableClient.complete(testConversation)
@@ -764,7 +758,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       circuitBreaker = CircuitBreakerConfig(failureThreshold = 10, recoveryTimeout = 1.minute, successThreshold = 2),
       deadline = None
     )
-    val reliableClient = new ReliableClient(new MockClient(() => Right(testCompletion)), "test", config, None)
+    val reliableClient = ReliableClient(new MockClient(() => Right(testCompletion)), "test", config)
 
     reliableClient.decideRetry(1, TimeoutError("timeout", 1.second, "test")) shouldBe
       RetryDecision.Retry(10.millis)
@@ -776,9 +770,12 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       circuitBreaker = CircuitBreakerConfig(failureThreshold = 10, recoveryTimeout = 1.minute, successThreshold = 2),
       deadline = None
     )
-    val reliableClient = new ReliableClient(new MockClient(() => Right(testCompletion)), "test", config, None)
+    val reliableClient = ReliableClient(new MockClient(() => Right(testCompletion)), "test", config)
 
-    reliableClient.decideRetry(1, AuthenticationError("Invalid API key", "test")) shouldBe RetryDecision.DoNotRetry
+    reliableClient.decideRetry(
+      1,
+      AuthenticationError(ProviderId("test"), "Invalid API key")
+    ) shouldBe RetryDecision.DoNotRetry
   }
 
   test("decideRetry returns DoNotRetry once max attempts are reached") {
@@ -787,7 +784,7 @@ class ReliableClientTest extends AnyFunSuite with Matchers {
       circuitBreaker = CircuitBreakerConfig(failureThreshold = 10, recoveryTimeout = 1.minute, successThreshold = 2),
       deadline = None
     )
-    val reliableClient = new ReliableClient(new MockClient(() => Right(testCompletion)), "test", config, None)
+    val reliableClient = ReliableClient(new MockClient(() => Right(testCompletion)), "test", config)
 
     reliableClient.decideRetry(3, TimeoutError("timeout", 1.second, "test")) shouldBe RetryDecision.DoNotRetry
   }

@@ -34,6 +34,11 @@ import scala.util.chaining.*
  * # Or run with --quick flag for faster execution
  * sbt "samples/runMain org.llm4s.samples.rag.BenchmarkExample --quick"
  * }}}
+ *
+ * @needs provider a configured provider and an embedding model (`EMBEDDING_MODEL`), and the datasets
+ *   (`./scripts/download-datasets.sh sample`)
+ *
+ * @run sbt "samples/runMain org.llm4s.samples.rag.BenchmarkExample [--quick] [--suite name] [dataset-path]"
  */
 object BenchmarkExample {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -82,10 +87,10 @@ object BenchmarkExample {
       given org.llm4s.model.ModelRegistryService = registryService
       llmClient       <- LLMConnect.getClient(providerCfg)
       embeddingResult <- Llm4sConfig.embeddings()
-      (providerName, embCfg) = embeddingResult
-      embeddingClient <- EmbeddingClient.from(providerName, embCfg)
+      embCfg = embeddingResult
+      embeddingClient <- EmbeddingClient.from(embCfg)
       resolveEmbedding = (name: String) =>
-        if (name.equalsIgnoreCase(providerName)) Right(embCfg)
+        if (name.equalsIgnoreCase(embCfg.providerId.asString)) Right(embCfg)
         else Left(ConfigurationError(s"No embedding credentials for provider '$name'"))
     } yield BenchmarkRunner(llmClient, embeddingClient, resolveEmbedding)
 
@@ -152,7 +157,7 @@ object BenchmarkExample {
         val elapsed = (System.currentTimeMillis() - startTime) / 1000.0
 
         // Print console report
-        logger.debug("Benchmark report:\n{}", BenchmarkReport.console(results))
+        logger.info("Benchmark report:\n{}", BenchmarkReport.console(results))
 
         // Save JSON report
         val jsonPath = s"data/results/${suite.name}-${System.currentTimeMillis()}.json"

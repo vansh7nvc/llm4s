@@ -7,8 +7,8 @@ import org.llm4s.llmconnect.spi.{ Llm4sProviderModule, ProviderDescriptor }
  * Registers `llm4s-openai-compatible`'s providers: the generic
  * `openai-compatible` provider, for any endpoint speaking the OpenAI
  * `/chat/completions` API, DeepSeek (`deepseek`), Z.ai (`zai`), OpenRouter
- * (`openrouter`), Mistral (`mistral`) and Cohere (`cohere`, through its
- * OpenAI-compatibility API), each running on
+ * (`openrouter`), Mistral (`mistral`), Cohere (`cohere`, through its
+ * OpenAI-compatibility API) and xAI (`xai`), each running on
  * [[OpenAICompatibleClient]] with its own [[OpenAICompatibleDialect]].
  *
  * Declared in this module's
@@ -28,12 +28,13 @@ import org.llm4s.llmconnect.spi.{ Llm4sProviderModule, ProviderDescriptor }
  */
 @Stable
 final class Llm4sOpenAICompatibleModule extends Llm4sProviderModule:
-  override def chatProviders: Seq[ProviderDescriptor] =
+  override def providers: Seq[ProviderDescriptor] =
     Seq(
       OpenAICompatibleProvider,
       DeepSeekProvider,
       ZaiProvider,
       OpenRouterProvider,
       MistralProvider,
-      CohereProvider
+      CohereProvider,
+      XaiProvider
     )

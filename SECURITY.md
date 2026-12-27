@@ -2,9 +2,24 @@
 
 ## Supported versions
 
-Security fixes are made on the `main` branch and shipped in the latest published release of LLM4S (see
-[Releases](https://github.com/llm4s/llm4s/releases)). Older releases are not patched, so please upgrade to the latest
-release before reporting, and say in your report which version you tested.
+Security fixes are made on the `main` branch and shipped in the **latest published release** of LLM4S (see
+[Releases](https://github.com/llm4s/llm4s/releases)), so please upgrade to the latest release before reporting, and
+say in your report which version you tested. The latest line is 1.0. The previous 1.x minor also gets security fixes
+for three months after its successor is released, and 0.7.x gets critical security fixes until 2027-02-25, three
+months after 1.0.0; every other 0.x release is unsupported. A security patch takes the next release
+slot ahead of any planned release. The current lines and their status are in the
+[support policy](docs/reference/support-policy.md).
+
+How a fix may change the API follows the [compatibility policy](docs/reference/compatibility-policy.md):
+
+- **A Frozen module** is fixed in a patch release without a binary-breaking change wherever that is possible. If
+  closing the vulnerability needs a breaking change, it ships in the next major release, with a migration note.
+- **0.7.x** gets critical fixes only, in a patch release that makes no binary-breaking change to a Frozen module.
+- **Beta and Experimental** modules (see [1.0 Scope](docs/reference/v1-scope.md)) are fixed in the same way, but a
+  fix may change their API in a minor release.
+
+Every published `llm4s-*` module has the same version, so "the latest release" means the same version for every
+module.
 
 ## Reporting a vulnerability
 
@@ -62,3 +77,16 @@ Out of scope:
 
 For secure-coding expectations on contributions, see the security checklist in the
 [security reference](docs/reference/security.md#security-checklist-for-pr-authors).
+
+## Dependencies and SBOMs
+
+Each GitHub Release carries a CycloneDX SBOM for every published module, and the dependencies are scanned for known
+advisories with OSV-Scanner every week and on each pull request that changes them; a pull request that adds a HIGH or
+CRITICAL advisory fails. See [Software Bill of Materials](docs/reference/sbom.md).
+
+## Verifying releases
+
+The Maven Central artifacts are PGP-signed with the release key
+`2246 615C FDEA D8F4 50C0 8555 2550 305A 740B C5E3` (on keyserver.ubuntu.com and keys.openpgp.org). The release
+workflow also attests, from 0.7.0, the build provenance of the jars and POMs, the SBOMs on
+the GitHub Release and the `workspace-runner` image, checked with `gh attestation verify <file> -R llm4s/llm4s`. See [Verifying Releases](docs/reference/verifying-releases.md).

@@ -1,33 +1,54 @@
 package org.llm4s.llmconnect.model
 
+import org.llm4s.llmconnect.model.ToolCallId
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+import java.time.Instant
 
 class CompletionSpec extends AnyFunSuite with Matchers {
 
   // ================================= COMPLETION =================================
 
-  test("Completion.asText returns content") {
+  test("Completion.created is an Instant that round-trips the wire's epoch seconds") {
     val completion = Completion(
       id = "test-id",
-      created = 1234567890L,
-      content = "Hello, world!",
-      model = "gpt-4",
-      message = AssistantMessage("Hello, world!")
+      created = Instant.ofEpochSecond(1677652288L),
+      model = ModelName("gpt-4"),
+      message = AssistantMessage("hi")
     )
 
-    completion.asText shouldBe "Hello, world!"
+    completion.created shouldBe Instant.parse("2023-03-01T06:31:28Z")
+    completion.created.getEpochSecond shouldBe 1677652288L
+  }
+
+  test("Completion.withCreated replaces only the creation time") {
+    val base = Completion(
+      id = "test-id",
+      created = Instant.EPOCH,
+      model = ModelName("gpt-4"),
+      message = AssistantMessage("hi")
+    )
+    val at      = Instant.parse("2026-10-23T12:00:00Z")
+    val updated = base.withCreated(at)
+
+    updated.created shouldBe at
+    updated shouldBe Completion(
+      id = "test-id",
+      created = at,
+      model = ModelName("gpt-4"),
+      message = AssistantMessage("hi")
+    )
+    base.created shouldBe Instant.EPOCH
   }
 
   test("Completion.hasToolCalls returns true when tool calls present") {
-    val toolCall = ToolCall("call-1", "get_weather", ujson.Obj("location" -> "NYC"))
+    val toolCall = ToolCall(ToolCallId("call-1"), "get_weather", ujson.Obj("location" -> "NYC"))
     val completion = Completion(
       id = "test-id",
-      created = 1234567890L,
-      content = "",
-      model = "gpt-4",
-      message = AssistantMessage(None, Seq(toolCall)),
-      toolCalls = List(toolCall)
+      created = Instant.ofEpochSecond(1234567890L),
+      model = ModelName("gpt-4"),
+      message = AssistantMessage(None, Seq(toolCall))
     )
 
     completion.hasToolCalls shouldBe true
@@ -36,9 +57,8 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("Completion.hasToolCalls returns false when no tool calls") {
     val completion = Completion(
       id = "test-id",
-      created = 1234567890L,
-      content = "Hello",
-      model = "gpt-4",
+      created = Instant.ofEpochSecond(1234567890L),
+      model = ModelName("gpt-4"),
       message = AssistantMessage("Hello")
     )
 
@@ -48,9 +68,8 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("Completion.hasThinking returns true when thinking content present") {
     val completion = Completion(
       id = "test-id",
-      created = 1234567890L,
-      content = "The answer is 4",
-      model = "claude-3",
+      created = Instant.ofEpochSecond(1234567890L),
+      model = ModelName("claude-3"),
       message = AssistantMessage("The answer is 4").withThinking("Let me calculate 2 + 2...")
     )
 
@@ -60,9 +79,8 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("Completion.hasThinking returns true when the only thinking is redacted") {
     val completion = Completion(
       id = "test-id",
-      created = 1234567890L,
-      content = "The answer is 4",
-      model = "claude-3",
+      created = Instant.ofEpochSecond(1234567890L),
+      model = ModelName("claude-3"),
       message = AssistantMessage("The answer is 4").withThinking(Seq(ThinkingBlock.Redacted("opaque")))
     )
 
@@ -73,9 +91,8 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("Completion.hasThinking returns false when thinking is empty") {
     val completion = Completion(
       id = "test-id",
-      created = 1234567890L,
-      content = "Hello",
-      model = "gpt-4",
+      created = Instant.ofEpochSecond(1234567890L),
+      model = ModelName("gpt-4"),
       message = AssistantMessage("Hello").withThinking("")
     )
 
@@ -85,9 +102,8 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("Completion.fullContent includes thinking when present") {
     val completion = Completion(
       id = "test-id",
-      created = 1234567890L,
-      content = "The answer is 4",
-      model = "claude-3",
+      created = Instant.ofEpochSecond(1234567890L),
+      model = ModelName("claude-3"),
       message = AssistantMessage("The answer is 4").withThinking("Let me think...")
     )
 
@@ -99,9 +115,8 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("Completion.fullContent returns only content when no thinking") {
     val completion = Completion(
       id = "test-id",
-      created = 1234567890L,
-      content = "Hello",
-      model = "gpt-4",
+      created = Instant.ofEpochSecond(1234567890L),
+      model = ModelName("gpt-4"),
       message = AssistantMessage("Hello")
     )
 
@@ -158,7 +173,7 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("StreamedChunk.hasThinking returns true when thinking delta present") {
     val chunk = StreamedChunk(
       id = "msg-1",
-      content = None,
+      contentDelta = None,
       thinkingDelta = Some("Thinking...")
     )
 
@@ -168,7 +183,7 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("StreamedChunk.hasContent returns true when content present") {
     val chunk = StreamedChunk(
       id = "msg-1",
-      content = Some("Hello")
+      contentDelta = Some("Hello")
     )
 
     chunk.hasContent shouldBe true
@@ -177,47 +192,9 @@ class CompletionSpec extends AnyFunSuite with Matchers {
   test("StreamedChunk.hasContent returns false when content is empty") {
     val chunk = StreamedChunk(
       id = "msg-1",
-      content = Some("")
+      contentDelta = Some("")
     )
 
     chunk.hasContent shouldBe false
-  }
-
-  // ================================= COMPLETION CHUNK =================================
-
-  test("CompletionChunk.isComplete returns true when finishReason is set") {
-    val chunk = CompletionChunk(
-      id = "chunk-1",
-      finishReason = Some("stop")
-    )
-
-    chunk.isComplete shouldBe true
-  }
-
-  test("CompletionChunk.isComplete returns false when finishReason is None") {
-    val chunk = CompletionChunk(
-      id = "chunk-1",
-      content = Some("Hello")
-    )
-
-    chunk.isComplete shouldBe false
-  }
-
-  test("CompletionChunk.asText returns content or empty string") {
-    val chunkWithContent    = CompletionChunk(id = "chunk-1", content = Some("Hello"))
-    val chunkWithoutContent = CompletionChunk(id = "chunk-2")
-
-    chunkWithContent.asText shouldBe "Hello"
-    chunkWithoutContent.asText shouldBe ""
-  }
-
-  // ================================= CHUNK DELTA =================================
-
-  test("ChunkDelta.empty creates empty delta") {
-    val delta = ChunkDelta.empty
-
-    delta.content shouldBe None
-    delta.role shouldBe None
-    delta.toolCalls shouldBe empty
   }
 }

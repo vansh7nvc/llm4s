@@ -1,6 +1,6 @@
 package org.llm4s.context
 
-import org.llm4s.annotation.Stable
+import org.llm4s.annotation.Experimental
 import org.llm4s.error.ContextError
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
@@ -36,6 +36,8 @@ import org.slf4j.LoggerFactory
  * When the combined size of all `[HISTORY_SUMMARY]` messages exceeds the cap,
  * [[squeezeDigest]] makes one LLM API call per `[HISTORY_SUMMARY]` message (the cap
  * is a combined budget, not a per-message threshold). Budget for this accordingly.
+ * The calls are made one digest after another and stop at the first that fails:
+ * the squeeze then returns that error, and no call is made for the digests after it.
  *
  * ==Pipeline Position==
  *
@@ -50,7 +52,7 @@ import org.slf4j.LoggerFactory
  * @see [[DeterministicCompressor]] for the cheaper alternative with no API calls
  * @see [[ContextManager]] for the orchestrator that chooses when to invoke each step
  */
-@Stable
+@Experimental
 object LLMCompressor {
   private val logger = LoggerFactory.getLogger(getClass)
 
@@ -72,8 +74,9 @@ object LLMCompressor {
    * @param tokenCounter Token counter calibrated to the target model's tokenizer
    * @param llmClient    LLM client used to perform the compression inference call
    * @param capTokens    Maximum allowed tokens for all digest messages combined
-   * @return             Compressed messages on success, or a
-   *                     [[org.llm4s.error.ContextError]] if the LLM call fails
+   * @return             Compressed messages on success (a digest is kept as it is when the model's reply is blank,
+   *                     cut off at its token limit, or not shorter in tokens), or a [[org.llm4s.error.ContextError]] if
+   *                     an LLM call fails, in which case no call is made for the digests after it
    */
   def squeezeDigest(
     messages: Seq[Message],
@@ -84,7 +87,7 @@ object LLMCompressor {
     logger.info(s"Starting LLM digest squeeze with cap: $capTokens tokens")
 
     // Find [HISTORY_SUMMARY] messages first
-    val (digestMessages, otherMessages) = messages.partition(isHistoryDigestMessage)
+    val digestMessages = messages.filter(HistorySummaryMarker.isDigest)
 
     if (digestMessages.isEmpty) {
       logger.debug("No [HISTORY_SUMMARY] messages found for digest compression")
@@ -101,33 +104,38 @@ object LLMCompressor {
     logger.info(s"Found ${digestMessages.length} [HISTORY_SUMMARY] messages to squeeze")
 
     for {
-      compressedDigests <- compressDigestMessages(digestMessages, llmClient)
-      finalMessages     = otherMessages ++ compressedDigests
+      compressedDigests <- compressDigestMessages(digestMessages, tokenCounter, llmClient)
+      finalMessages     = reinsertDigests(messages, compressedDigests)
       finalDigestTokens = compressedDigests.map(tokenCounter.countMessage).sum
       _                 = logger.info(s"Digest squeeze complete: $digestTokens → $finalDigestTokens tokens")
     } yield finalMessages
   }
 
-  private def isHistoryDigestMessage(message: Message): Boolean =
-    message.content.contains("[HISTORY_SUMMARY]")
+  // `compressedDigests` has one entry per digest in `messages`, in the same order (compressDigestMessages
+  // maps each digest to exactly one replacement). Walking `messages` and substituting each digest in turn
+  // keeps every other message at its original position, instead of moving every digest to the end.
+  private def reinsertDigests(messages: Seq[Message], compressedDigests: Seq[Message]): Seq[Message] = {
+    val replacements = compressedDigests.iterator
+    messages.map(m => if (HistorySummaryMarker.isDigest(m)) replacements.next() else m)
+  }
 
+  // One call per digest, in order. Once a call fails the squeeze fails with it, so `flatMap` makes no call for the
+  // digests after it: those calls would only be paid for and their results thrown away.
   private def compressDigestMessages(
     digestMessages: Seq[Message],
+    tokenCounter: ConversationTokenCounter,
     llmClient: LLMClient
   ): Result[Seq[Message]] =
-    digestMessages
-      .map(compressSingleDigest(_, llmClient))
-      .foldLeft[Result[Seq[Message]]](Right(Seq.empty)) {
-        case (Right(acc), Right(msg)) => Right(acc :+ msg)
-        case (Left(err), _)           => Left(err)
-        case (_, Left(err))           => Left(err)
-      }
+    digestMessages.foldLeft[Result[Seq[Message]]](Right(Seq.empty)) { (compressed, digest) =>
+      compressed.flatMap(acc => compressSingleDigest(digest, tokenCounter, llmClient).map(acc :+ _))
+    }
 
   private def compressSingleDigest(
     digestMessage: Message,
+    tokenCounter: ConversationTokenCounter,
     llmClient: LLMClient
   ): Result[Message] = {
-    val digestContent = extractDigestContent(digestMessage.content)
+    val digestContent = HistorySummaryMarker.unwrap(digestMessage.content)
 
     val compressionConversation = Conversation(
       Seq(
@@ -146,19 +154,28 @@ object LLMCompressor {
         ContextError.llmCompressionFailed("digest", s"LLM call failed: ${error.message}")
       }
       .map { completion =>
-        val compressedDigest = s"[HISTORY_SUMMARY]\n${completion.message.content}"
-        digestMessage match {
-          case _: SystemMessage => SystemMessage(compressedDigest)
-          case _: UserMessage   => UserMessage(compressedDigest)
-          case _                => UserMessage(compressedDigest) // Fallback
+        val compressed = completion.message.content
+        if (compressed.trim.isEmpty) {
+          logger.warn("Digest compression returned a blank reply; keeping the digest as it is")
+          digestMessage
+        } else if (completion.finishReason == FinishReason.Length) {
+          logger.warn("Digest compression was cut off at its token limit; keeping the digest as it is")
+          digestMessage
+        } else {
+          // a digest is always a SystemMessage (HistorySummaryMarker.isDigest), so its replacement is one too
+          val replacement = SystemMessage(HistorySummaryMarker.wrap(compressed))
+          // a reply that restates or expands the digest compresses nothing: the digest is kept, so the step that
+          // exists to shrink the history never grows it
+          val digestTokens = tokenCounter.countMessage(digestMessage)
+          val replyTokens  = tokenCounter.countMessage(replacement)
+          if (replyTokens >= digestTokens) {
+            logger.warn(
+              s"Digest compression returned a reply of $replyTokens tokens for a digest of $digestTokens; keeping the digest as it is"
+            )
+            digestMessage
+          } else replacement
         }
       }
   }
-
-  private def extractDigestContent(messageContent: String): String =
-    messageContent.split("\n", 2) match {
-      case Array(header, content) if header.contains("[HISTORY_SUMMARY]") => content
-      case _                                                              => messageContent
-    }
 
 }

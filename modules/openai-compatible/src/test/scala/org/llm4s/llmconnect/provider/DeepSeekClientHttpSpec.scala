@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import org.llm4s.error.{ AuthenticationError, RateLimitError, ServiceError }
 import org.llm4s.llmconnect.{ ProviderExchange, ProviderExchangeLogging, ProviderExchangeSink }
 import org.llm4s.llmconnect.config.DeepSeekConfig
@@ -25,9 +28,9 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
 
   private def localConfig(baseUrl: String): DeepSeekConfig =
     DeepSeekConfig(
-      apiKey = "test-key",
-      model = "deepseek-chat",
-      baseUrl = baseUrl,
+      apiKey = Secret("test-key"),
+      model = ModelName("deepseek-chat"),
+      baseUrl = BaseUrl(baseUrl),
       contextWindow = 128000,
       reserveCompletion = 8192
     )
@@ -48,7 +51,7 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
       result.isRight shouldBe true
       val completion = result.toOption.get
       completion.content shouldBe "Hello from DeepSeek!"
-      completion.model shouldBe "deepseek-chat"
+      completion.model shouldBe ModelName("deepseek-chat")
       completion.id shouldBe "chatcmpl-test"
       completion.usage shouldBe defined
       completion.usage.get.promptTokens shouldBe 10
@@ -56,7 +59,34 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
       completion.usage.get.totalTokens shouldBe 15
     }
 
-  it should "record a provider exchange when logging is enabled" in
+  it should "post to /chat/completions when the base URL ends in a slash" in {
+    val paths = ListBuffer.empty[String]
+    withServer("/") { exchange =>
+      paths.synchronized(paths += exchange.getRequestURI.getPath)
+      sendJsonResponse(exchange, 200, openAICompletion("Hello from DeepSeek!", "deepseek-chat"))
+    } { baseUrl =>
+      val client = new DeepSeekClient(localConfig(baseUrl + "/"))
+      val result = client.complete(conversation, CompletionOptions())
+
+      result.map(_.content) shouldBe Right("Hello from DeepSeek!")
+      paths.synchronized(paths.toList) shouldBe List("/chat/completions")
+    }
+  }
+
+  "DeepSeekClient.validate" should "send its GET to /models when the base URL ends in a slash" in {
+    val paths = ListBuffer.empty[String]
+    withServer("/") { exchange =>
+      paths.synchronized(paths += exchange.getRequestURI.getPath)
+      sendJsonResponse(exchange, 200, """{"object":"list","data":[]}""")
+    } { baseUrl =>
+      val client = new DeepSeekClient(localConfig(baseUrl + "/"))
+
+      client.validate() shouldBe Right(())
+      paths.synchronized(paths.toList) shouldBe List("/models")
+    }
+  }
+
+  "DeepSeekClient.complete" should "record a provider exchange when logging is enabled" in
     withServer("/chat/completions") { exchange =>
       sendJsonResponse(exchange, 200, openAICompletion("DeepSeek logged response", "deepseek-chat"))
     } { baseUrl =>
@@ -67,7 +97,7 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
 
       val client = new DeepSeekClient(
         localConfig(baseUrl),
-        exchangeLogging = ProviderExchangeLogging.enabled(sink)
+        exchangeLogging = ProviderExchangeLogging.Enabled(sink)
       )
       val result = client.complete(conversation, CompletionOptions())
 
@@ -75,7 +105,7 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
       recorded should have size 1
 
       val exchange = recorded.head
-      exchange.provider shouldBe "deepseek"
+      exchange.provider.asString shouldBe "deepseek"
       exchange.model shouldBe Some("deepseek-chat")
       exchange.requestBody should include("\"messages\"")
       exchange.requestBody should include("hello")
@@ -117,7 +147,7 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
       sendJsonResponse(exchange, 429, """{"error":"Rate limit exceeded"}""")
     } { baseUrl =>
       new DeepSeekClient(localConfig(baseUrl)).complete(conversation, CompletionOptions()) match {
-        case Left(err: RateLimitError) => err.retryDelay shouldBe Some(5.seconds)
+        case Left(err: RateLimitError) => err.retryAfter shouldBe Some(5.seconds)
         case other                     => fail(s"Expected RateLimitError, got: $other")
       }
     }
@@ -127,8 +157,8 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
       exchange.getResponseHeaders.add("retry-after", "7")
       sendJsonResponse(exchange, 429, """{"error":"Rate limit exceeded"}""")
     } { baseUrl =>
-      new DeepSeekClient(localConfig(baseUrl)).streamComplete(conversation, CompletionOptions(), _ => ()) match {
-        case Left(err: RateLimitError) => err.retryDelay shouldBe Some(7.seconds)
+      new DeepSeekClient(localConfig(baseUrl)).streamComplete(conversation, CompletionOptions())(_ => ()) match {
+        case Left(err: RateLimitError) => err.retryAfter shouldBe Some(7.seconds)
         case other                     => fail(s"Expected RateLimitError, got: $other")
       }
     }
@@ -154,7 +184,7 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
     } { baseUrl =>
       val client = new DeepSeekClient(localConfig(baseUrl))
       val chunks = scala.collection.mutable.ListBuffer.empty[StreamedChunk]
-      val result = client.streamComplete(conversation, CompletionOptions(), c => chunks += c)
+      val result = client.streamComplete(conversation, CompletionOptions())(c => chunks += c)
 
       result.isRight shouldBe true
       val completion = result.toOption.get
@@ -167,12 +197,12 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
       sendSseResponse(exchange, openAISseBody(Seq("test"), "deepseek-chat"))
     } { baseUrl =>
       val client = new DeepSeekClient(localConfig(baseUrl))
-      val result = client.streamComplete(conversation, CompletionOptions(), _ => ())
+      val result = client.streamComplete(conversation, CompletionOptions())(_ => ())
 
       result.isRight shouldBe true
       val completion = result.toOption.get
       completion.content shouldBe "test"
-      completion.model shouldBe "deepseek-chat"
+      completion.model shouldBe ModelName("deepseek-chat")
     }
 
   it should "record provider exchanges for streaming responses when logging is enabled" in
@@ -186,13 +216,13 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
 
       val client = new DeepSeekClient(
         localConfig(baseUrl),
-        exchangeLogging = ProviderExchangeLogging.enabled(sink)
+        exchangeLogging = ProviderExchangeLogging.Enabled(sink)
       )
-      val result = client.streamComplete(conversation, CompletionOptions(), _ => ())
+      val result = client.streamComplete(conversation, CompletionOptions())(_ => ())
 
       result.isRight shouldBe true
       recorded should have size 1
-      recorded.head.provider shouldBe "deepseek"
+      recorded.head.provider.asString shouldBe "deepseek"
       recorded.head.requestBody should include("\"stream\":true")
       recorded.head.responseBody.value should include("data:")
       recorded.head.responseBody.value should include("Hello")
@@ -208,7 +238,7 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
     withServer("/chat/completions")(exchange => sendJsonResponse(exchange, 401, """{"error":"Invalid API key"}""")) {
       baseUrl =>
         val client = new DeepSeekClient(localConfig(baseUrl))
-        val result = client.streamComplete(conversation, CompletionOptions(), _ => ())
+        val result = client.streamComplete(conversation, CompletionOptions())(_ => ())
 
         result.isLeft shouldBe true
         result.swap.toOption.get shouldBe an[AuthenticationError]
@@ -222,7 +252,7 @@ class DeepSeekClientHttpSpec extends AnyFlatSpec with Matchers {
     } { baseUrl =>
       val client     = new DeepSeekClient(localConfig(baseUrl))
       var chunkCount = 0
-      val result     = client.streamComplete(conversation, CompletionOptions(), _ => chunkCount += 1)
+      val result     = client.streamComplete(conversation, CompletionOptions())(_ => chunkCount += 1)
 
       result.isRight shouldBe true
       chunkCount shouldBe 0

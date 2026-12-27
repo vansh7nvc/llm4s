@@ -1,18 +1,12 @@
 package org.llm4s.llmconnect.provider
 
 import com.sun.net.httpserver.HttpExchange
-import org.llm4s.config.ProvidersConfigModel.NamedProviderConfig
+import org.llm4s.config.NamedProviderConfig
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.config.WatsonXConfig
 import org.llm4s.llmconnect.spi.ProviderRegistry
-import org.llm4s.testkit.LocalProviderTestServer.{
-  holdOpen,
-  sendJsonResponse,
-  sendSseResponse,
-  streamThenHold,
-  withServer
-}
-import org.llm4s.testkit.{ ProviderModuleChecks, ProviderTestConfig }
+import org.llm4s.testkit.LocalProviderTestServer.{ holdOpen, sendJsonResponse, streamThenHold, withServer }
+import org.llm4s.testkit.{ ContentPartCase, ProviderModuleChecks, ProviderTestConfig }
 import org.llm4s.types.ProviderModelTypes.*
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -29,8 +23,8 @@ class Llm4sWatsonXModuleSpec extends AnyWordSpec with Matchers with ProviderModu
   private val tokenBody = """{"access_token":"iam-token","expires_in":3600}"""
 
   private val sseBody: String = Seq(
-    """{"results":[{"generated_text":"Hi","generated_token_count":1,"input_token_count":4,"stop_reason":"not_finished"}]}""",
-    """{"results":[{"generated_text":"!","generated_token_count":2,"input_token_count":4,"stop_reason":"eos_token"}]}"""
+    """{"choices":[{"delta":{"content":"Hi"},"finish_reason":null}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}""",
+    """{"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"""
   ).map(data => s"id: 1\nevent: message\ndata: $data\n\n").mkString
 
   private def section(baseUrl: String): NamedProviderConfig =
@@ -60,7 +54,7 @@ class Llm4sWatsonXModuleSpec extends AnyWordSpec with Matchers with ProviderModu
 
     "contribute the chat provider under the id watsonx and no embeddings" in {
       val module = new Llm4sWatsonXModule
-      module.chatProviders shouldBe Seq(WatsonXProvider)
+      module.providers shouldBe Seq(WatsonXProvider)
       module.embeddingProviders shouldBe empty
       WatsonXProvider.id.asString shouldBe "watsonx"
     }
@@ -89,7 +83,7 @@ class Llm4sWatsonXModuleSpec extends AnyWordSpec with Matchers with ProviderModu
       )
       loaded match
         case Right(config: WatsonXConfig) =>
-          config.apiKey shouldBe "env-key"
+          config.apiKey.reveal shouldBe "env-key"
           config.projectId shouldBe "p-1"
           config.baseUrl shouldBe WatsonXConfig.DEFAULT_BASE_URL
           config.apiVersion shouldBe WatsonXConfig.DEFAULT_API_VERSION
@@ -113,9 +107,13 @@ class Llm4sWatsonXModuleSpec extends AnyWordSpec with Matchers with ProviderModu
 
   "a client built by the watsonx descriptor" should {
 
-    "complete through the IAM exchange and the generation endpoint" in {
+    "send complete and streamComplete through a supplied HTTP client, and leave it open (#2341)" in {
+      assertUsesSuppliedHttpClient(WatsonXProvider, section("http://localhost:1"))
+    }
+
+    "complete through the IAM exchange and the chat endpoint" in {
       val body =
-        """{"id":"gen-1","results":[{"generated_text":"Hello there","generated_token_count":3,"input_token_count":5}]}"""
+        """{"id":"gen-1","choices":[{"index":0,"message":{"role":"assistant","content":"Hello there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"""
       withServer("/")(routed(sendJsonResponse(_, 200, body))) { baseUrl =>
         clientAt(baseUrl).complete(
           org.llm4s.llmconnect.model.Conversation(Seq(org.llm4s.llmconnect.model.UserMessage("Hi")))
@@ -127,8 +125,55 @@ class Llm4sWatsonXModuleSpec extends AnyWordSpec with Matchers with ProviderModu
       }
     }
 
-    "actually stream, not silently fall back to complete()" in {
-      withServer("/")(routed(sendSseResponse(_, sseBody)))(baseUrl => assertStreams(clientAt(baseUrl)))
+    "send text and inline images, and refuse every other content part before the IAM exchange" in {
+      val body =
+        """{"id":"gen-1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"""
+      // a provider's 400 or 413 - a vendor limit llm4s leaves to it - is a typed error with its message
+      assertProviderRejectionIsTyped((exchange, status, message) =>
+        routed(
+          sendJsonResponse(
+            _,
+            status,
+            ujson.Obj("errors" -> ujson.Arr(ujson.Obj("code" -> "bad", "message" -> message))).render()
+          )
+        )(exchange)
+      )(clientAt)
+      assertContentParts("watsonx", routed(sendJsonResponse(_, 200, body)))(ContentPartCase.UserImageInline)(clientAt)
+    }
+
+    "report how each reply ended, on complete and on a stream alike, and really stream (RFC 0009)" in {
+      assertModelCallContract(WatsonXContractFixtures.replies(routed))(clientAt)
+    }
+
+    "validate by exchanging the API key at IAM, afresh on every call (#2855)" in {
+      assertValidates(
+        sendJsonResponse(_, 200, tokenBody),
+        (exchange, status, message) =>
+          sendJsonResponse(exchange, status, ujson.Obj("errorCode" -> "BXNIM0415E", "errorMessage" -> message).render())
+      )(clientAt)
+
+      val seen = new java.util.concurrent.ConcurrentLinkedQueue[(String, String)]()
+      withServer("/") { exchange =>
+        val body = new String(exchange.getRequestBody.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+        seen.add(s"${exchange.getRequestMethod} ${exchange.getRequestURI.getPath}" -> body)
+        sendJsonResponse(exchange, 200, tokenBody)
+      } { baseUrl =>
+        val client = clientAt(baseUrl)
+        client.validate() shouldBe Right(())
+        // a cached token would hide a key revoked since: each call asks IAM again
+        client.validate() shouldBe Right(())
+        client.close()
+      }
+      val exchangeBody = "grant_type=urn%3Aibm%3Aparams%3Aoauth%3Agrant-type%3Aapikey&apikey=test-key"
+      seen.toArray.toSeq shouldBe Seq.fill(2)(s"POST $IamPath" -> exchangeBody)
+
+      // IAM answers a key it does not know with a 400
+      withServer("/")(sendJsonResponse(_, 400, """{"errorCode":"BXNIM0415E","errorMessage":"not found"}""")) {
+        baseUrl =>
+          val client = clientAt(baseUrl)
+          client.validate() should matchPattern { case Left(_: org.llm4s.error.AuthenticationError) => }
+          client.close()
+      }
     }
 
     "return CancelledError when a call is interrupted" in {

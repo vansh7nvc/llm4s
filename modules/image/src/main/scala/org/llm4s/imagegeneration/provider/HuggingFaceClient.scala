@@ -1,6 +1,7 @@
 package org.llm4s.imagegeneration.provider
 
 import org.llm4s.imagegeneration._
+import org.llm4s.security.Secret
 
 import java.time.Instant
 import java.nio.file.Path
@@ -9,24 +10,29 @@ import scala.util.Try
 import scala.concurrent.duration.*
 import scala.concurrent.{ Future, ExecutionContext, blocking }
 import org.llm4s.error.LLMError
+import org.llm4s.llmconnect.config.ProviderConfig
 import org.llm4s.util.Redaction
 
+import java.util.concurrent.ThreadLocalRandom
+
 /**
- * HuggingFace Inference API client for image generation.
+ * Hugging Face Inference Providers client for image generation, through Hugging Face's own `hf-inference` provider.
  *
- * This client provides access to HuggingFace's hosted diffusion models through their
- * Inference API. It supports popular models like Stable Diffusion and other text-to-image
- * models available on the HuggingFace Hub.
+ * It posts the documented text-to-image request (`inputs` plus `parameters`) to
+ * `<baseUrl>/models/<model>` on the Inference Providers router and reads the image back as raw bytes
+ * ([[https://huggingface.co/docs/inference-providers/tasks/text-to-image text-to-image task]]). The legacy
+ * `api-inference.huggingface.co` host is not used. The model must be one `hf-inference` serves for text-to-image;
+ * models served only by third-party providers (fal, Replicate, ...) need those providers' own request formats.
  *
- * @param config Configuration containing API key and model settings
+ * @param config Configuration containing API key, model and base URL
  *
  * @example
  * {{{
  * val config = HuggingFaceConfig(
- *   apiKey = "your-hf-token",
- *   model = "stabilityai/stable-diffusion-2-1"
+ *   apiKey = Secret("your-hf-token"),
+ *   model = "stabilityai/stable-diffusion-3-medium-diffusers"
  * )
- * val client = new HuggingFaceClient(config)
+ * val client = new HuggingFaceClient(config, HttpClient())
  *
  * client.generateImage("a beautiful sunset over mountains") match {
  *   case Right(image) => println(s"Generated image: $${image.size}")
@@ -71,6 +77,10 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
   def validateCount(count: Int): Either[LLMError, Int] =
     Either.cond(count > 0 && count <= 4, count, ImageValidationError("Count must be between 1 and 4 for HuggingFace"))
 
+  /** A blank token would be sent as `Authorization: Bearer `: refused before any request. */
+  private def requireApiKey(key: Secret): Either[LLMError, Unit] =
+    ProviderConfig.nonEmpty("Hugging Face image", "apiKey", key.reveal)
+
   /**
    * Base64-encodes raw image bytes received directly from the HTTP layer.
    *
@@ -86,51 +96,16 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
   def convertToBase64(imageBytes: Array[Byte]): Either[LLMError, String] = Try {
     Base64.getEncoder.encodeToString(imageBytes)
   }.toEither.left.map(exception =>
-    ImageErrors.fromThrowable(exception, "huggingface-image.request")(ex => ImageServiceError(ex.getMessage, 500))
+    ImageErrors.fromThrowable(exception, "huggingface-image.request")(ImageUnknownError.apply)
   )
 
   /**
-   * Generates multiple images based on the given text prompt using predefined options and base64-encoded image data.
+   * Generate `count` images from a text prompt, one request each: `hf-inference` returns one image per request.
    *
-   * This method creates a sequence of `GeneratedImage` objects by iteratively adding offsets to the provided seed
-   * (if present in the options). It handles errors by returning an `ImageGenerationError` wrapped in an `Either`.
-   *
-   * @param prompt     The text description of the images to be generated.
-   * @param count      The number of images to generate. Ensures the specified number of iterations in the generation process.
-   * @param options    Optional parameters for image generation, including size, format, seed, guidance scale, etc.
-   * @param base64Data The base64-encoded image data that will be used to populate each generated image.
-   * @return Either an `ImageGenerationError` in case of a generation issue, or an `IndexedSeq` of `GeneratedImage` objects
-   *         containing all successfully created images.
-   */
-  def generateAllImages(
-    prompt: String,
-    count: Int,
-    options: ImageGenerationOptions = ImageGenerationOptions(),
-    base64Data: String
-  ): Either[LLMError, IndexedSeq[GeneratedImage]] = Try {
-    logger.debug("Generating {} image(s) with HuggingFace: '{}'", count, prompt)
-
-    val images = (1 to count).map { i =>
-      GeneratedImage(
-        data = base64Data,
-        format = options.format,
-        size = options.size,
-        prompt = prompt,
-        seed = options.seed.map(_ + i),
-        createdAt = Instant.now()
-      )
-    }
-    (1 to count).foreach(i => logger.debug("Generated image: {}", i))
-    images
-  }.toEither.left.map(exception =>
-    ImageErrors.fromThrowable(exception, "huggingface-image.request")(ex => ImageServiceError(ex.getMessage, 500))
-  )
-
-  /**
-   * Generate multiple images from a text prompt using HuggingFace Inference API.
-   *
-   * Note: HuggingFace Inference API typically returns one image per request, so multiple
-   * images are generated by making the same request multiple times with different seeds.
+   * Each request carries its own seed, and each image reports the seed it was generated with: with
+   * `options.seed = Some(s)` the requests send `s`, `s + 1`, ...; with no seed a single image is left to the server
+   * (and reports `None`), while several images get a random seed each, so they differ and can be reproduced. The
+   * first failed request fails the call.
    *
    * @param prompt The text description of the images to generate
    * @param count Number of images to generate (1-4)
@@ -143,19 +118,46 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
     options: ImageGenerationOptions = ImageGenerationOptions()
   ): Either[LLMError, Seq[GeneratedImage]] = {
 
-    val result: Either[LLMError, IndexedSeq[GeneratedImage]] = for {
-      prompt     <- validatePrompt(prompt)
-      count      <- validateCount(count)
-      payload    <- buildPayload(prompt, options)
-      rawBytes   <- makeHttpRequest(payload)
-      base64Data <- convertToBase64(rawBytes)
-      images     <- generateAllImages(prompt, count, options, base64Data)
+    val result: Either[LLMError, Seq[GeneratedImage]] = for {
+      prompt <- validatePrompt(prompt)
+      count  <- validateCount(count)
+      // one key per operation: the one checked is the one sent with every image's request
+      apiKey <- config.currentApiKey()
+      _      <- requireApiKey(apiKey)
+      _ = logger.debug("Generating {} image(s) with HuggingFace: '{}'", count, prompt.take(100))
+      images <- HuggingFaceClient
+        .seedsFor(options.seed, count)
+        .foldLeft[Either[LLMError, Vector[GeneratedImage]]](Right(Vector.empty)) { (done, seed) =>
+          done.flatMap(images => generateOne(prompt, options.copy(seed = seed), apiKey).map(images :+ _))
+        }
     } yield images
 
     result.left.foreach(error => logger.error("Error generating images: {}", error.message))
 
     result
   }
+
+  // One request, one image, described by its own bytes.
+  private def generateOne(
+    prompt: String,
+    options: ImageGenerationOptions,
+    apiKey: Secret
+  ): Either[LLMError, GeneratedImage] =
+    for {
+      payload    <- buildPayload(prompt, options)
+      rawBytes   <- makeHttpRequest(payload, apiKey)
+      base64Data <- convertToBase64(rawBytes)
+    } yield {
+      val sniffed = ImageBytes.sniff(rawBytes)
+      GeneratedImage(
+        data = base64Data,
+        format = sniffed.format.getOrElse(options.format),
+        size = sniffed.size.getOrElse(options.size),
+        prompt = prompt,
+        seed = options.seed,
+        createdAt = Instant.now()
+      )
+    }
 
   /**
    * Edit an existing image based on a prompt and optional mask.
@@ -204,19 +206,32 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
     }.recover { case ex => Left(ImageErrors.fromThrowable(ex, "huggingface-image.request")(ImageUnknownError.apply)) }
 
   /**
-   * Check the health status of the HuggingFace Inference API.
+   * Check whether Hugging Face's `hf-inference` provider serves the configured model.
+   *
+   * Reads the model's provider mapping from the Hub API
+   * (`GET https://huggingface.co/api/models/<model>?expand[]=inferenceProviderMapping`,
+   * [[https://huggingface.co/docs/inference-providers/hub-api#get-model-providers Hub API]]): healthy when
+   * `hf-inference` is listed with status `live`, degraded when it is missing, staging or the Hub answers with an error.
+   * With a `baseUrl` other than [[HuggingFaceConfig.DefaultBaseUrl]] (a proxy or private endpoint) the Hub is not
+   * asked and the token goes nowhere: the status is `Unknown`.
    *
    * @return Either an error or the current service status
    */
-  override def health(): Either[LLMError, ServiceStatus] = {
-    val testUrl = s"https://api-inference.huggingface.co/models/${config.model}"
-    val headers = Map(
-      "Authorization" -> s"Bearer ${config.apiKey}",
-      "Content-Type"  -> "application/json"
-    )
+  override def health(): Either[LLMError, ServiceStatus] =
+    if (config.baseUrl.stripSuffix("/") != HuggingFaceConfig.DefaultBaseUrl)
+      Right(
+        ServiceStatus(
+          HealthStatus.Unknown,
+          s"Not checked: baseUrl ${config.baseUrl} is not Hugging Face's router, so the Hub is not asked (and the token not sent to huggingface.co)"
+        )
+      )
+    else hubHealth()
+
+  private def hubHealth(): Either[LLMError, ServiceStatus] = config.currentApiKey().flatMap { apiKey =>
+    val headers = Map("Authorization" -> s"Bearer ${apiKey.reveal}")
 
     httpClient
-      .get(testUrl, headers, 10.seconds)
+      .get(HuggingFaceClient.providerMappingUrl(config.model), headers, 10.seconds)
       .toEither
       .left
       .map(e =>
@@ -225,9 +240,17 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
         )
       )
       .map { response =>
-        if (response.statusCode == 200)
-          ServiceStatus(HealthStatus.Healthy, "HuggingFace Inference API is responding")
-        else ServiceStatus(HealthStatus.Degraded, s"Service returned status code: ${response.statusCode}")
+        if (response.statusCode != 200)
+          ServiceStatus(HealthStatus.Degraded, s"Service returned status code: ${response.statusCode}")
+        else
+          HuggingFaceClient.hfInferenceStatus(response.body) match {
+            case Some("live") =>
+              ServiceStatus(HealthStatus.Healthy, s"hf-inference serves ${config.model}")
+            case Some(other) =>
+              ServiceStatus(HealthStatus.Degraded, s"hf-inference lists ${config.model} as $other")
+            case None =>
+              ServiceStatus(HealthStatus.Degraded, s"hf-inference does not serve ${config.model}")
+          }
       }
   }
 
@@ -238,8 +261,12 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
    *                             to be serialized into JSON format.
    * @return The JSON string representation of the provided `HuggingClientPayload` object.
    */
-  def createJsonPayload(huggingClientPayload: HuggingClientPayload): String =
-    upickle.default.write(huggingClientPayload)
+  def createJsonPayload(huggingClientPayload: HuggingClientPayload): String = {
+    val json = upickle.default.writeJs(huggingClientPayload)
+    // Leave an absent optional parameter out rather than sending it as null.
+    json("parameters").obj.filterInPlace { case (_, value) => value != ujson.Null }
+    ujson.write(json)
+  }
 
   /**
    * Builds the JSON payload required for the HuggingFace Inference API
@@ -256,11 +283,11 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
     logger.debug("Payload: {} - Json: {}", payload, jsonStr)
     jsonStr
   }.toEither.left.map(exception =>
-    ImageErrors.fromThrowable(exception, "huggingface-image.request")(ex => ImageServiceError(ex.getMessage, 500))
+    ImageErrors.fromThrowable(exception, "huggingface-image.request")(ImageUnknownError.apply)
   )
 
   /**
-   * Makes an HTTP POST request to the HuggingFace Inference API and returns the raw response bytes.
+   * Makes an HTTP POST request to `<baseUrl>/models/<model>` and returns the raw response bytes.
    *
    * Uses `postRaw` so the binary image payload is never decoded through a charset,
    * preventing the corruption that occurred when `BodyHandlers.ofString` decoded bytes
@@ -269,10 +296,13 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
    * @param payload The JSON payload to send with the HTTP request.
    * @return Either an ImageGenerationError if the request fails, or the raw image bytes on success.
    */
-  def makeHttpRequest(payload: String): Either[LLMError, Array[Byte]] = {
-    val url = s"https://api-inference.huggingface.co/models/${config.model}"
+  def makeHttpRequest(payload: String): Either[LLMError, Array[Byte]] =
+    config.currentApiKey().flatMap(makeHttpRequest(payload, _))
+
+  private def makeHttpRequest(payload: String, apiKey: Secret): Either[LLMError, Array[Byte]] = {
+    val url = s"${config.baseUrl.stripSuffix("/")}/models/${config.model}"
     val headers = Map(
-      "Authorization" -> s"Bearer ${config.apiKey}",
+      "Authorization" -> s"Bearer ${apiKey.reveal}",
       "Content-Type"  -> "application/json"
     )
 
@@ -281,21 +311,77 @@ class HuggingFaceClient(config: HuggingFaceConfig, httpClient: HttpClient) exten
       .toEither
       .left
       .map(exception =>
-        ImageErrors.fromThrowable(exception, "huggingface-image.request")(ex => ImageServiceError(ex.getMessage, 500))
+        // No answer at all (status 0): a connection failure or timeout, worth retrying.
+        ImageErrors.fromThrowable(exception, "huggingface-image.request")(ex => ImageServiceError(ex.getMessage, 0))
       )
       .flatMap { response =>
-        response.statusCode match {
-          case 200 => Right(response.body)
-          case 401 => Left(ImageAuthenticationError("Unauthorized"))
-          case 429 => Left(ImageRateLimitError("Rate limit"))
-          case _ =>
-            Left(
-              ImageServiceError(
-                Redaction.safeBody(new String(response.body, java.nio.charset.StandardCharsets.UTF_8)),
-                500
-              )
+        if (response.statusCode == 200) Right(response.body)
+        else
+          Left(
+            HuggingFaceClient.errorFor(
+              response.statusCode,
+              new String(response.body, java.nio.charset.StandardCharsets.UTF_8)
             )
-        }
+          )
       }
   }
+}
+
+private[provider] object HuggingFaceClient {
+
+  /**
+   * The seed each of `count` requests sends: `seed`, `seed + 1`, ... when one is given; none for a single image
+   * without one; a random one each for several images without one, so they are not one cached image repeated.
+   */
+  def seedsFor(seed: Option[Long], count: Int): Seq[Option[Long]] =
+    seed match {
+      case Some(s)           => (0 until count).map(i => Some(s + i))
+      case None if count > 1 => Seq.fill(count)(Some(ThreadLocalRandom.current().nextLong(0L, Int.MaxValue.toLong)))
+      case None              => Seq(None)
+    }
+
+  /**
+   * The error a non-200 answer is, with its real status: a rejected token or permission (401, 403), a bad request
+   * (400, 422), no credits (402) and a rate limit (429) as their own cases; anything else an [[ImageServiceError]]
+   * with the status, retryable only when the status is transient. The body is redacted and capped.
+   */
+  def errorFor(statusCode: Int, body: String): LLMError = {
+    val detail = Redaction.safeBody(body)
+    statusCode match {
+      case 401       => ImageAuthenticationError(s"Hugging Face rejected the token (401): $detail")
+      case 403       => ImageAuthenticationError(s"The token lacks the permission for this call (403): $detail")
+      case 400 | 422 => ImageValidationError(s"Hugging Face rejected the request ($statusCode): $detail")
+      case 402       => InsufficientResourcesError(s"Payment required or no credits left (402): $detail")
+      case 429       => ImageRateLimitError(s"Rate limit exceeded (429): $detail")
+      case code      => ImageServiceError(s"Hugging Face answered $code: $detail", code)
+    }
+  }
+
+  /** The Hub API URL that lists the providers serving `model`. */
+  def providerMappingUrl(model: String): String =
+    s"https://huggingface.co/api/models/$model?expand[]=inferenceProviderMapping"
+
+  /** The `hf-inference` entry's status in a Hub API model-info body, if it lists one. */
+  def hfInferenceStatus(body: String): Option[String] =
+    scala.util
+      .Try(ujson.read(body))
+      .toOption
+      .flatMap(_.objOpt)
+      .flatMap(_.get("inferenceProviderMapping"))
+      .flatMap(mapping => providerStatus(mapping, "hf-inference"))
+
+  // The Hub has answered with an object keyed by provider and with an array of entries naming the provider.
+  private def providerStatus(mapping: ujson.Value, provider: String): Option[String] =
+    mapping match {
+      case obj: ujson.Obj =>
+        obj.value
+          .get(provider)
+          .map(entry => entry.objOpt.flatMap(_.get("status")).flatMap(_.strOpt).getOrElse("unknown"))
+      case arr: ujson.Arr =>
+        arr.value
+          .flatMap(_.objOpt)
+          .find(_.get("provider").flatMap(_.strOpt).contains(provider))
+          .map(_.get("status").flatMap(_.strOpt).getOrElse("unknown"))
+      case _ => None
+    }
 }

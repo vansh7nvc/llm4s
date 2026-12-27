@@ -1,6 +1,7 @@
 package org.llm4s.samples.context
 
 import org.llm4s.config.Llm4sConfig
+import org.llm4s.llmconnect.provider.OpenAITokenizers
 import org.llm4s.context.{ ConversationTokenCounter, HistoryCompressor, SemanticBlocks }
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
@@ -41,7 +42,7 @@ object HistoryDigestExample {
 
     val result = for {
       modelName    <- Llm4sConfig.defaultProvider().map(_.model)
-      tokenCounter <- ConversationTokenCounter.forModel(modelName)
+      tokenCounter <- OpenAITokenizers.counterFor(modelName.asString).orElse(ConversationTokenCounter.cl100k())
       demo         <- runHistoryDigestDemo(tokenCounter)
     } yield demo
 
@@ -62,7 +63,7 @@ object HistoryDigestExample {
     // Add adversarial content with IDs, URLs, constraints, errors, decisions
     val adversarialMessages = createAdversarialMessages()
     val baseConversation    = ConversationFixtures.largeRealistic
-    val conversation        = baseConversation.copy(messages = adversarialMessages ++ baseConversation.messages)
+    val conversation        = baseConversation.withMessages(adversarialMessages ++ baseConversation.messages)
 
     val originalTokens = tokenCounter.countConversation(conversation)
     logger.info(s"Enhanced conversation: ${conversation.messages.length} messages, $originalTokens tokens")
@@ -156,6 +157,10 @@ object HistoryDigestExample {
     AssistantMessage("Processing completed. Selected the optimal retry strategy based on error patterns.")
   )
 
+  /** A digest's text after its `<history>` line, past the marker and the notice in front of it. */
+  private def afterHistoryTag(content: String): String =
+    content.linesIterator.dropWhile(_ != "<history>").drop(1).mkString("\n")
+
   private def inspectDigestResult(messages: Seq[Message], tokenCounter: ConversationTokenCounter): DigestInspect = {
     val (digests, recent) = messages.partition(_.content.contains("[HISTORY_SUMMARY]"))
     DigestInspect(
@@ -164,7 +169,7 @@ object HistoryDigestExample {
       recentMsgs = recent.length,
       digestOnlyTokens = digests.map(tokenCounter.countMessage).sum,
       recentOnlyTokens = recent.map(tokenCounter.countMessage).sum,
-      firstDigestPreview = digests.headOption.map(_.content.take(180)).getOrElse("")
+      firstDigestPreview = digests.headOption.map(d => afterHistoryTag(d.content).take(180)).getOrElse("")
     )
   }
 

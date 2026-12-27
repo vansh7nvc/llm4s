@@ -2,9 +2,10 @@ package org.llm4s.kotlin
 
 import org.llm4s.javaapi.ConversationBuilder
 import org.llm4s.javaapi.JCompletionOptions
-import org.llm4s.javaapi.JLlmClient
 import org.llm4s.javaapi.JReasoningEffort
+import org.llm4s.javaapi.JThinking
 import org.llm4s.llmconnect.model.ReasoningEffort
+import org.llm4s.llmconnect.model.Thinking
 import scala.Option
 import scala.util.Right
 import java.util.Optional
@@ -26,18 +27,18 @@ class CompletionOptionsTest {
         .presencePenalty(0.5)
         .frequencyPenalty(-0.5)
         .reasoning(JReasoningEffort.HIGH)
-        .budgetTokens(4096)
+        .thinking(JThinking.budget(4096))
         .build()
 
     @Test
     fun `every setting reads back with Java types`() {
-        assertEquals(0.2, everySetting.temperature())
-        assertEquals(0.9, everySetting.topP())
+        assertEquals(0.2, everySetting.temperature().asDouble)
+        assertEquals(0.9, everySetting.topP().asDouble)
         assertEquals(OptionalInt.of(512), everySetting.maxTokens())
-        assertEquals(0.5, everySetting.presencePenalty())
-        assertEquals(-0.5, everySetting.frequencyPenalty())
+        assertEquals(0.5, everySetting.presencePenalty().asDouble)
+        assertEquals(-0.5, everySetting.frequencyPenalty().asDouble)
         assertEquals(Optional.of(JReasoningEffort.HIGH), everySetting.reasoning())
-        assertEquals(OptionalInt.of(4096), everySetting.budgetTokens())
+        assertEquals(Optional.of(JThinking.budget(4096)), everySetting.thinking())
     }
 
     @Test
@@ -45,32 +46,35 @@ class CompletionOptionsTest {
         val cleared = everySetting.toBuilder()
             .maxTokens(OptionalInt.empty())
             .reasoning(Optional.empty())
-            .budgetTokens(OptionalInt.empty())
+            .thinking(Optional.empty())
             .build()
 
         assertEquals(OptionalInt.empty(), cleared.maxTokens())
         assertEquals(Optional.empty(), cleared.reasoning())
-        assertEquals(OptionalInt.empty(), cleared.budgetTokens())
-        assertEquals(0.2, cleared.temperature())
+        assertEquals(Optional.empty(), cleared.thinking())
+        assertEquals(0.2, cleared.temperature().asDouble)
     }
 
     @Test
     fun `a when over the reasoning level covers every one`() {
         val names = JReasoningEffort.entries.map { effort ->
             when (effort) {
-                JReasoningEffort.NONE -> "none"
+                JReasoningEffort.MINIMAL -> "minimal"
                 JReasoningEffort.LOW -> "low"
                 JReasoningEffort.MEDIUM -> "medium"
                 JReasoningEffort.HIGH -> "high"
+                JReasoningEffort.XHIGH -> "xhigh"
+                JReasoningEffort.MAX -> "max"
             }
         }
-        assertEquals(listOf("none", "low", "medium", "high"), names)
+        assertEquals(listOf("minimal", "low", "medium", "high", "xhigh", "max"), names)
     }
 
     @Test
     fun `a value no provider accepts throws IllegalArgumentException`() {
         assertFailsWith<IllegalArgumentException> { JCompletionOptions.builder().temperature(-1.0) }
         assertFailsWith<IllegalArgumentException> { JCompletionOptions.builder().maxTokens(0) }
+        assertFailsWith<IllegalArgumentException> { JThinking.budget(0) }
     }
 
     @Test
@@ -78,16 +82,16 @@ class CompletionOptionsTest {
         val model = RecordingClient(Right(reply("4")))
         val conversation = ConversationBuilder.create().user("hi").build()
 
-        assertEquals("4", JLlmClient(model).complete(conversation, everySetting).get())
+        assertEquals("4", org.llm4s.javaapi.Llm4s.wrapClient(model).complete(conversation, everySetting).get())
 
         val (sentConversation, sentOptions) = model.sent.single()
         assertEquals(conversation, sentConversation)
-        assertEquals(0.2, sentOptions.temperature())
-        assertEquals(0.9, sentOptions.topP())
+        assertEquals(0.2, sentOptions.temperature().get())
+        assertEquals(0.9, sentOptions.topP().get())
         assertEquals(Option.apply<Any>(512), sentOptions.maxTokens())
-        assertEquals(0.5, sentOptions.presencePenalty())
-        assertEquals(-0.5, sentOptions.frequencyPenalty())
+        assertEquals(0.5, sentOptions.presencePenalty().get())
+        assertEquals(-0.5, sentOptions.frequencyPenalty().get())
         assertEquals("high", (sentOptions.reasoning().get() as ReasoningEffort).name())
-        assertEquals(Option.apply<Any>(4096), sentOptions.budgetTokens())
+        assertEquals<Thinking>(Thinking.budget(4096).toOption().get(), sentOptions.thinking().get())
     }
 }

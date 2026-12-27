@@ -1,11 +1,16 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.llm4s.llmconnect.config.ZaiConfig
 import org.llm4s.llmconnect.model._
 import org.llm4s.metrics.MockMetricsCollector
 import org.llm4s.model.ModelRegistryService
+import org.llm4s.types.Result
+import java.time.Instant
 
 /**
  * Unit tests for ZaiClient.
@@ -18,9 +23,9 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
 
   // Test configuration
   private val testConfig = ZaiConfig(
-    apiKey = "test-api-key",
-    model = "GLM-4.7",
-    baseUrl = "https://api.z.ai/api/paas/v4",
+    apiKey = Secret("test-api-key"),
+    model = ModelName("GLM-4.7"),
+    baseUrl = BaseUrl("https://api.z.ai/api/paas/v4"),
     contextWindow = 128000,
     reserveCompletion = 4096
   )
@@ -35,28 +40,28 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
 
   // ============ Context Window Tests ============
 
-  "ZaiClient.getContextWindow" should "return the configured context window" in {
+  "ZaiClient.contextWindow" should "return the configured context window" in {
     val client = new ZaiClient(testConfig)
-    client.getContextWindow() shouldBe 128000
+    client.contextWindow shouldBe 128000
   }
 
   it should "return different values for different model configs" in {
-    val config4_5 = testConfig.copy(contextWindow = 32000)
+    val config4_5 = testConfig.withContextWindow(32000)
     val client    = new ZaiClient(config4_5)
-    client.getContextWindow() shouldBe 32000
+    client.contextWindow shouldBe 32000
   }
 
   // ============ Reserve Completion Tests ============
 
-  "ZaiClient.getReserveCompletion" should "return the configured reserve completion" in {
+  "ZaiClient.reserveCompletion" should "return the configured reserve completion" in {
     val client = new ZaiClient(testConfig)
-    client.getReserveCompletion() shouldBe 4096
+    client.reserveCompletion shouldBe 4096
   }
 
   it should "return custom reserve completion when configured" in {
-    val customConfig = testConfig.copy(reserveCompletion = 8192)
+    val customConfig = testConfig.withReserveCompletion(8192)
     val client       = new ZaiClient(customConfig)
-    client.getReserveCompletion() shouldBe 8192
+    client.reserveCompletion shouldBe 8192
   }
 
   // ============ Request Body Creation Tests ============
@@ -139,9 +144,9 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
 
   it should "include tool calls in assistant message" in {
     val helper   = new ZaiClientTestHelper(testConfig)
-    val toolCall = ToolCall("call-123", "calculate", ujson.Obj("expression" -> "2+2"))
+    val toolCall = ToolCall(ToolCallId("call-123"), "calculate", ujson.Obj("expression" -> "2+2"))
     val conversation =
-      Conversation(Seq(AssistantMessage(contentOpt = None, toolCalls = List(toolCall))))
+      Conversation(Seq(AssistantMessage(text = None, toolCalls = List(toolCall))))
     val options = CompletionOptions()
 
     val requestBody = helper.testCreateRequestBody(conversation, options)
@@ -156,7 +161,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
 
   it should "create valid request body for tool message" in {
     val helper       = new ZaiClientTestHelper(testConfig)
-    val conversation = Conversation(Seq(ToolMessage("Result: 4", "call-123")))
+    val conversation = Conversation(Seq(ToolMessage("Result: 4", ToolCallId("call-123"))))
     val options      = CompletionOptions()
 
     val requestBody = helper.testCreateRequestBody(conversation, options)
@@ -168,7 +173,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
 
   it should "serialize tool message correctly via ZaiClient" in {
     val client       = new ZaiClientTestHelper(testConfig)
-    val conversation = Conversation(Seq(ToolMessage("Result: 4", "call-123")))
+    val conversation = Conversation(Seq(ToolMessage("Result: 4", ToolCallId("call-123"))))
 
     val requestBody = client.exposedCreateRequestBody(conversation, CompletionOptions())
     val toolMsg     = requestBody("messages")(0)
@@ -181,7 +186,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
   it should "include temperature and top_p options" in {
     val helper       = new ZaiClientTestHelper(testConfig)
     val conversation = Conversation(Seq(UserMessage("Test")))
-    val options      = CompletionOptions(temperature = 0.5, topP = 0.9)
+    val options      = CompletionOptions(temperature = Some(0.5), topP = Some(0.9))
 
     val requestBody = helper.testCreateRequestBody(conversation, options)
 
@@ -202,7 +207,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
   it should "include presence_penalty when non-zero" in {
     val helper       = new ZaiClientTestHelper(testConfig)
     val conversation = Conversation(Seq(UserMessage("Test")))
-    val options      = CompletionOptions(presencePenalty = 0.5)
+    val options      = CompletionOptions(presencePenalty = Some(0.5))
 
     val requestBody = helper.testCreateRequestBody(conversation, options)
 
@@ -212,7 +217,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
   it should "include frequency_penalty when non-zero" in {
     val helper       = new ZaiClientTestHelper(testConfig)
     val conversation = Conversation(Seq(UserMessage("Test")))
-    val options      = CompletionOptions(frequencyPenalty = 0.3)
+    val options      = CompletionOptions(frequencyPenalty = Some(0.3))
 
     val requestBody = helper.testCreateRequestBody(conversation, options)
 
@@ -267,8 +272,8 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
     val completion = helper.testParseCompletion(json)
 
     completion.id shouldBe "chatcmpl-123"
-    completion.created shouldBe 1677652288L
-    completion.model shouldBe "GLM-4.7"
+    completion.created shouldBe Instant.ofEpochSecond(1677652288L)
+    completion.model shouldBe ModelName("GLM-4.7")
     completion.content shouldBe "Hello! How can I help you today?"
     completion.usage shouldBe Some(TokenUsage(10, 15, 25))
     completion.toolCalls shouldBe empty
@@ -330,7 +335,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
 
     completion.toolCalls should have size 1
     val toolCall = completion.toolCalls(0)
-    toolCall.id shouldBe "call-abc"
+    toolCall.id shouldBe ToolCallId("call-abc")
     toolCall.name shouldBe "get_weather"
     toolCall.arguments("city").str shouldBe "London"
   }
@@ -402,10 +407,10 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
     val toolCalls = helper.testParseToolCalls(json)
 
     toolCalls should have size 2
-    toolCalls(0).id shouldBe "call-1"
+    toolCalls(0).id shouldBe ToolCallId("call-1")
     toolCalls(0).name shouldBe "func1"
     toolCalls(0).arguments("a").num.toInt shouldBe 1
-    toolCalls(1).id shouldBe "call-2"
+    toolCalls(1).id shouldBe ToolCallId("call-2")
     toolCalls(1).name shouldBe "func2"
     toolCalls(1).arguments("b").num.toInt shouldBe 2
   }
@@ -421,7 +426,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
     val toolCalls = helper.testParseToolCalls(json)
 
     toolCalls should have size 1
-    toolCalls(0).id shouldBe ""
+    toolCalls(0).id shouldBe ToolCallId("")
     toolCalls(0).name shouldBe ""
     toolCalls(0).arguments shouldBe a[ujson.Obj]
   }
@@ -439,13 +444,10 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
       )
     )
 
-    val toolCalls = helper.testParseToolCalls(json)
-
-    toolCalls should have size 1
-    toolCalls(0).id shouldBe "call-bad"
-    toolCalls(0).name shouldBe "test"
-    // Invalid JSON should fallback to empty object
-    toolCalls(0).arguments shouldBe a[ujson.Obj]
+    // invalid JSON is a malformed call, never the {} it used to become (RFC 0009)
+    helper.testReadToolCalls(json).left.map(_.message) should matchPattern {
+      case Left(message: String) if message.contains("malformed tool call 'test'") =>
+    }
   }
 
   // ============ Streaming Chunk Parsing Tests ============
@@ -468,8 +470,8 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
     chunks should have size 1
     val chunk = chunks(0)
     chunk.id shouldBe "chunk-1"
-    chunk.content shouldBe Some("Hello")
-    chunk.toolCall shouldBe None
+    chunk.contentDelta shouldBe Some("Hello")
+    chunk.toolCallDelta shouldBe None
   }
 
   it should "parse text content in array format" in {
@@ -490,7 +492,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
     val chunks = helper.testParseStreamingChunks(json)
 
     chunks should have size 1
-    chunks(0).content shouldBe Some("Array text")
+    chunks(0).contentDelta shouldBe Some("Array text")
   }
 
   it should "parse finish reason" in {
@@ -508,7 +510,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
     val chunks = helper.testParseStreamingChunks(json)
 
     chunks should have size 1
-    chunks(0).finishReason shouldBe Some("stop")
+    chunks(0).finishReason shouldBe Some(FinishReason.Stop)
   }
 
   it should "ignore null finish reason" in {
@@ -553,9 +555,9 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
     val chunks = helper.testParseStreamingChunks(json)
 
     chunks should have size 1
-    chunks(0).toolCall shouldBe defined
-    chunks(0).toolCall.map(_.id) shouldBe Some("tool-call-1")
-    chunks(0).toolCall.map(_.name) shouldBe Some("test_func")
+    chunks(0).toolCallDelta shouldBe defined
+    chunks(0).toolCallDelta.map(_.id) shouldBe Some("tool-call-1")
+    chunks(0).toolCallDelta.map(_.name) shouldBe Some("test_func")
   }
 
   it should "return empty sequence for empty choices" in {
@@ -577,7 +579,7 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
 
     val result = helper.testParseStreamingArguments("""{"key":"value"}""")
 
-    result("key").str shouldBe "value"
+    result.map(_("key").str) shouldBe Right("value")
   }
 
   it should "return empty object for empty string" in {
@@ -585,29 +587,31 @@ class ZaiClientSpec extends AnyFlatSpec with Matchers {
 
     val result = helper.testParseStreamingArguments("")
 
-    result shouldBe ujson.Obj()
+    result shouldBe Right(ujson.Obj())
   }
 
-  it should "return raw string for invalid JSON" in {
+  it should "fail invalid JSON, never passing it on as a raw string (RFC 0009)" in {
     val helper = new ZaiClientTestHelper(testConfig)
 
     val result = helper.testParseStreamingArguments("not json {")
 
-    result shouldBe ujson.Str("not json {")
+    result.isLeft shouldBe true
   }
 }
 
 /**
  * Test helper class that exposes private methods for unit testing.
  */
-class ZaiClientTestHelper(config: ZaiConfig)(using ModelRegistryService) extends ZaiClient(config) {
-  import scala.util.Try
+class ZaiClientTestHelper(config: ZaiConfig)(using ModelRegistryService) {
+
+  // ZaiClient is final: the helper holds one and calls its package-private members.
+  private val client = new ZaiClient(config)
 
   def testCreateRequestBody(conversation: Conversation, options: CompletionOptions): ujson.Obj =
-    createRequestBody(conversation, options)
+    client.createRequestBody(conversation, options)
 
   def exposedCreateRequestBody(conversation: Conversation, options: CompletionOptions): ujson.Obj =
-    createRequestBody(conversation, options)
+    client.createRequestBody(conversation, options)
 
   def testParseCompletion(json: ujson.Value): Completion = {
     val choice  = json("choices")(0)
@@ -642,28 +646,21 @@ class ZaiClientTestHelper(config: ZaiConfig)(using ModelRegistryService) extends
 
     Completion(
       id = json("id").str,
-      created = json("created").num.toLong,
-      content = contentStr,
-      model = json("model").str,
+      created = Instant.ofEpochSecond(json("created").num.toLong),
+      model = ModelName(json("model").str),
       message = AssistantMessage(
-        contentOpt = Some(contentStr),
+        text = Some(contentStr),
         toolCalls = toolCalls.toList
       ),
-      toolCalls = toolCalls.toList,
       usage = usage
     )
   }
 
   def testParseToolCalls(toolCallsJson: ujson.Value): Seq[ToolCall] =
-    toolCallsJson.arr.map { call =>
-      val function = call("function")
-      val argsStr  = function.obj.get("arguments").flatMap(_.strOpt).getOrElse("{}")
-      ToolCall(
-        id = call.obj.get("id").flatMap(_.strOpt).getOrElse(""),
-        name = function.obj.get("name").flatMap(_.strOpt).getOrElse(""),
-        arguments = Try(ujson.read(argsStr)).getOrElse(ujson.Obj())
-      )
-    }.toSeq
+    testReadToolCalls(toolCallsJson).fold(e => throw new AssertionError(e.message), identity)
+
+  def testReadToolCalls(toolCallsJson: ujson.Value): Result[Seq[ToolCall]] =
+    ZaiDialect.parseToolCalls(toolCallsJson)
 
   def testParseStreamingChunks(json: ujson.Value): Seq[StreamedChunk] = {
     val choices = json("choices").arr
@@ -677,16 +674,16 @@ class ZaiClientTestHelper(config: ZaiConfig)(using ModelRegistryService) extends
         }
       }
 
-      val finishReason = choice.obj.get("finish_reason").flatMap(_.strOpt).filter(_ != "null")
+      val finishReason = ChatCompletionsFinishReason.of(choice)
 
       val toolCalls = delta.obj.get("tool_calls").map(_.arr).getOrElse(Seq.empty).collect {
         case call if call.obj.contains("function") =>
           val function = call("function")
           val rawArgs  = function.obj.get("arguments").flatMap(_.strOpt).getOrElse("")
           ToolCall(
-            id = call.obj.get("id").flatMap(_.strOpt).getOrElse(""),
+            id = ToolCallId(call.obj.get("id").flatMap(_.strOpt).getOrElse("")),
             name = function.obj.get("name").flatMap(_.strOpt).getOrElse(""),
-            arguments = testParseStreamingArguments(rawArgs)
+            arguments = ujson.Str(rawArgs)
           )
       }
 
@@ -695,8 +692,8 @@ class ZaiClientTestHelper(config: ZaiConfig)(using ModelRegistryService) extends
         Seq(
           StreamedChunk(
             id = chunkId,
-            content = content,
-            toolCall = None,
+            contentDelta = content,
+            toolCallDelta = None,
             finishReason = finishReason,
             thinkingDelta = None
           )
@@ -704,16 +701,16 @@ class ZaiClientTestHelper(config: ZaiConfig)(using ModelRegistryService) extends
       } else {
         val first = StreamedChunk(
           id = chunkId,
-          content = content,
-          toolCall = toolCalls.headOption,
+          contentDelta = content,
+          toolCallDelta = toolCalls.headOption,
           finishReason = finishReason,
           thinkingDelta = None
         )
         val rest = toolCalls.drop(1).map { tc =>
           StreamedChunk(
             id = chunkId,
-            content = None,
-            toolCall = Some(tc),
+            contentDelta = None,
+            toolCallDelta = Some(tc),
             finishReason = None,
             thinkingDelta = None
           )
@@ -725,17 +722,17 @@ class ZaiClientTestHelper(config: ZaiConfig)(using ModelRegistryService) extends
     }
   }
 
-  def testParseStreamingArguments(raw: String): ujson.Value =
-    org.llm4s.llmconnect.streaming.StreamingToolArgumentParser.parse(raw)
+  def testParseStreamingArguments(raw: String): Result[ujson.Value] =
+    ToolCallRules.parseArguments(raw)
 }
 
 // ============ Metrics Tests ============
 class ZaiClientMetricsSpec extends AnyFlatSpec with Matchers {
   private given ModelRegistryService = org.llm4s.model.ModelRegistryTestSupport.defaultService()
   private val testConfig = ZaiConfig(
-    apiKey = "test-key",
-    model = "test-model",
-    baseUrl = "http://test.com",
+    apiKey = Secret("test-key"),
+    model = ModelName("test-model"),
+    baseUrl = BaseUrl("http://test.com"),
     contextWindow = 128000,
     reserveCompletion = 4096
   )

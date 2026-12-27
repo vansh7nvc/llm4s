@@ -1,24 +1,22 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.annotation.Stable
-import org.llm4s.error.ThrowableOps._
-import org.llm4s.http.{ HttpFailures, Llm4sHttpClient }
+import org.llm4s.syntax.toLLMError
+import org.llm4s.http.Llm4sHttpClient
+import org.llm4s.llmconnect.LlmClientOptions
 import org.llm4s.llmconnect.BaseLifecycleLLMClient
 import org.llm4s.llmconnect.ProviderExchangeLogging
 import org.llm4s.llmconnect.config.VertexAIConfig
 import org.llm4s.llmconnect.model._
-import org.llm4s.llmconnect.provider.ProviderResultOps.*
-import org.llm4s.llmconnect.streaming._
-import org.llm4s.model.{ ModelRegistryService, TransformationResult }
+import org.llm4s.model.{ AdjustmentLog, ModelRegistryService, TransformationResult, UnmappedOptions }
 import org.llm4s.toolapi.ToolFunction
 import org.llm4s.types.Result
-import org.llm4s.util.BoundedJson
 import org.slf4j.LoggerFactory
 
-import java.io.{ BufferedReader, InputStreamReader }
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.UUID
 import scala.concurrent.duration.*
 import scala.util.{ Try, Using }
 
@@ -45,40 +43,100 @@ import scala.util.{ Try, Using }
  *  - Tool results are sent as `functionResponse` parts keyed by function name.
  *  - Synthetic UUIDs are generated for tool-call IDs (Vertex AI does not return them).
  *
- * @param config         [[VertexAIConfig]] with project, location, model, and credential path.
+ * @param config         [[org.llm4s.llmconnect.config.VertexAIConfig VertexAIConfig]] with project, location, model, and credential path.
  * @param metrics        Receives per-call latency and token-usage events.
  * @param exchangeLogging Controls whether raw request/response bodies are recorded.
  * @param httpClient     HTTP client (injectable for testing).
+ *
+ * Build one with the companion's factory, or let `LLMConnect.getClient` build it from a named section: the
+ * constructor is not public, so that an option can be added without breaking a caller, and the class is final.
  */
 @Stable
-class VertexAIClient(
+final class VertexAIClient private[provider] (
   config: VertexAIConfig,
   protected val metrics: org.llm4s.metrics.MetricsCollector = org.llm4s.metrics.MetricsCollector.noop,
   exchangeLogging: ProviderExchangeLogging = ProviderExchangeLogging.Disabled,
-  private[provider] val httpClient: Llm4sHttpClient = Llm4sHttpClient.create()
+  httpClient: Llm4sHttpClient = Llm4sHttpClient.FromConfig
 )(using val registryService: ModelRegistryService)
     extends BaseLifecycleLLMClient {
+
+  // A configured baseUrl receives the OAuth2 token: only over TLS, or plain http to a loopback host (#3134), for a
+  // config built by hand as for one VertexAIProvider loaded.
+  config.baseUrl.foreach(url =>
+    org.llm4s.llmconnect.auth.TokenExchange
+      .requireSecureUrl(url.asUrl, "baseUrl", "the Vertex AI access token")
+      .left
+      .foreach(error => throw new IllegalArgumentException(error.message))
+  )
+
+  // The injected client, or one routed by the config's proxy and TLS settings when none was given.
+  private[provider] val http: Llm4sHttpClient = Llm4sHttpClient.resolve(httpClient, config.network)
 
   private val logger = LoggerFactory.getLogger(getClass)
 
   /** How long a non-streaming call may take: the section's `timeouts.request`, else VertexAIClient.DefaultRequestTimeout. */
-  protected[provider] def requestTimeout: FiniteDuration =
+  private[provider] def requestTimeout: FiniteDuration =
     config.timeouts.requestOr(VertexAIClient.DefaultRequestTimeout)
 
   /** How long a streamed call may take: the section's `timeouts.stream`, else VertexAIClient.DefaultStreamTimeout. */
-  protected[provider] def streamTimeout: FiniteDuration = config.timeouts.streamOr(VertexAIClient.DefaultStreamTimeout)
+  private[provider] def streamTimeout: FiniteDuration = config.timeouts.streamOr(VertexAIClient.DefaultStreamTimeout)
 
-  private val authProvider = new VertexAIAuthProvider(config.credentialFilePath, httpClient)
+  private val authProvider = new VertexAIAuthProvider(
+    config.credentialFilePath,
+    http,
+    wellKnownCredentialPath = config.wellKnownCredentialPath
+  )
 
   protected def clientDescription: String = s"Vertex AI client for model ${config.model}"
-  protected def providerName: String      = "vertexai"
-  protected def modelName: String         = config.model
+  protected def provider: ProviderId      = ProviderId("vertexai")
+  private def providerName: String        = provider.asString
+  protected def modelName: ModelName      = config.model
 
   // thought signatures are replayed only to the provider and model id they were produced by (see ReplayOrigin)
-  private val replayOrigin = ReplayOrigin(providerName, config.model)
+  private val replayOrigin = ReplayOrigin(providerName, config.model.asString)
+
+  // the references Vertex AI takes: Cloud Storage objects
+  private val fileUri = GeminiParts.vertexFileUri
+
+  // what the transformer dropped, and what `reasoning` and `thinking` were sent as (see GeminiThinking), goes
+  // on every Completion; this warns once per model and option
+  private lazy val adjustmentLog = new AdjustmentLog(providerName)
+
+  // the model's registry capabilities, looked up once: the registry is a static snapshot
+  private lazy val capabilities = registryService.lookup(config.model).toOption.map(_.capabilities)
+
+  /** The `Authorization` header for `token`, and `x-goog-user-project` when user credentials name a quota project. */
+  private def authHeaders(token: String): Map[String, String] =
+    Map("Authorization" -> s"Bearer $token") ++ authProvider.quotaProject.map("x-goog-user-project" -> _)
+
+  /**
+   * Sends a request with the current token. A token refused with a 401 is dropped and the request sent once more
+   * with a fresh one (#3126), so a token revoked before its expiry fails one attempt, not every call until then.
+   * The outer `Left` is a token that could not be had, the inner one the request's own failure.
+   *
+   * @param status  the response's HTTP status
+   * @param discard releases a refused response before the retry
+   */
+  private def sendWithToken[R](send: Map[String, String] => Result[R])(
+    status: R => Int,
+    discard: R => Unit
+  ): Result[Result[R]] =
+    authProvider.getAccessToken().map { token =>
+      send(authHeaders(token)).flatMap {
+        case refused if status(refused) == 401 =>
+          authProvider.invalidate(token)
+          authProvider.getAccessToken() match {
+            case Right(fresh) =>
+              discard(refused)
+              send(authHeaders(fresh))
+            case Left(_) => Right(refused) // no fresh token: the 401 stands
+          }
+        case response => Right(response)
+      }
+    }
 
   private def modelUrl(suffix: String): String = {
-    val base = config.computedBaseUrl
+    val base = config.effectiveBaseUrl
     s"$base/projects/${config.projectId}/locations/${config.location}/publishers/google/models/${config.model}:$suffix"
   }
 
@@ -95,30 +153,52 @@ class VertexAIClient(
         org.llm4s.model.RequestTransformer.default(registryService),
         dropUnsupported = true
       )
+      // a part Gemini cannot take fails the request here, before anything is sent
+      .flatMap(transformed =>
+        GeminiParts
+          .check(provider, transformed.messages, fileUri)
+          .map(_ => transformed)
+      )
       .flatMap { transformed =>
-        val transformedConversation = conversation.copy(messages = transformed.messages)
-        val requestBody             = buildRequestBody(transformedConversation, transformed.options)
-        val requestText             = requestBody.render()
-        val url                     = modelUrl("generateContent")
+        val thinkingPlan = GeminiThinking.plan(config.model.asString, transformed.options, capabilities)
+        val (tierHeaders, tierAdjustments) = GeminiServiceTier.vertex(transformed.options)
+        val adjustments = transformed.adjustments ++ thinkingPlan.adjustments ++
+          UnmappedOptions.promptCacheAutomatic("Vertex AI", transformed.options) ++ tierAdjustments ++
+          UnmappedOptions.penalties(GeminiUnsent.Penalties, transformed.options)
+        adjustmentLog.record(config.model.asString, adjustments)
+        val transformedConversation = conversation.withMessages(transformed.messages)
+        val requestBody = buildRequestBody(transformedConversation, transformed.options, thinkingPlan.thinkingConfig)
+        val requestText = requestBody.render()
+        val url         = modelUrl("generateContent")
 
         logger.debug(s"[VertexAI] Sending request to $url")
-        logger.debug(s"[VertexAI] Request body: $requestText")
+        // a plain slf4j logger builds the message first: redact only for a line that is logged (#2631)
+        if (logger.isDebugEnabled)
+          // the body is redacted as the JSON value it is (layer B1, #1965), then rendered and cut
+          logger.debug(
+            s"[VertexAI] Request body: ${org.llm4s.util.Redaction
+                .truncateForLog(org.llm4s.util.Redaction.redact(requestBody).render(), 1000)}"
+          )
 
         for {
-          token <- authProvider.getAccessToken()
-          headers = Map("Content-Type" -> "application/json", "Authorization" -> s"Bearer $token")
-          attempt <- httpClient.post(url, headers, requestText, timeout = requestTimeout) match {
+          sent <- sendWithToken(auth =>
+            http
+              .post(url, Map("Content-Type" -> "application/json") ++ auth ++ tierHeaders, requestText, requestTimeout)
+          )(_.statusCode, _ => ())
+          attempt <- sent match {
             case Left(error) =>
               recordExchange(startedAt, requestText, None, Left(error))
               Left(error)
             case Right(response) =>
               val result = Try {
                 if (response.statusCode >= 200 && response.statusCode < 300)
-                  parseCompletionResponse(response.body).map(c =>
-                    c.withMessage(
-                      ThinkingReplay.bindOrigin(replayOrigin, c.message)
+                  GeminiReply
+                    .parseCompletionResponse(provider, config.model, "Vertex AI", response.body)
+                    .map(c =>
+                      c.withMessage(
+                        ThinkingReplay.bindOrigin(replayOrigin, c.message)
+                      ).withAdjustments(adjustments)
                     )
-                  )
                 else handleErrorResponse(response.statusCode, response.body, response.headers)
               }.toEither.left.map(e => e.toLLMError).flatten
               recordExchange(startedAt, requestText, Some(response.body), result)
@@ -128,9 +208,7 @@ class VertexAIClient(
       }
   }
 
-  override def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions = CompletionOptions(),
+  override def streamComplete(conversation: Conversation, options: CompletionOptions = CompletionOptions())(
     onChunk: StreamedChunk => Unit
   ): Result[Completion] = completeWithMetrics {
     val startedAt = Instant.now()
@@ -142,291 +220,140 @@ class VertexAIClient(
         org.llm4s.model.RequestTransformer.default(registryService),
         dropUnsupported = true
       )
+      // a part Gemini cannot take fails the request here, before anything is sent
+      .flatMap(transformed =>
+        GeminiParts
+          .check(provider, transformed.messages, fileUri)
+          .map(_ => transformed)
+      )
       .flatMap { transformed =>
-        val transformedConversation = conversation.copy(messages = transformed.messages)
-        val requestBody             = buildRequestBody(transformedConversation, transformed.options)
-        val requestText             = requestBody.render()
-        val url                     = s"${modelUrl("streamGenerateContent")}?alt=sse"
+        val thinkingPlan = GeminiThinking.plan(config.model.asString, transformed.options, capabilities)
+        val (tierHeaders, tierAdjustments) = GeminiServiceTier.vertex(transformed.options)
+        val adjustments = transformed.adjustments ++ thinkingPlan.adjustments ++
+          UnmappedOptions.promptCacheAutomatic("Vertex AI", transformed.options) ++ tierAdjustments ++
+          UnmappedOptions.penalties(GeminiUnsent.Penalties, transformed.options)
+        adjustmentLog.record(config.model.asString, adjustments)
+        val transformedConversation = conversation.withMessages(transformed.messages)
+        val requestBody = buildRequestBody(transformedConversation, transformed.options, thinkingPlan.thinkingConfig)
+        val requestText = requestBody.render()
+        val url         = s"${modelUrl("streamGenerateContent")}?alt=sse"
 
         logger.debug(s"[VertexAI] Starting stream to $url")
 
         for {
-          token <- authProvider.getAccessToken()
-          headers = Map("Content-Type" -> "application/json", "Authorization" -> s"Bearer $token")
-          result <- httpClient.postStream(url, headers, requestText, timeout = streamTimeout) match {
+          sent <- sendWithToken(auth =>
+            http.postStream(
+              url,
+              Map("Content-Type" -> "application/json") ++ auth ++ tierHeaders,
+              requestText,
+              streamTimeout
+            )
+          )(_.statusCode, response => Try(response.body.close()): Unit)
+          result <- sent match {
             case Left(error) =>
               recordExchange(startedAt, requestText, None, Left(error))
               Left(error)
             case Right(response) if response.statusCode < 200 || response.statusCode >= 300 =>
-              val err = Using(response.body)(in => new String(in.readAllBytes(), StandardCharsets.UTF_8)).getOrElse("")
+              val err =
+                Using(response.body)(in => new String(in.readAllBytes(), StandardCharsets.UTF_8)).getOrElse("")
               val errorResult = handleErrorResponse(response.statusCode, err, response.headers)
               recordExchange(startedAt, requestText, Some(err), errorResult)
               errorResult
             case Right(response) =>
-              val accumulator = StreamingAccumulator.create()
-              val messageId   = UUID.randomUUID().toString
-              val rawStream   = StringBuilder()
-              val signatures = scala.collection.mutable.ArrayBuffer.empty[ThinkingBlock] // thought signatures, in order
-              var textLength = 0 // characters of answer text streamed so far: where a text signature sits
-              // a chunk nested too deeply: the stream fails with it, unread
-              var refused = Option.empty[org.llm4s.error.LLMError]
-
-              Using(new BufferedReader(new InputStreamReader(response.body, StandardCharsets.UTF_8))) { reader =>
-                Iterator.continually(reader.readLine()).takeWhile(l => l != null && refused.isEmpty).foreach { line =>
-                  rawStream.append(line).append('\n')
-                  val trimmed = line.trim
-                  if (trimmed.startsWith("data: ")) {
-                    val jsonStr = trimmed.stripPrefix("data: ").trim
-                    if (jsonStr.nonEmpty) {
-                      // a chunk's functionCall.args is the model's JSON, native in the envelope: one nested too
-                      // deeply fails the stream as the same reply fails `complete`, never parsed and sent back
-                      // (#1562); a chunk that is not JSON at all is skipped, as it always was
-                      BoundedJson.read(jsonStr) match {
-                        case Right(json) =>
-                          parseStreamChunk(json, messageId, textLength).foreach { case (parsed, chunks) =>
-                            textLength += parsed.text.length
-                            signatures ++= parsed.signatures
-                            chunks.foreach { chunk =>
-                              accumulator.addChunk(chunk)
-                              onChunk(chunk)
-                            }
-                          }
-                          for {
-                            usage      <- Try(json("usageMetadata")).toOption
-                            prompt     <- Try(usage("promptTokenCount").num.toInt).toOption
-                            completion <- Try(usage("candidatesTokenCount").num.toInt).toOption
-                          } accumulator.updateTokens(prompt, completion)
-                        case Left(tooDeep @ BoundedJson.TooDeep()) =>
-                          logger.warn(
-                            s"[VertexAI] Stream refused: a chunk is nested more than ${BoundedJson.MaxDepth} levels deep"
-                          )
-                          refused = Some(tooDeep)
-                        case Left(_) => () // unreadable chunk: skipped
-                      }
-                    }
-                  }
-                }
-              }.toEither.left
-                .map(HttpFailures.streamReadError(_, url, streamTimeout))
-                .flatMap(_ => refused.toLeft(()))
-                .flatMap(_ =>
-                  accumulator.toCompletion.map { c =>
-                    val cost = c.usage.flatMap(u => CostEstimator.estimate(config.model, u))
-                    // the accumulator holds the streamed thought summary as unsigned text; the signatures go beside it
-                    val message = c.message.withThinking(c.message.thinking ++ signatures.toSeq)
-                    val completion = c
-                      .withModel(config.model)
-                      .withToolCalls(
-                        c.message.toolCalls.toList
-                      ) // the accumulator keeps streamed calls on the message only
-                      .withEstimatedCost(cost)
-                      .withMessage(
-                        ThinkingReplay.bindOrigin(replayOrigin, message)
-                      )
-                    recordExchange(startedAt, requestText, Some(rawStream.result()), Right(completion))
-                    completion
-                  }
-                )
-                .tapLeft(error =>
-                  recordExchange(
-                    startedAt,
-                    requestText,
-                    Option.when(rawStream.nonEmpty)(rawStream.result()),
-                    Left(error)
-                  )
-                )
+              val (result, raw) = GeminiReply.readStream(
+                provider,
+                config.model,
+                "Vertex AI",
+                "VertexAI",
+                logger,
+                response.body,
+                url,
+                url,
+                streamTimeout,
+                onChunk
+              )(c => c.withMessage(ThinkingReplay.bindOrigin(replayOrigin, c.message)).withAdjustments(adjustments))
+              recordExchange(startedAt, requestText, Option.when(result.isRight || raw.nonEmpty)(raw), result)
+              result
           }
         } yield result
       }
   }
 
-  override def getContextWindow(): Int     = config.contextWindow
-  override def getReserveCompletion(): Int = config.reserveCompletion
+  override def contextWindow: Int     = config.contextWindow
+  override def reserveCompletion: Int = config.reserveCompletion
 
-  private def buildRequestBody(conversation: Conversation, options: CompletionOptions): ujson.Value = {
-    val contents         = scala.collection.mutable.ArrayBuffer[ujson.Value]()
-    var systemInstr      = Option.empty[String]
-    val toolCallIdToName = scala.collection.mutable.Map[String, String]()
-    // The ids of function calls sent with Gemini's own `functionCall.id`: their results echo it back
-    val callIdsSentWithId = scala.collection.mutable.Set[String]()
+  /**
+   * Gets the configured publisher model, `GET <base>/publishers/google/models/<model>` (Vertex AI's
+   * `publishers.models.get`), with the OAuth2 token a completion carries. `Right(())` means credentials were found
+   * and exchanged, the regional endpoint answered, took the token and has the model. A refused token is an
+   * `AuthenticationError` and an unknown model a `ServiceError` 404. The project is not checked: the request names
+   * none, so a project the credentials may not call is found only by a completion.
+   */
+  override def validate(): Result[Unit] = validateNotClosed.flatMap { _ =>
+    sendWithToken(auth =>
+      http.get(
+        s"${config.effectiveBaseUrl}/publishers/google/models/${config.model}",
+        auth,
+        timeout = requestTimeout.min(VertexAIClient.ValidationTimeout)
+      )
+    )(_.statusCode, _ => ()).flatMap { sent =>
+      sent
+        .flatMap { response =>
+          if (response.statusCode >= 200 && response.statusCode < 300) Right(())
+          else handleErrorResponse(response.statusCode, response.body, response.headers)
+        }
+    }
+  }
 
+  private def buildRequestBody(
+    conversation: Conversation,
+    options: CompletionOptions,
+    thinkingConfig: Option[ujson.Obj]
+  ): ujson.Value = {
     // Thought signatures are sent back only to the provider and model that produced them; unlike
     // Anthropic's prefix rule, Google wants them PRESERVED when earlier history is pruned or edited
     // (Gemini 3 answers 400 for a missing function-call signature), so the binding is origin-only
     // and a foreign or re-modelled signature is dropped here (see ThinkingReplay.bindOrigin)
     val messages = ThinkingReplay.replayableOrigin(replayOrigin, conversation.messages)
+    // the system instruction and contents, shared with the other client (GeminiWire)
+    val encoded = GeminiWire.encode(provider, messages, fileUri)
 
-    messages.foreach {
-      case SystemMessage(content) =>
-        systemInstr = Some(content)
-
-      case UserMessage(content) =>
-        contents += ujson.Obj("role" -> "user", "parts" -> ujson.Arr(ujson.Obj("text" -> content)))
-
-      case am: AssistantMessage =>
-        // Tool call IDs map to function names so the following ToolMessages can be keyed by name
-        am.toolCalls.foreach(tc => toolCallIdToName(tc.id) = tc.name)
-        // a functionCall part sent with Gemini's own id needs that id echoed on its functionResponse; an empty
-        // id is "no id", as GeminiThoughtSignatures.parse and matchesCall read it, even though the signed part
-        // goes back verbatim with it
-        // text, then function calls, each part carrying the thought signature Gemini gave it (if it is still valid)
-        val parts = GeminiThoughtSignatures.parts(providerName, am)
-        parts.foreach { p =>
-          p.objOpt
-            .flatMap(_.get("functionCall"))
-            .flatMap(_.objOpt)
-            .flatMap(_.get("id"))
-            .flatMap(_.strOpt)
-            .filter(_.nonEmpty)
-            .foreach(callIdsSentWithId += _)
-        }
-        if (parts.nonEmpty && (am.toolCalls.nonEmpty || am.contentOpt.isDefined))
-          contents += ujson.Obj("role" -> "model", "parts" -> ujson.Arr(parts: _*))
-
-      case ToolMessage(content, toolCallId) =>
-        val functionName = toolCallIdToName.getOrElse(toolCallId, toolCallId)
-        contents += ujson.Obj(
-          "role" -> "user",
-          "parts" -> ujson.Arr(
-            ujson.Obj(
-              "functionResponse" -> {
-                val response = ujson.Obj(
-                  "name"     -> functionName,
-                  "response" -> ujson.Obj("result" -> content)
-                )
-                // a populated functionCall.id must come back on the matching functionResponse
-                if (callIdsSentWithId.contains(toolCallId)) response("id") = toolCallId
-                response
-              }
-            )
-          )
-        )
-    }
-
-    val generationConfig = ujson.Obj("temperature" -> options.temperature, "topP" -> options.topP)
+    // the sampling options are sent only when the caller set them: unset, the model's own defaults apply
+    val generationConfig = ujson.Obj()
+    options.temperature.foreach(t => generationConfig("temperature") = t)
+    options.topP.foreach(p => generationConfig("topP") = p)
     options.maxTokens.foreach(mt => generationConfig("maxOutputTokens") = mt)
+    thinkingConfig.foreach(tc => generationConfig("thinkingConfig") = tc)
 
     options.responseFormat.foreach {
       case ResponseFormat.Json =>
         generationConfig("responseMimeType") = "application/json"
       case js: ResponseFormat.JsonSchema =>
         generationConfig("responseMimeType") = "application/json"
-        generationConfig("responseSchema") = js.schema
+        val (field, schema) = GeminiSchema.responseSchema(js.schema, GeminiSchema.Api.Vertex)
+        generationConfig(field) = schema
     }
 
-    val request = ujson.Obj("contents" -> ujson.Arr(contents.toSeq: _*), "generationConfig" -> generationConfig)
+    val request = ujson.Obj("contents" -> ujson.Arr.from(encoded.contents), "generationConfig" -> generationConfig)
 
-    systemInstr.foreach { sysContent =>
-      request("systemInstruction") = ujson.Obj("parts" -> ujson.Arr(ujson.Obj("text" -> sysContent)))
-    }
+    encoded.systemInstruction.foreach(instruction => request("systemInstruction") = instruction)
 
-    if (options.tools.nonEmpty) {
-      val functionDeclarations = options.tools.map(convertToolToVertexFormat)
-      request("tools") = ujson.Arr(
-        ujson.Obj("functionDeclarations" -> ujson.Arr(functionDeclarations: _*))
-      )
-    }
+    // Function declarations, and the Google Search grounding tool when the section enables it
+    val functions = Option.when(options.tools.nonEmpty)(
+      ujson.Obj("functionDeclarations" -> ujson.Arr(options.tools.map(convertToolToVertexFormat): _*))
+    )
+    val search = Option.when(config.googleSearch)(ujson.Obj("googleSearch" -> ujson.Obj()))
+    val tools  = functions.toSeq ++ search
+    if (tools.nonEmpty) request("tools") = ujson.Arr(tools: _*)
 
     request
   }
 
-  private[provider] def convertToolToVertexFormat(tool: ToolFunction[_, _]): ujson.Value = {
-    val schema = ujson.read(tool.schema.toJsonSchema(false).render())
-    schema.obj.remove("strict")
-    schema.obj.remove("additionalProperties")
-    stripAdditionalProperties(schema)
-    ujson.Obj("name" -> tool.name, "description" -> tool.description, "parameters" -> schema)
-  }
+  /** `tool` as Vertex AI's function declaration (see [[GeminiSchema]]). */
+  private[provider] def convertToolToVertexFormat(tool: ToolFunction[_]): ujson.Value =
+    GeminiSchema.functionDeclaration(tool, GeminiSchema.Api.Vertex)
 
-  private[provider] def stripAdditionalProperties(json: ujson.Value): Unit =
-    json match {
-      case obj: ujson.Obj =>
-        obj.value.remove("additionalProperties")
-        obj.value.get("properties").foreach(props => props.obj.values.foreach(stripAdditionalProperties))
-        obj.value.get("items").foreach(stripAdditionalProperties)
-        Seq("anyOf", "oneOf", "allOf").foreach { key =>
-          obj.value.get(key).foreach(arr => arr.arr.foreach(stripAdditionalProperties))
-        }
-      case _ => ()
-    }
-
-  // the envelope holds the model's functionCall.args as a native object, so this parse is the boundary it
-  // crosses: a reply nested more than 512 levels deep is refused before it is parsed (#1562, as GeminiClient)
-  private def parseCompletionResponse(responseText: String): Result[Completion] =
-    BoundedJson.read(responseText).flatMap { json =>
-      Try {
-        val candidates = json("candidates").arr
-
-        if (candidates.isEmpty) {
-          Left(org.llm4s.error.ValidationError("response", "No candidates in Vertex AI response"))
-        } else {
-          val candidate = candidates.head
-          val content   = candidate("content")
-          val parts     = content("parts").arr
-
-          // Answer text, function calls (Vertex AI doesn't provide tool call IDs: each gets a generated one), the
-          // thought summary if one was requested, and the thought signatures, split by part
-          val parsed = GeminiThoughtSignatures.parse(providerName, parts.toSeq, 0, () => UUID.randomUUID().toString)
-          val textContent = parsed.text
-          val toolCalls   = parsed.calls
-
-          val usageOpt = Try {
-            val usage = json("usageMetadata")
-            TokenUsage(
-              promptTokens = usage("promptTokenCount").num.toInt,
-              completionTokens = usage("candidatesTokenCount").num.toInt,
-              totalTokens = usage("totalTokenCount").num.toInt
-            )
-          }.toOption
-
-          // the signatures are sealed thinking: ThinkingReplay binds them to the request in `complete`
-          val thinking =
-            Option.when(parsed.thought.nonEmpty)(ThinkingBlock.Text(parsed.thought)).toSeq ++ parsed.signatures
-          val message = AssistantMessage(
-            contentOpt = if (textContent.nonEmpty) Some(textContent) else None,
-            toolCalls = toolCalls,
-            thinking = thinking
-          )
-          val cost = usageOpt.flatMap(u => CostEstimator.estimate(config.model, u))
-
-          Right(
-            Completion(
-              id = UUID.randomUUID().toString,
-              content = textContent,
-              model = config.model,
-              toolCalls = toolCalls.toList,
-              created = System.currentTimeMillis() / 1000,
-              message = message,
-              usage = usageOpt,
-              estimatedCost = cost
-            )
-          )
-        }
-      }.toEither.left.map(e => e.toLLMError).flatten
-    }
-
-  /**
-   * Parse a streaming chunk into the parts it held and the [[StreamedChunk]]s they make: one per function call
-   * (a chunk holds a single call), or one when there is none. `textOffset` is the number of answer-text
-   * characters streamed before this chunk, so a text signature records where it sits.
-   */
-  private def parseStreamChunk(
-    json: ujson.Value,
-    messageId: String,
-    textOffset: Int
-  ): Option[(GeminiThoughtSignatures.Parsed, Seq[StreamedChunk])] =
-    Try {
-      val candidates = json("candidates").arr
-      if (candidates.nonEmpty) {
-        val candidate = candidates.head
-        val parts     = candidate("content")("parts").arr
-        val parsed =
-          GeminiThoughtSignatures.parse(providerName, parts.toSeq, textOffset, () => UUID.randomUUID().toString)
-        val finishReason = Try(candidate("finishReason").str).toOption
-
-        Some((parsed, GeminiThoughtSignatures.chunks(parsed, messageId, finishReason)))
-      } else None
-    }.toOption.flatten
+  private[provider] def stripAdditionalProperties(json: ujson.Value): Unit = GeminiReply.stripAdditionalProperties(json)
 
   private def handleErrorResponse(
     statusCode: Int,
@@ -434,7 +361,9 @@ class VertexAIClient(
     headers: Map[String, Seq[String]]
   ): Result[Nothing] = {
     logger.error(s"[VertexAI] Error response: $statusCode")
-    HttpErrorMapper.mapHttpError(statusCode, body, providerName, headers)
+    Left(
+      HttpErrorMapper.naming(HttpErrorMapper.toError(statusCode, body, provider, headers), config.model.asString)
+    )
   }
 
   private def recordExchange(
@@ -444,20 +373,19 @@ class VertexAIClient(
     result: Result[?]
   ): Unit =
     ProviderExchangeRecorder.record(
-      exchangeLogging = exchangeLogging,
-      provider = providerName,
-      model = Some(config.model),
-      startedAt = startedAt,
-      requestBody = requestBody,
-      responseBody = responseBody,
-      result = result
+      exchangeLogging,
+      ProviderExchangeCall(
+        provider = provider,
+        startedAt = startedAt,
+        requestBody = requestBody,
+        model = Some(config.model),
+        responseBody = responseBody
+      ),
+      result
     )
 
-  override protected def releaseResources(): Unit =
-    (httpClient: Any) match {
-      case c: AutoCloseable => c.close()
-      case _                => ()
-    }
+  // A client the caller supplied is the caller's to close (#2341).
+  override protected def releaseResources(): Unit = Llm4sHttpClient.closeIfOwned(httpClient, http)
 }
 
 object VertexAIClient {
@@ -467,20 +395,28 @@ object VertexAIClient {
 
   /** The timeout of a streamed call when the section sets no `timeouts.stream`: ten minutes. */
   val DefaultStreamTimeout: FiniteDuration = 10.minutes
-  import org.llm4s.types.TryOps
 
-  def apply(config: VertexAIConfig)(using ModelRegistryService): Result[VertexAIClient] =
-    Try(new VertexAIClient(config)).toResult
+  /** The longest `validate()` waits for its one request: ten seconds. */
+  val ValidationTimeout: FiniteDuration = 10.seconds
+  import org.llm4s.syntax.toResult
 
-  def apply(config: VertexAIConfig, metrics: org.llm4s.metrics.MetricsCollector)(using
+  /**
+   * A [[VertexAIClient]] for `config`, or why one cannot be built: a config its provider refuses, or anything the
+   * client's construction fails on, is a `Left`, never an exception.
+   * `options.httpClient`, when set, carries every request and stays the caller's to close.
+   *
+   * @param config  the provider's configuration.
+   * @param options the metrics collector, exchange logging and HTTP client of the client; none of them by default.
+   */
+  def apply(config: VertexAIConfig, options: LlmClientOptions = LlmClientOptions())(using
     ModelRegistryService
   ): Result[VertexAIClient] =
-    Try(new VertexAIClient(config, metrics)).toResult
-
-  def apply(
-    config: VertexAIConfig,
-    metrics: org.llm4s.metrics.MetricsCollector,
-    exchangeLogging: ProviderExchangeLogging
-  )(using ModelRegistryService): Result[VertexAIClient] =
-    Try(new VertexAIClient(config, metrics, exchangeLogging)).toResult
+    Try(
+      new VertexAIClient(
+        config,
+        options.metrics,
+        options.exchangeLogging,
+        Llm4sHttpClient.suppliedOrFromConfig(options.httpClient)
+      )
+    ).toResult
 }

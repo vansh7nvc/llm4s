@@ -1,5 +1,6 @@
 package org.llm4s.assistant
 
+import org.llm4s.annotation.Experimental
 import org.llm4s.agent.{ Agent, AgentResult, AgentStatus }
 import org.llm4s.agent.graph.{ GraphError, RunConfig, ThreadId }
 import org.llm4s.llmconnect.LLMClient
@@ -12,8 +13,8 @@ import cats.implicits._
 import java.util.UUID
 import org.slf4j.LoggerFactory
 
-sealed trait Command
-object Command {
+sealed private[assistant] trait Command
+private[assistant] object Command {
   case object Help               extends Command
   case object New                extends Command
   case class Save(title: String) extends Command
@@ -21,24 +22,35 @@ object Command {
   case object Sessions           extends Command
   case object Quit               extends Command
 
+  /** The title `/save` uses when it is given none. */
+  val DefaultSaveTitle: String = "Saved Session"
+
+  /**
+   * The command `input` names. Only the command word is matched without regard to case (`/LOAD`); a title keeps
+   * its case, so `/load MyChat` finds the session `/save MyChat` wrote on a case-sensitive file system (#3277).
+   */
   def parse(input: String): Either[AssistantError, Command] =
-    input.toLowerCase.split("\\s+").toList match {
-      case "/help" :: _ => Right(Help)
-      case "/new" :: _  => Right(New)
-      case "/save" :: titleParts =>
-        val cleanTitle = titleParts.mkString(" ").trim
-        val finalTitle = if (cleanTitle.nonEmpty) cleanTitle else "Saved Session"
-        Right(Save(finalTitle))
-      case "/load" :: titleParts =>
-        val cleanTitle = titleParts.mkString(" ").trim.stripPrefix("\"").stripSuffix("\"")
-        if (cleanTitle.nonEmpty) {
-          Right(Load(cleanTitle))
-        } else {
-          Left(AssistantError.emptyCommandTitle("/load"))
+    input.trim.split("\\s+").toList match {
+      case Nil => Left(AssistantError.unknownCommand(input))
+      case word :: titleParts =>
+        word.toLowerCase(java.util.Locale.ROOT) :: titleParts match {
+          case "/help" :: _ => Right(Help)
+          case "/new" :: _  => Right(New)
+          case "/save" :: titleParts =>
+            val cleanTitle = titleParts.mkString(" ").trim
+            val finalTitle = if (cleanTitle.nonEmpty) cleanTitle else DefaultSaveTitle
+            Right(Save(finalTitle))
+          case "/load" :: titleParts =>
+            val cleanTitle = titleParts.mkString(" ").trim.stripPrefix("\"").stripSuffix("\"")
+            if (cleanTitle.nonEmpty) {
+              Right(Load(cleanTitle))
+            } else {
+              Left(AssistantError.emptyCommandTitle("/load"))
+            }
+          case "/sessions" :: _ => Right(Sessions)
+          case "/quit" :: _     => Right(Quit)
+          case _                => Left(AssistantError.unknownCommand(input))
         }
-      case "/sessions" :: _ => Right(Sessions)
-      case "/quit" :: _     => Right(Quit)
-      case _                => Left(AssistantError.unknownCommand(input))
     }
 }
 
@@ -47,6 +59,7 @@ object Command {
  * conversational loop with session management. The agent is built once, from `client` and
  * `tools`; each query is one turn on the session's thread.
  */
+@Experimental
 class AssistantAgent(
   client: LLMClient,
   tools: ToolRegistry,
@@ -92,8 +105,8 @@ class AssistantAgent(
             }
 
             displayResult.flatMap { _ =>
-              // Check if user wants to quit
-              if (input.trim.toLowerCase == "/quit") {
+              // the parsed command decides, so `/QUIT` and `/quit now` end the loop as `/quit` does (#3277)
+              if (isQuit(input)) {
                 Right(())
               } else {
                 loop(newState)
@@ -105,6 +118,10 @@ class AssistantAgent(
 
     loop(initialState)
   }
+
+  /** Whether `input` is the `/quit` command, in any case and with anything after it. */
+  private[assistant] def isQuit(input: String): Boolean =
+    input.trim.startsWith("/") && Command.parse(input).contains(Command.Quit)
 
   /**
    * Processes user input - either a command or a query for the agent
@@ -169,7 +186,10 @@ class AssistantAgent(
         handleNewSessionCommand(state)
 
       case Command.Save(title) =>
-        sessionManager.saveSession(state, Some(title)).map(_ => (state, s"Session saved as: $title"))
+        // a title the user typed replaces its earlier save, so `/load title` restores this one (#3277)
+        sessionManager
+          .saveSession(state, Some(title), overwrite = title != Command.DefaultSaveTitle)
+          .map(info => (state, s"Session saved as: ${info.title}"))
 
       case Command.Load(title) =>
         handleLoadSessionCommand(title, state)
@@ -191,14 +211,39 @@ class AssistantAgent(
    * Prompts user and gets clean session name with default
    */
   private def getSessionNameWithDefault(): Either[AssistantError, String] =
-    promptForSessionName("Enter a name for the current session (or press Enter for 'Untitled Session'): ")
-      .map(name => if (name.trim.nonEmpty) name.trim else "Untitled Session")
+    promptForSessionName(s"Enter a name for the current session (or press Enter for '$UntitledTitle'): ")
+      .map(name => if (name.trim.nonEmpty) name.trim else UntitledTitle)
+
+  private val UntitledTitle  = "Untitled Session"
+  private val AutoSavedTitle = "Auto-saved Session"
 
   /**
-   * Saves current session with given title
+   * Saves the current session under `title` and returns the name it was saved as: a name the user chose replaces
+   * its earlier save, a default one (`Untitled Session`, `Auto-saved Session`) never does, so it may gain a suffix.
    */
-  private def saveCurrentSession(state: SessionState, title: String): Either[AssistantError, Unit] =
-    sessionManager.saveSession(state, Some(title)).map(_ => ())
+  private def saveCurrentSession(state: SessionState, title: String): Either[AssistantError, String] =
+    sessionManager
+      .saveSession(state, Some(title), overwrite = title != UntitledTitle && title != AutoSavedTitle)
+      .map(_.title)
+
+  /**
+   * Saves the session before `action` (`Quit`, `Start a new session`), or, when the save fails, asks whether to go on
+   * without it: `Some(name)` when saved, `None` when the user chose to discard it, the save's error otherwise. So a
+   * session dir that cannot be written does not trap the user in the loop (#3277).
+   */
+  private def savedOrDiscarded(
+    state: SessionState,
+    title: String,
+    action: String
+  ): Either[AssistantError, Option[String]] =
+    saveCurrentSession(state, title) match {
+      case Right(name) => Right(Some(name))
+      case Left(error) =>
+        promptForSessionName(s"The session could not be saved: ${error.message}\n$action without saving it? (y/N): ")
+          .flatMap(answer =>
+            if (Set("y", "yes").contains(answer.trim.toLowerCase(java.util.Locale.ROOT))) Right(None) else Left(error)
+          )
+    }
 
   /**
    * Creates new session state
@@ -272,9 +317,9 @@ class AssistantAgent(
     if (hasContentToSave(state)) {
       for {
         title <- getSessionNameWithDefault()
-        _     <- saveCurrentSession(state, title)
+        saved <- savedOrDiscarded(state, title, "Start a new session")
         newState = createNewSessionState(state)
-        message  = formatSavedSessionMessage(title)
+        message  = saved.fold("Previous session discarded. Started new session.")(formatSavedSessionMessage)
       } yield (newState, message)
     } else {
       // Just start fresh session
@@ -294,7 +339,7 @@ class AssistantAgent(
       // Auto-save current session if it has content (reusing existing logic)
       _ <-
         if (hasContentToSave(state)) {
-          saveCurrentSession(state, "Auto-saved Session")
+          saveCurrentSession(state, AutoSavedTitle).map(_ => ())
         } else {
           Right(())
         }
@@ -312,8 +357,8 @@ class AssistantAgent(
       // Reuse existing session saving logic
       for {
         title <- getSessionNameWithDefault()
-        _     <- saveCurrentSession(state, title)
-        message = formatSavedGoodbyeMessage(title)
+        saved <- savedOrDiscarded(state, title, "Quit")
+        message = saved.fold("Session not saved. Goodbye!")(formatSavedGoodbyeMessage)
       } yield (state, message)
     } else {
       // Simple goodbye
@@ -350,8 +395,11 @@ class AssistantAgent(
   private[assistant] def extractFinalResponse(state: SessionState): Either[AssistantError, String] =
     state.last.map(_.status) match {
       case None => Left(AssistantError.SessionError("No agent result available", state.sessionId, "extract-response"))
-      case Some(AgentStatus.Completed(answer))       => Right(answer)
-      case Some(AgentStatus.Blocked(guardrail, why)) => Right(s"Blocked by guardrail '$guardrail': $why")
+      case Some(AgentStatus.Completed(answer)) => Right(answer)
+      case Some(AgentStatus.Truncated(partial)) =>
+        Right(s"$partial\n[The answer was cut off at the model's output limit]")
+      case Some(AgentStatus.Blocked(guardrail, why)) =>
+        Right(s"Blocked by guardrail '$guardrail'${why.fold("")(reason => s": $reason")}")
       case Some(AgentStatus.StepLimitReached) =>
         Left(
           AssistantError.SessionError(
@@ -360,10 +408,18 @@ class AssistantAgent(
             "extract-response"
           )
         )
-      case Some(AgentStatus.Suspended(_, _)) =>
+      case Some(AgentStatus.TokenLimitReached) =>
         Left(
           AssistantError.SessionError(
-            "The agent is waiting for a tool approval, which the assistant cannot give",
+            "The agent reached its token budget without a final answer",
+            state.sessionId,
+            "extract-response"
+          )
+        )
+      case Some(_: AgentStatus.Suspended) =>
+        Left(
+          AssistantError.SessionError(
+            "The agent is waiting for a tool approval or an answer, which the assistant cannot give",
             state.sessionId,
             "extract-response"
           )

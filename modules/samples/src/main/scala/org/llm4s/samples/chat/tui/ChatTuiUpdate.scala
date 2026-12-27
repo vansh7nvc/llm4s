@@ -19,7 +19,7 @@ import termflow.tui.TuiPrelude.*
 import scala.concurrent.{ ExecutionContext, Future }
 
 /**
- * The big match — translates one [[Msg]] into a `Tui[Model, Msg]`. Kept
+ * The big match — translates one [[org.llm4s.samples.chat.tui.ChatTuiModel.Msg Msg]] into a `Tui[Model, Msg]`. Kept
  * as a private object so the public surface stays just `ChatTuiApp`.
  */
 private[tui] object ChatTuiUpdate:
@@ -257,7 +257,7 @@ private[tui] object ChatTuiUpdate:
     // Capture tool-call deltas onto the session so handleStreamComplete
     // sees them even when they were drained mid-stream by a pump tick.
     model.session.addChunks(chunks)
-    val newText = chunks.flatMap(_.content).mkString
+    val newText = chunks.flatMap(_.contentDelta).mkString
     if newText.isEmpty then model
     else
       val updated = appendToEntry(model.entries, intoIdx, newText)
@@ -350,7 +350,7 @@ private[tui] object ChatTuiUpdate:
         val task: AsyncResult[ToolOutcome] = Future {
           registry.execute(ToolCallRequest(call.name, call.arguments)) match {
             case Right(json) => Right(toolOutcomeFromJson(json))
-            case Left(err)   => Right(ToolOutcome.Err(err.getMessage))
+            case Left(err)   => Right(ToolOutcome.Err(err.message))
           }
         }
         val cmd = Cmd.asyncResult[ToolOutcome, Msg](

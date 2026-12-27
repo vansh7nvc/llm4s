@@ -1,8 +1,9 @@
 package org.llm4s.assistant
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import org.llm4s.agent.{ AgentResultFixture, AgentStatus }
+import org.llm4s.agent.{ Suspension, AgentResultFixture, AgentStatus }
 import org.llm4s.agent.graph.{ GraphError, RunConfig }
 import org.llm4s.error.UnknownError
 import org.llm4s.llmconnect.LLMClient
@@ -12,6 +13,7 @@ import org.llm4s.types.{ SessionId, DirectoryPath, Result }
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.time.Instant
 
 class AssistantAgentSpec extends AnyFlatSpec with Matchers {
 
@@ -29,19 +31,16 @@ class AssistantAgentSpec extends AnyFlatSpec with Matchers {
       responses(calls.getAndIncrement().min(responses.size - 1)).map { response =>
         Completion(
           id = "test-id",
-          created = 0L,
-          content = response,
-          model = "test-model",
+          created = Instant.EPOCH,
+          model = ModelName("test-model"),
           message = AssistantMessage(response, toolCalls = List.empty)
         )
       }
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
   private def answering(response: String): LLMClient = mockClient(Right(response))
@@ -119,7 +118,7 @@ class AssistantAgentSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "describe a guardrail block as the response" in {
-    val state = emptySessionState().withResult(AgentResultFixture(AgentStatus.Blocked("NoSecrets", "leaks")))
+    val state = emptySessionState().withResult(AgentResultFixture(AgentStatus.Blocked("NoSecrets", Some("leaks"))))
     assistantAgent().extractFinalResponse(state) shouldBe Right("Blocked by guardrail 'NoSecrets': leaks")
   }
 
@@ -134,7 +133,8 @@ class AssistantAgentSpec extends AnyFlatSpec with Matchers {
       .isLeft shouldBe true
     agent
       .extractFinalResponse(
-        emptySessionState().withResult(AgentResultFixture(AgentStatus.Suspended(Vector.empty, Vector.empty)))
+        emptySessionState()
+          .withResult(AgentResultFixture(AgentStatus.Suspended(Suspension(Vector.empty, Vector.empty))))
       )
       .isLeft shouldBe true
   }
@@ -173,16 +173,14 @@ class AssistantAgentSpec extends AnyFlatSpec with Matchers {
 
   it should "keep a turn that ends without an answer in the session, its reason as the response" in {
     val looping = new LLMClient {
-      private val call = ToolCall("c", "missing_tool", ujson.Obj())
+      private val call = ToolCall(ToolCallId("c"), "missing_tool", ujson.Obj())
       override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
-        Right(Completion("loop", 0L, "", "test-model", AssistantMessage(None, Seq(call)), List(call)))
-      override def streamComplete(
-        conversation: Conversation,
-        options: CompletionOptions,
+        Right(Completion("loop", Instant.EPOCH, ModelName("test-model"), AssistantMessage(None, Seq(call))))
+      override def streamComplete(conversation: Conversation, options: CompletionOptions)(
         onChunk: StreamedChunk => Unit
       ): Result[Completion] = complete(conversation, options)
-      override def getContextWindow(): Int     = 4096
-      override def getReserveCompletion(): Int = 512
+      override def contextWindow: Int     = 4096
+      override def reserveCompletion: Int = 512
     }
 
     val result = assistantAgent(looping).processInput("loop forever", emptySessionState())

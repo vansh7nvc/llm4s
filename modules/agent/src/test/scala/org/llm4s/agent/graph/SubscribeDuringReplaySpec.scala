@@ -1,5 +1,7 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.graph.GraphTestSupport.*
 import org.llm4s.types.Result
 import org.scalatest.EitherValues
@@ -18,7 +20,7 @@ import scala.jdk.CollectionConverters.*
  * A subscription receives every live event sent after `subscribe` returns, also while its
  * dispatcher is still replaying the log (#1731), in its place among the durable events.
  */
-class SubscribeDuringReplaySpec extends AnyFlatSpec with Matchers with EitherValues with Eventually {
+class SubscribeDuringReplaySpec extends AnyFlatSpec with TestTimeLimit with Matchers with EitherValues with Eventually {
 
   given ExecutionContext                               = ExecutionContext.global
   implicit override val patienceConfig: PatienceConfig = PatienceConfig(timeout = Span(10, Seconds))
@@ -29,12 +31,21 @@ class SubscribeDuringReplaySpec extends AnyFlatSpec with Matchers with EitherVal
    * caught up by the switch to live; otherwise as it is once released, so the replay delivers it.
    */
   final private class SlowFirstRead(stale: Boolean) extends Checkpointer {
-    val underlying                                 = InMemoryCheckpointer()
-    val release                                    = new CountDownLatch(1)
-    val reading                                    = new CountDownLatch(1)
-    private val reads                              = new AtomicInteger()
-    def commit(threadId: ThreadId, commit: Commit) = underlying.commit(threadId, commit)
-    def latest(threadId: ThreadId)                 = underlying.latest(threadId)
+    val underlying                                                             = InMemoryCheckpointer()
+    val release                                                                = new CountDownLatch(1)
+    val reading                                                                = new CountDownLatch(1)
+    private val reads                                                          = new AtomicInteger()
+    def commit(threadId: ThreadId, commit: Commit)                             = underlying.commit(threadId, commit)
+    def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+    def renew(
+      threadId: ThreadId,
+      token: org.llm4s.agent.graph.FencingToken,
+      ttl: scala.concurrent.duration.FiniteDuration
+    ) =
+      underlying.renew(threadId, token, ttl)
+    def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) = underlying.release(threadId, token)
+    def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey)       = underlying.effect(threadId, key)
+    def latest(threadId: ThreadId)                                             = underlying.latest(threadId)
     def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int): Result[Vector[EventRecord]] =
       if reads.incrementAndGet() == 1 then
         val early = underlying.eventsAfter(threadId, afterSeq, limit)
@@ -43,7 +54,26 @@ class SubscribeDuringReplaySpec extends AnyFlatSpec with Matchers with EitherVal
         if stale then early else underlying.eventsAfter(threadId, afterSeq, limit)
       else underlying.eventsAfter(threadId, afterSeq, limit)
     def compactEvents(threadId: ThreadId, beforeSeq: Long) = underlying.compactEvents(threadId, beforeSeq)
-    def deleteThread(threadId: ThreadId)                   = underlying.deleteThread(threadId)
+    def deleteThread(threadId: ThreadId, token: FencingToken, fence: Option[(ThreadId, FencingToken)]) =
+      underlying.deleteThread(threadId, token, fence)
+    def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+    def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+    def incompleteThreads(
+      tenantId: Option[org.llm4s.agent.graph.TenantId],
+      after: Option[org.llm4s.agent.graph.ThreadCursor],
+      limit: Int
+    ) = underlying.incompleteThreads(tenantId, after, limit)
+    def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+      underlying.latestOfRuns(threadId, runIds)
+    def sweep(
+      policy: org.llm4s.agent.graph.SweepPolicy,
+      after: Option[org.llm4s.agent.graph.ThreadId],
+      guard: org.llm4s.agent.graph.SweepGuard
+    ) =
+      underlying.sweep(policy, after, guard)
+    def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+    def checkpoint(threadId: ThreadId, checkpointId: String)            = underlying.checkpoint(threadId, checkpointId)
+    def prune(threadId: ThreadId, policy: RetentionPolicy)              = underlying.prune(threadId, policy)
   }
 
   /** A chain of `steps` nodes, each sending `live` progress events and committing one custom event. */
@@ -98,7 +128,7 @@ class SubscribeDuringReplaySpec extends AnyFlatSpec with Matchers with EitherVal
     runtime.start(thread, graph, ()).awaited.value
     store.release.countDown()
     val events = recorder.awaitEnd()
-    events.collect { case l: StreamEvent.Live => l.payload } shouldBe Vector(ujson.Str("hello"))
+    events.collect { case StreamEvent.Live(l) => l.payload } shouldBe Vector(ujson.Str("hello"))
   }
 
   Seq(false -> "replayed", true -> "caught up at the switch to live").foreach { (stale, path) =>
@@ -134,7 +164,7 @@ class SubscribeDuringReplaySpec extends AnyFlatSpec with Matchers with EitherVal
     runtime.start(thread, chain(steps = 3, live = 10), ()).awaited.value
     store.release.countDown()
     val received = recorder.awaitEnd()
-    val lives    = received.collect { case l: StreamEvent.Live => l.payload }
+    val lives    = received.collect { case StreamEvent.Live(l) => l.payload }
     val gaps     = received.collect { case StreamEvent.LiveGap(n) => n }
     lives.size should be <= 4
     lives.size + gaps.sum shouldBe 30
@@ -197,7 +227,7 @@ class SubscribeDuringReplaySpec extends AnyFlatSpec with Matchers with EitherVal
           seqs shouldBe seqs.distinct.sorted
           seqs.headOption shouldBe Some(1L)
           seqs shouldBe (1L to seqs.last).toVector
-          val lives = received.collect { case l: StreamEvent.Live => l.payload }
+          val lives = received.collect { case StreamEvent.Live(l) => l.payload }
           lives shouldBe lives.sortBy(p => (p("node").num, p("n").num))
           lives shouldBe lives.distinct
           // subscribed before the run started: nothing may be missing

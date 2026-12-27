@@ -13,6 +13,9 @@
     <a href="https://codecov.io/gh/llm4s/llm4s">
         <img src="https://codecov.io/gh/llm4s/llm4s/branch/main/graph/badge.svg?token=WQSNRKV121" alt="codecov">
     </a>
+    <a href="https://central.sonatype.com/artifact/org.llm4s/llm4s-core_3">
+        <img src="https://img.shields.io/maven-central/v/org.llm4s/llm4s-core_3?label=Maven%20Central" alt="Maven Central">
+    </a>
 </h4>
 <h4 align="center">
     <img src="docs/image_assets/llm4s_logo.png" width="100pt" alt="LLM4S Logo">
@@ -76,13 +79,13 @@ LLM4S provides a simple, robust, and scalable framework for building LLM applica
 
 ## Current Status
 
-LLM4S is under active pre-1.0 development. The latest published release is [v0.4.1](https://github.com/llm4s/llm4s/releases/tag/v0.4.1), targeting Scala 3.7.1 and JDK 21. Its APIs are usable today but are still being stabilized ahead of the 1.0 compatibility commitment.
+The latest published release is [v1.1.0](https://github.com/llm4s/llm4s/releases/tag/v1.1.0), for Scala 3.7.1 and JDK 21. From 1.0.0 llm4s follows semantic versioning: the seven frozen modules (`llm4s-core`, `llm4s-agent`, `llm4s-openai`, `llm4s-openai-compatible`, `llm4s-anthropic`, `llm4s-gemini` and `llm4s-ollama`) are source and binary compatible across 1.x, checked by MiMa on every pull request, and a frozen API is removed only in a major release, after a deprecation. Every other module is Beta or Experimental and may change in a minor release, with a migration note; in `llm4s-agent` a small `@Stable` core is frozen and the rest of the runtime is Experimental. See the [compatibility policy](https://llm4s.org/1.1/reference/compatibility-policy/) and the [support policy](https://llm4s.org/1.1/reference/support-policy/).
 
 The framework already provides multi-provider clients, agents and tool calling, RAG and vector stores, memory, guardrails, tracing and metrics, reliability wrappers, workspace isolation, MCP support, and image and speech APIs.
 
-On `main`, every modularization slice has landed. RAG, knowledge graph, memory, MCP, shared media types, image, and speech have been carved out of `llm4s-core` into focused modules with smaller dependency footprints, and providers register through an SPI. Provider clients have moved into modules of their own - `llm4s-ollama`, `llm4s-gemini`, `llm4s-anthropic`, `llm4s-openai`, `llm4s-openai-compatible` (DeepSeek, Z.ai, OpenRouter, Mistral, Cohere and any OpenAI-compatible endpoint) and `llm4s-voyage` - and `llm4s-core` holds none. Langfuse tracing, the trace collector and store, and `CostTracker` are in `llm4s-observability`, and Prometheus metrics in `llm4s-observability-prometheus`, leaving `llm4s-core` with only the tracing and metrics contracts, console and no-op tracing, and no observability dependency. The agent runtime is in `llm4s-agent` and the built-in tools in `llm4s-agent-tools`, so `llm4s-core` is now a ~19k-line spine, and its API has been cleaned up ahead of the compatibility baseline. The remaining step is the release ([#1281](https://github.com/llm4s/llm4s/issues/1281)): publishing 0.5.0 with the split artifacts and setting the MiMa baseline. These split modules are in the build but have not yet been published as separate artifacts; v0.4.1 still ships this functionality through `llm4s-core`. See the [1.0 scope](https://llm4s.org/reference/v1-scope) and [migration guide](https://github.com/llm4s/llm4s/blob/main/docs/reference/migration.md) for module maturity and upgrade details.
+Since 0.5.0, llm4s ships as separate modules. RAG, knowledge graph, memory, MCP, shared media types, image, and speech have been carved out of `llm4s-core` into focused modules with smaller dependency footprints, and providers register through an SPI. Provider clients have moved into modules of their own - `llm4s-ollama`, `llm4s-gemini`, `llm4s-anthropic`, `llm4s-openai`, `llm4s-openai-compatible` (DeepSeek, Z.ai, OpenRouter, Mistral, Cohere and any OpenAI-compatible endpoint) and `llm4s-voyage` - and `llm4s-core` holds none. Langfuse tracing, the trace collector and store, and `CostTracker` are in `llm4s-observability`, and Prometheus metrics in `llm4s-observability-prometheus`, leaving `llm4s-core` with only the tracing and metrics contracts, console and no-op tracing, and no observability dependency. The agent runtime is in `llm4s-agent` and the built-in tools in `llm4s-agent-tools`, so `llm4s-core` is now a small spine; its API review finished in 0.7.0, the release the compatibility baseline was set at ([#1281](https://github.com/llm4s/llm4s/issues/1281)). Upgrading from a 0.x release? Start with [Migrating from 0.x to 1.0](https://llm4s.org/1.1/migrations/0x-to-1x/). See the [1.0 scope](https://llm4s.org/1.1/reference/v1-scope/) and [migration guide](https://github.com/llm4s/llm4s/blob/main/docs/reference/migration.md) for module maturity and upgrade details.
 
-The path to 1.0 is focused on stable API boundaries, provider capability parity and contract tests, Java/Kotlin/Spring/Gradle interoperability, security hardening, deterministic CI, production observability and cost controls, runnable documentation, and maintained reference applications. See the [roadmap](https://llm4s.org/reference/roadmap) for the full stabilization plan.
+The work that led to 1.0 was stable API boundaries, provider capability parity and contract tests, Java/Kotlin/Spring/Gradle interoperability, security hardening, deterministic CI, production observability and cost controls, runnable documentation, and maintained reference applications. See the [roadmap](https://llm4s.org/1.1/reference/roadmap/) for where each stands.
 
 ## Why Scala for LLMs?
 
@@ -93,9 +96,13 @@ The path to 1.0 is focused on stable API boundaries, provider capability parity 
 - **Performance**: JVM speed with functional elegance.
 - **Ecosystem Interoperability**: Seamless integration with enterprise JVM systems and cloud-native tooling.
 
+Choosing between JVM libraries? [Comparing LLM4S](https://llm4s.org/1.1/guide/comparison/) sets LLM4S beside LangChain4j,
+Spring AI, Koog and Embabel, with a source and a date for every claim, and
+[Migrating from LangChain4j](https://llm4s.org/1.1/guide/migrating-from-langchain4j/) maps its concepts to LLM4S.
+
 ## Features
 
-- **Multi-Provider Support**: Connect to multiple LLM providers, including OpenAI, Anthropic, Azure OpenAI, Google Gemini, DeepSeek, Cohere, Mistral, OpenRouter, Requesty, Z.ai, and Ollama.
+- **Multi-Provider Support**: Eighteen chat providers behind one API: OpenAI, Azure OpenAI, Requesty, Anthropic, Google Gemini, Vertex AI, Amazon Bedrock, IBM watsonx.ai (Beta, unverified against the live service), Mistral, Cohere, DeepSeek, xAI, Z.ai, OpenRouter, Perplexity, Ollama, Jlama (a model run inside your JVM) and any OpenAI-compatible endpoint.
 - **Execution Environments**: Run LLM-driven operations in secure, containerized or non-containerized setups.
 - **Error Handling**: Robust mechanisms to catch, log, and recover from failures gracefully.
 - **MCP Support**: Model Context Protocol primitives for richer tool and context integration.
@@ -158,6 +165,30 @@ To get started with the LLM4S project, check out this teaser talk presented by *
 
 <br>
 
+### Use LLM4S in your project
+
+LLM4S is on Maven Central; the current release is **1.1.0**, for Scala 3.7.x (built with 3.7.1) on JDK 21.
+`llm4s-core` holds no provider client, so add the module of the provider you call next to it:
+
+```scala
+// build.sbt
+ThisBuild / scalaVersion := "3.7.1"
+
+val llm4sVersion = "1.1.0"
+
+libraryDependencies ++= Seq(
+  "org.llm4s" %% "llm4s-core"   % llm4sVersion,
+  "org.llm4s" %% "llm4s-openai" % llm4sVersion  // or llm4s-anthropic, llm4s-gemini, llm4s-ollama, ...
+)
+```
+
+Providers are named sections in your `application.conf` (see [Setup your LLM Environment](#setup-your-llm-environment)).
+To start from a generated project instead, use the [starter kit](#usage-using-starter-kit-llm4sg8). The
+[installation guide](https://llm4s.org/1.1/getting-started/installation/) has Maven, Gradle, the BOM (`llm4s-bom`) and
+every optional module; the [Scala CLI quick start](https://llm4s.org/1.1/getting-started/scala-cli/) makes a first call
+from a single file, and [first steps](https://llm4s.org/1.1/getting-started/first-example/) walks through the API.
+The sections below, from pre-commit hooks to the containerised demo, are for working on LLM4S itself.
+
 ### Setting Up Pre-commit Hooks
 
 To ensure code quality, we use a Git pre-commit hook that automatically checks code formatting and runs tests before allowing commits:
@@ -177,7 +208,7 @@ To ensure code quality, we use a Git pre-commit hook that automatically checks c
 
 ### Prerequisites
 
-- JDK 21+
+- JDK 21+ (see [supported JDKs](docs/reference/v1-scope.md#scala-and-jdk-support))
 - SBT
 - Docker
 
@@ -221,12 +252,11 @@ for a second account sets its own `apiKey = ${?OTHER_VAR}`. Nothing reads `LLM_M
 
 ```hocon
 llm4s {
+  defaultProvider = "openai-main"          # the default: the name of a section below
   providers {
-    provider = "openai-main"          # the default: the name of a section below
-
     openai-main {
       provider = "openai"
-      model    = "gpt-4o-mini"
+      model    = "gpt-5.6-luna"
     }
   }
 }
@@ -243,9 +273,9 @@ export OPENAI_API_KEY=<your_openai_api_key>
 export LLM4S_PROVIDER=openai-main   # bound by the samples' application.conf
 ```
 
-Anthropic, Gemini, Azure, OpenRouter, Z.ai, DeepSeek, Mistral, Cohere and generic OpenAI-compatible
+Anthropic, Gemini, Azure, OpenRouter, Z.ai, DeepSeek, Mistral, Cohere, xAI and generic OpenAI-compatible
 endpoints work the same way with `provider = "anthropic"`, `"gemini"`, `"azure"`, `"openrouter"`,
-`"zai"`, `"deepseek"`, `"mistral"`, `"cohere"` or `"openai-compatible"`, and the vendor's own
+`"zai"`, `"deepseek"`, `"mistral"`, `"cohere"`, `"xai"` or `"openai-compatible"`, and the vendor's own
 key variable (`ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`/`GEMINI_API_KEY`, `AZURE_OPENAI_API_KEY`, ...);
 each provider module's `reference.conf` has an example section. See the
 [API keys table](docs/getting-started/configuration.md#api-keys), the
@@ -253,11 +283,21 @@ each provider module's `reference.conf` has an example section. See the
 and [running the samples](docs/getting-started/configuration.md#running-the-samples) for the
 samples' own bindings.
 
+To check the whole setup in one run - the JDK, the provider section, its module, its API key (where it was found,
+never its value) and, with `--local`, whether Ollama is running and has the model - run the
+[doctor](docs/reference/doctor.md); each step that fails prints the fix:
+
+```bash
+sbt "configPolicy/runMain org.llm4s.configpolicy.DoctorCli --config modules/samples/src/main/resources/application.conf --local"
+```
+
+No build tool yet? The [Scala CLI quick start](docs/getting-started/scala-cli.md) makes a first call from a single file.
+
 ### Running the Examples
 
 The quickest start is the [cookbook](docs/examples/cookbook.md): complete, runnable programs that need no API key
 (a scripted client stands in for the model; add `--live` for your configured provider), each run in CI. Recipes:
-[classify text into an enum](docs/examples/cookbook/structured-output.md), [extract data from an email](docs/examples/cookbook/email-extraction.md), [summarise a long document](docs/examples/cookbook/summarise.md), [answer questions over a folder of files](docs/examples/cookbook/folder-qa.md), [an agent that calls two tools](docs/examples/cookbook/tool-calling.md), [a guardrailed chatbot](docs/examples/cookbook/guardrails.md), [stream tokens](docs/examples/cookbook/streaming.md), [fall back between providers](docs/examples/cookbook/fallback.md), [cache repeated calls](docs/examples/cookbook/caching.md), [evaluate an answer with a judge](docs/examples/cookbook/judge.md), [keyword search](docs/examples/cookbook/document-qa.md), [memory](docs/examples/cookbook/memory.md), [several agents in one graph](docs/examples/cookbook/multi-agent-graph.md).
+[classify text into an enum](docs/examples/cookbook/structured-output.md), [extract data from an email](docs/examples/cookbook/email-extraction.md), [summarise a long document](docs/examples/cookbook/summarise.md), [answer questions over a folder of files](docs/examples/cookbook/folder-qa.md), [an agent that calls two tools](docs/examples/cookbook/tool-calling.md), [a guardrailed chatbot](docs/examples/cookbook/guardrails.md), [stream tokens](docs/examples/cookbook/streaming.md), [fall back between providers](docs/examples/cookbook/fallback.md), [cache repeated calls](docs/examples/cookbook/caching.md), [evaluate an answer with a judge](docs/examples/cookbook/judge.md), [keyword search](docs/examples/cookbook/document-qa.md), [memory](docs/examples/cookbook/memory.md), [several agents in one graph](docs/examples/cookbook/multi-agent-graph.md), [evaluate an agent's tool use](docs/examples/cookbook/agent-eval.md).
 
 ```bash
 sbt "samples/runMain org.llm4s.samples.cookbook.StructuredOutputRecipe"
@@ -266,25 +306,21 @@ sbt "samples/runMain org.llm4s.samples.cookbook.StructuredOutputRecipe"
 Every other sample:
 
 ```bash
-# Using Scala 3
 sbt "samples/runMain org.llm4s.samples.basic.BasicLLMCallingExample"
 ```
 
 ### Run containerized demo
 
 ```bash
-sbt docker:publishLocal
+sbt workspaceRunner/Docker/publishLocal
 sbt "workspaceSamples/runMain org.llm4s.samples.workspace.ContainerisedWorkspaceDemo"
 ```
 
 ### Scala Version
 
-LLM4S now targets Scala 3.7.1 only. The build keeps compatibility-oriented aliases for Scala 3 verification:
-
-- `src/main/scala` - Common code for all versions
-- `src/main/scala-3` - Scala 3 specific code (add when needed)
-
-We've kept convenient build aliases:
+LLM4S targets Scala 3.7.1 only; sources live in each module's `src/main/scala`. There are no Scala 2.13 artifacts:
+calling LLM4S from Scala 2.13 through the TASTy reader is best effort, probed in CI but not a supported configuration
+(see [the TASTy-reader page](docs/getting-started/scala-2-13.md)). The build has these aliases:
 
 ```bash
 # Compile the repo
@@ -306,63 +342,53 @@ Our goal is to build a production-grade, type-safe AI application framework for 
 
 ### Detailed Roadmap
 
-**For the current roadmap, see the [LLM4S Roadmap](https://llm4s.org/reference/roadmap).**
+**For the current roadmap, see the [LLM4S Roadmap](https://llm4s.org/1.1/reference/roadmap/).**
 
 The roadmap covers:
 - **Current Capability Map**: What exists today and what still needs hardening
 - **Production Pillars**: Testing, API stability, provider parity, JVM adoption, security, performance, cost, documentation, and observability
-- **2026 Stabilization Phases**: The path from broad pre-1.0 functionality to a production-ready v1.0
-- **Reference Applications**: The maintained end-to-end apps needed before v1.0
+- **2026 Stabilization Phases**: The path from broad 0.x functionality to v1.0
+- **Reference Applications**: The maintained end-to-end apps
 
 ### High-Level Goals
 
 | Goal | Current state | Next focus |
 |------|---------------|------------|
-| Single API access to multiple LLM providers | Implemented across many providers | Capability matrix, contract tests, parity for streaming/tools/structured output/timeouts/cost |
+| Single API access to multiple LLM providers | Implemented across many providers; a [capability and tested-versions matrix](https://llm4s.org/1.1/reference/compatibility-matrix/) generated from the code | Contract tests, parity for streaming/tools/structured output/timeouts/cost |
 | Tooling for LLM applications | Tool calling, built-in tools, RAG, retrieval, evaluation, tracing, metrics, and reliability primitives exist | Stable APIs, security policies, runnable docs, and production examples |
 | Agentic framework | Single-agent workflows, handoffs, memory, guardrails, streaming events, async tools, reasoning modes, and serialization exist | API freeze, replay/debugging, maintained reference apps |
 | RAG and retrieval | Vector stores, hybrid search, reranking, permission-aware RAG, RAGAS-style evaluation, and benchmarking exist | Cost/latency tracking, deployment patterns, compile-tested golden paths |
 | JVM ecosystem adoption | Scala-first path is the main supported API | Java facade, Kotlin coroutine API, Spring Boot starter, Maven/Gradle examples |
-| Stable v1.0 platform | Pre-1.0, API stabilizing | MiMa or equivalent compatibility checks, threat model, benchmarks, docs cleanup, release gates |
+| Stable v1.0 platform | 1.0.0 released: seven frozen modules, binary compatible across 1.x and checked by MiMa | Keeping the promise across 1.x: MiMa on every pull request, deprecation before removal |
 
 ## Tool Calling
 
-Tool calling is a critical integration - designed to work seamlessly with **multi-provider support** and **agent frameworks**.
-We use ScalaMeta to auto-generate tool definitions, support dynamic mapping, and run in **secure execution environments**.
-
-Tools can run:
-
-- In **containerized sandboxes** for isolation and safety.
-- In **multi-modal pipelines** where LLMs interact with text, images, and voice.
-- With **observability hooks** for trace analysis.
-
-### Tool Signature Generation
-
-Using ScalaMeta to automatically generate tool definitions from Scala methods:
+A tool is a function the model can call, with a JSON schema for its arguments. Build one with `ToolBuilder` and a
+`Schema` (or derive the schema from a case class with `derives SchemaOf`, from `llm4s-schema-derivation`), collect
+tools in a `ToolRegistry`, and give the registry to an agent, which runs the calls the model makes and sends back
+the results:
 
 ```scala
-/** My tool does some funky things with a & b...
- * @param a The first thing
- * @param b The second thing
- */
-def myTool(a: Int, b: String): ToolResponse = {
-  // Implementation
-}
+import org.llm4s.agent.Agent
+import org.llm4s.toolapi.{ Schema, ToolBuilder, ToolRegistry }
+
+val weatherSchema = Schema
+  .`object`[Map[String, Any]]("Weather query parameters")
+  .withProperty(Schema.property("location", Schema.string("The city to look up")))
+
+val result = for {
+  weather <- ToolBuilder[String]("get_weather", "Current weather for a city", weatherSchema)
+               .withHandler(args => args.getString("location").map(city => s"Sunny in $city"))
+               .build()
+  tools   <- ToolRegistry.of(Seq(weather))
+  agent   <- Agent.builder("weather-agent", client).withTools(tools).build()
+  answer  <- agent.run("What's the weather in Paris?")
+} yield answer
 ```
 
-ScalaMeta extracts method parameters, types, and documentation to generate OpenAI-compatible tool definitions.
-
-### Tool Call Mapping
-
-Mapping LLM tool call requests to actual method invocations through:
-
-- Code generation
-- Reflection-based approaches
-- ScalaMeta-based parameter mapping
-
-### Secure Execution
-
-Tools run in a protected Docker container environment to prevent accidental system damage or data leakage.
+Ready-made tools (date and time, calculator, HTTP, web search, files, shell) are in `llm4s-agent-tools`, and MCP
+servers' tools come in through `llm4s-mcp`. Tools run in your JVM; for code a model writes, the optional workspace
+modules run it in a Docker container instead. See [Custom tools](https://llm4s.org/1.1/guide/custom-tools/).
 
 ## Comprehensive Tracing & Observability
 
@@ -430,17 +456,19 @@ sbt new llm4s/llm4s.g8 \
 --name=<your.project.name> \
 --package=<your.organization> \
 --version=<your.project.version> \
---llm4s_version=0.3.2 \
+--llm4s_version=1.1.0 \
 --scala_version=3.7.1 \
 --munit_version=1.1.1 \
---directory=<your.project.name> \
 --force
 ```
 
 to create new project.
 
-For more information about the template, including compatibility matrix and documentation, visit the [template repository](https://github.com/llm4s/llm4s.g8).
-Use the comprehensive [documentation](docs/llm4s-g8-starter-kit.md) to get started with the project using starter kit.
+Since 0.5.0 `llm4s-core` ships no provider, so the generated `build.sbt` adds `llm4s-ollama` and `llm4s-openai` at the
+same version as `llm4s-core`, with a local Ollama section as the default; add any other provider module you use.
+
+For more information about the template, including its options, compatibility matrix and documentation, visit the
+[template repository](https://github.com/llm4s/llm4s.g8).
 
 ---
 
@@ -456,22 +484,21 @@ llm4s exposes a single configuration flow with sensible precedence:
 Preferred typed entry points (PureConfig-backed via `Llm4sConfig`):
 
 - Provider / model:
-  - `Llm4sConfig.defaultProvider(): Result[ProviderConfig]` – the typed config of the section `llm4s.providers.provider` names.
+  - `Llm4sConfig.defaultProvider(): Result[ProviderConfig]` – the typed config of the section `llm4s.defaultProvider` names.
   - `Llm4sConfig.provider(name: String): Result[ProviderConfig]` – the typed config of the section `llm4s.providers.<name>`.
   - `LLMConnect.getClient(config: ProviderConfig): Result[LLMClient]` – builds a client from a typed config (with a `given ModelRegistryService` from `Llm4sConfig.modelRegistryService()`).
 - Tracing:
   - `Llm4sConfig.tracing(): Result[TracingSettings]` – returns typed tracing settings.
   - `Tracing.fromSettings(settings: TracingSettings): Result[Tracing]` – builds the tracer the mode selects; a missing backend is an error.
-  - `Tracing.create(settings: TracingSettings): Tracing` – the same, falling back to `NoOpTracing` with an error logged.
 - Embeddings:
-  - `Llm4sConfig.embeddings(): Result[(String, EmbeddingProviderConfig)]` – returns `(provider, config)` with validation.
-  - `EmbeddingClient.from(provider: String, cfg: EmbeddingProviderConfig): Result[EmbeddingClient]` – builds an embeddings client from typed config.
+  - `Llm4sConfig.embeddings(): Result[EmbeddingProviderConfig]` – the validated config; its `providerId` names the provider.
+  - `EmbeddingClient.from(cfg: EmbeddingProviderConfig): Result[EmbeddingClient]` – builds an embeddings client from typed config.
 
 Recommended usage patterns:
 
 - Model name for display: `Llm4sConfig.defaultProvider().map(_.model)` or prefer `completion.model` from API responses.
 - Tracing:
-  - `Llm4sConfig.tracing().flatMap(Tracing.fromSettings)`, or `.map(Tracing.create)` to fall back to no tracing.
+  - `Llm4sConfig.tracing().flatMap(Tracing.fromSettings)`; add `.getOrElse(new NoOpTracing())` to run untraced when the backend is missing.
 - Workspace (samples): `WorkspaceConfigSupport.load()` to get `workspaceDir`, `imageName`, `hostPort`.
 - Embeddings sample (samples): `EmbeddingUiSettings.loadFromEnv`, `EmbeddingTargets.loadFromEnv`, `EmbeddingQuery.loadFromEnv` (sample helpers backed by `Llm4sConfig`).
 
@@ -480,36 +507,40 @@ Recommended usage patterns:
 Use these loaders to convert flat keys and HOCON paths into typed, validated settings used by the code:
 
 - LLM provider and model selection
-  - Keys: `llm4s.providers.provider` (the default section's name) and `llm4s.providers.<name>.{provider, model, apiKey, baseUrl, ...}`.
+  - Keys: `llm4s.defaultProvider` (the default section's name) and `llm4s.providers.<name>.{provider, model, apiKey, baseUrl, ...}`.
     No environment variable is bound: bind your own with `${?VAR}` in `application.conf`
   - Type: `ProviderConfig` (with provider-specific subtypes)
-  - Loader: `Llm4sConfig.defaultProvider()` or `Llm4sConfig.provider("name")` + `LLMConnect.getClient(...)`
+  - Loader: `Llm4sConfig.defaultProvider()` or `Llm4sConfig.provider(ProviderName("name"))` + `LLMConnect.getClient(...)`
 
 - Tracing configuration
   - Keys: `llm4s.tracing.mode` | `TRACING_MODE` (`llm4s-core`); `llm4s.tracing.langfuse.*` | `LANGFUSE_URL`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_ENV`, `LANGFUSE_RELEASE`, `LANGFUSE_VERSION` (bound by `llm4s-observability`); `llm4s.tracing.opentelemetry.*` | `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT` (bound by `llm4s-observability-otel`)
   - Type: `TracingSettings` (the mode, plus the selected mode's block as `extras`); `LangfuseConfig` via `LangfuseConfigLoader.default()`
-  - Loader: `Llm4sConfig.tracing()` → then `Tracing.fromSettings` or `Tracing.create`
+  - Loader: `Llm4sConfig.tracing()` → then `Tracing.fromSettings`
 
 - Workspace settings (samples)
   - Keys: `llm4s.workspace.dir` | `WORKSPACE_DIR`, `llm4s.workspace.image` | `WORKSPACE_IMAGE`, `llm4s.workspace.port` | `WORKSPACE_PORT`
   - Type: `WorkspaceSettings`
   - Loader: `WorkspaceConfigSupport.load()`
 
-- Embeddings: inputs and UI (samples)
-  - Input paths: `EMBEDDING_INPUT_PATHS` or `EMBEDDING_INPUT_PATH` → `EmbeddingTargets.loadFromEnv()` → `EmbeddingTargets`
-  - Query: `EMBEDDING_QUERY` → `EmbeddingQuery.loadFromEnv()` → `EmbeddingQuery`
-  - UI knobs: `MAX_ROWS_PER_FILE`, `TOP_DIMS_PER_ROW`, `GLOBAL_TOPK`, `SHOW_GLOBAL_TOP`, `COLOR`, `TABLE_WIDTH` → `EmbeddingUiSettings.loadFromEnv()` → `EmbeddingUiSettings`
+- Embeddings sample settings (samples only; bound under `llm4s.samples.embeddings` in the samples' `application.conf`)
+  - Input paths: `EMBEDDING_INPUT_PATHS` or `EMBEDDING_INPUT_PATH` → `EmbeddingSampleConfig.inputs()` → `EmbeddingTargets.fromInputs(...)`
+  - Query: `EMBEDDING_QUERY` → `EmbeddingSampleConfig.inputs()` (or `EmbeddingQuery.loadFromEnv()`) → `EmbeddingQuery`
+  - Chunking: `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNKING_ENABLED` → `EmbeddingSampleConfig.chunking()`
+  - UI knobs: `MAX_ROWS_PER_FILE`, `TOP_DIMS_PER_ROW`, `GLOBAL_TOPK`, `SHOW_GLOBAL_TOP`, `COLOR`, `TABLE_WIDTH` → `EmbeddingSampleConfig.ui()` → `EmbeddingUiSettings`
+  - Non-text stubs: `ENABLE_EXPERIMENTAL_STUBS`, `LLM4S_EMBEDDINGS_LOCAL_{IMAGE,AUDIO,VIDEO}_MODEL` → `EmbeddingSampleConfig.experimentalStubs()`, `.localModels()`
 
 - Embeddings: provider configuration
-  - Key: `EMBEDDING_MODEL` / `llm4s.embeddings.model` as `provider/model` (or legacy `EMBEDDING_PROVIDER` / `llm4s.embeddings.provider`)
-  - Supported providers: `openai` (`llm4s-openai`), `voyage` (`llm4s-voyage`), `ollama` (`llm4s-ollama`); each from its module once published
+  - Key: `EMBEDDING_MODEL` / `llm4s.embeddings.model` as `provider/model`
+  - Supported providers: `openai` (`llm4s-openai`), `voyage` (`llm4s-voyage`), `jina` (`llm4s-jina`), `cohere` (`llm4s-cohere`), `ollama` (`llm4s-ollama`); each registered by its module
   - Type: `(String, EmbeddingProviderConfig)`
   - Loader: `Llm4sConfig.embeddings()`
   - Provider-specific keys:
-    - **OpenAI**: `OPENAI_EMBEDDING_BASE_URL`, `OPENAI_EMBEDDING_MODEL`, and `OPENAI_API_KEY` - the same key
+    - **OpenAI**: `OPENAI_EMBEDDING_BASE_URL`, and `OPENAI_API_KEY` - the same key
       OpenAI chat sections use
-    - **Voyage**: `VOYAGE_EMBEDDING_BASE_URL`, `VOYAGE_EMBEDDING_MODEL`, `VOYAGE_API_KEY`
-    - **Ollama** (local): `OLLAMA_EMBEDDING_BASE_URL` (default: `http://localhost:11434`), `OLLAMA_EMBEDDING_MODEL`
+    - **Voyage**: `VOYAGE_EMBEDDING_BASE_URL`, `VOYAGE_API_KEY`
+    - **Jina**: `JINA_EMBEDDING_BASE_URL`, `JINA_API_KEY`
+    - **Cohere**: `COHERE_EMBEDDING_BASE_URL`, `COHERE_API_KEY`
+    - **Ollama** (local): `OLLAMA_EMBEDDING_BASE_URL` (default: `http://localhost:11434`)
 
 - Provider API keys and endpoints
   - Keys: `apiKey` and `baseUrl` inside each `llm4s.providers.<name>` section, plus the provider's own
@@ -518,7 +549,7 @@ Use these loaders to convert flat keys and HOCON paths into typed, validated set
     `llm4s.credentials.<provider>.apiKey`, which the provider module binds to `OPENAI_API_KEY`,
     `ANTHROPIC_API_KEY` and so on; a section's own `apiKey` wins
   - Type: concrete `ProviderConfig` (e.g., `OpenAIConfig`, `AnthropicConfig`, `AzureConfig`, `OllamaConfig`, `GeminiConfig`, `DeepSeekConfig`, `CohereConfig`)
-  - Loader: `Llm4sConfig.defaultProvider()` or `Llm4sConfig.provider("name")`
+  - Loader: `Llm4sConfig.defaultProvider()` or `Llm4sConfig.provider(ProviderName("name"))`
 
 Tracing
 
@@ -528,13 +559,13 @@ Tracing
 - Override with env: `TRACING_MODE=langfuse` (or system property `-Dllm4s.tracing.mode=langfuse`).
 - Build tracers:
   - Checked: `Llm4sConfig.tracing().flatMap(Tracing.fromSettings)` → `Result[Tracing]`
-  - Falling back to no tracing: `Llm4sConfig.tracing().map(Tracing.create)`
+  - Falling back to no tracing is the caller's choice, written where the tracer is built: `.getOrElse(new NoOpTracing())`
   - Low-level: `LangfuseConfigLoader.default().map(LangfuseTracing.from)` (`llm4s-observability`)
 
 Example (no application.conf required):
 
 ```
-sbt -Dllm4s.providers.provider=openai-main -Dllm4s.providers.openai-main.provider=openai -Dllm4s.providers.openai-main.model=gpt-4o -Dllm4s.providers.openai-main.apiKey=sk-... "samples/runMain org.llm4s.samples.basic.BasicLLMCallingExample"
+sbt -Dllm4s.defaultProvider=openai-main -Dllm4s.providers.openai-main.provider=openai -Dllm4s.providers.openai-main.model=gpt-5.6-terra -Dllm4s.providers.openai-main.apiKey=sk-... "samples/runMain org.llm4s.samples.basic.BasicLLMCallingExample"
 ```
 
 Or with an `openai-main` section (`provider = "openai"` and a `model`) in
@@ -557,18 +588,17 @@ LLM4S uses GitHub Actions for continuous integration to ensure code quality and 
 
 Our unified CI workflow runs on every push and pull request to main/master branches:
 
-- **Quick Checks**: Fast-failing checks for code formatting and compilation
-- **Cross-Platform Testing**: Tests run on Ubuntu and Windows with Scala 3.7.1
-- **Template Validation**: Verifies the g8 template works correctly
+- **Quick Checks**: formatting, scalafix, compilation and the build's policy checks, in one sbt server. It runs
+  alongside the test jobs rather than before them, and gates the merge through `All Tests Pass`
+- **Code Coverage**: per-module coverage floors, enforced in four parallel legs (`Code Coverage (<leg>)`)
+- **Cross-Platform Testing**: The full suite runs on Ubuntu with Scala 3.7.1; on pull requests and nightly, a
+  Windows job runs the platform-sensitive tests (`sbt testPlatform`: paths, files, processes, SQLite)
 - **Caching**: Optimized caching strategy with Coursier for faster builds
 
-#### Claude Code Review (`claude-code-review.yml`)
+#### Claude (`claude.yml`, `claude-external-pr-comment.yml`)
 
-Automated AI-powered code review for pull requests:
-
-- **Automatic Reviews**: Trusted PRs get automatic Claude reviews
-- **Security**: External PRs require manual trigger by maintainers
-- **Manual Trigger**: Maintainers can request reviews with `@claude` comment
+AI assistance on issues and pull requests, started by an `@claude` comment or review; a pull request from a fork
+gets a comment from a separate workflow explaining how a maintainer can run it.
 
 #### Release Pipeline (`release.yml`)
 
@@ -631,6 +661,8 @@ See the talks being given by maintainers and open source developers globally and
 
 Stay updated with talks, workshops, and presentations about **LLM4S** happening globally. These sessions dive into the architecture, features, and future plans of the project.
 
+The [Events page on llm4s.org](https://llm4s.org/1.1/events/) shows what's coming up next, including the next Dev Hour.
+
 <p align="center">
   <img src="docs/image_assets/talks/LondonScalaTalks_2025_Rory_szork_demo.jpeg" alt="London Scala Talks 2025 – Rory Szork Demo Slide" width="400" style="margin-right: 10px;"/>
   <img src="docs/image_assets/talks/BayAreaScalaConference_IntroSlide.JPG" alt="Bay Area Scala Conference 2025 – Introductory Slide" width="400" style="margin-right: 10px;"/>
@@ -648,8 +680,14 @@ Stay updated with talks, workshops, and presentations about **LLM4S** happening 
   <img src="docs/image_assets/talks/GEN_AI_London_2025/Banner_GenAI_London_Building_Reliable_AI_Systems__From_Hype_to_Practical_Toolkits_Kannupriya_Kalra.png" alt="GenAI_London_Building_Reliable_AI_Systems, London" width="400"/>
   <img src="docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_mentor_summit_2025/LLM4S_x_GSoC_2025_Engineering_GenAI_Agents_in_Functional_Scala/Banner_LLM4S x GSoC 2025 Engineering GenAI Agents in Functional Scala_Kannupriya_Kalra.png" alt="Google Summer of Code 2025 – LLM4S Mentor Summit Banner" width="400"/>
   <img src="docs/image_assets/talks/Oaisys_2025_AI_Practitioners_Conference/Banner_LLM4S_Building_Reliable_AI_Systems_in_the_JVM_Ecosystem_Kannupriya_Kalra.png" alt="Oaisys AI Practitioners Conference 2025 – LLM4S Building Reliable AI Systems (Kannupriya Kalra)" width="400" style="margin-right: 10px;"/>
-  <img src="docs\image_assets\talks\AI_Compute_&_Hardware_Conference\Banner_Functional_Intelligence_Building_Scalable_AI_Systems_for_the_Hardware_Era_2025_Kannupriya_Kalra.jpg" alt="AI Compute & Hardware 2025 Conference - Functional Intelligence: Building Scalable AI Systems for the Hardware Era" width="400" style="margin-right: 10px;"/>
+  <img src="docs/image_assets/talks/AI_Compute_%26_Hardware_Conference/Banner_Functional_Intelligence_Building_Scalable_AI_Systems_for_the_Hardware_Era_2025_Kannupriya_Kalra.jpg" alt="AI Compute & Hardware 2025 Conference - Functional Intelligence: Building Scalable AI Systems for the Hardware Era" width="400" style="margin-right: 10px;"/>
   <img src="docs/image_assets/talks/Microsoft_Global_Hackathon_2026/Build_with_LLMs_Open_Source_AI_for_the_JVM_with_Kannupriya_Kalra_Microsoft_Global_Hackathon_2026.png" alt="Microsoft Global Hackathon 2026 – Build with LLMs: Open Source AI for the JVM" width="400" style="margin-right: 10px;"/>
+  <img src="docs/image_assets/talks/VIPS_TC_2026/Banner_VIPS_TC_Speaker_Announcement_2026_Kannupriya_Kalra.png" alt="VIPS-TC 2026 speaker announcement featuring Kannupriya Kalra" width="400" style="margin-right: 10px;"/>
+  <img src="docs/image_assets/talks/VIPS_TC_2026/Poster_VIPS_TC_E_Cell_Orientation_2026_Kannupriya_Kalra.jpg" alt="VIPS-TC E-Cell Orientation 2026 event poster featuring Kannupriya Kalra" width="400" style="margin-right: 10px;"/>
+  <img src="docs/image_assets/talks/VIPS_TC_2026/Banner_VIPS_TC_LLM4S_Foundation_A_Retrospective_2026_Kannupriya_Kalra.png" alt="E-Cell Orientation & Pitch Please, VIPS-TC – LLM4S Foundation: A Retrospective" width="400" style="margin-right: 10px;"/>
+  <img src="docs/image_assets/talks/DataverseHub_2026/Banner_DataverseHub_LLM4S_Foundation_A_Retrospective_2026_Kannupriya_Kalra.png" alt="DataverseHub 2026 – LLM4S Foundation: A Retrospective" width="400" style="margin-right: 10px;"/>
+  <img src="docs/image_assets/talks/Open_Source_Singapore_2026/Banner_LLM4S_1.0_From_Idea_to_Production_AI_in_Scala_JVM_Open_Source_Singapore_2026_Kannupriya_Kalra.png" alt="Open Source Singapore Meetup 2026 – LLM4S 1.0: From Idea to Production AI in Scala/JVM (Kannupriya Kalra)" width="400" style="margin-right: 10px;"/>
+  <img src="docs/image_assets/talks/AWS_User_Group_Singapore_2026/Banner_AWS_User_Group_Singapore_Building_Agentic_AI_on_Amazon_Bedrock_with_LLM4S_1.0_2026_Kannupriya_Kalra_Event_1600x900@2x.jpg" alt="AWS User Group Singapore 2026 – Building Agentic AI on Amazon Bedrock with LLM4S 1.0 (Kannupriya Kalra)" width="400" style="margin-right: 10px;"/>
 
 </p>
 <p align="center">
@@ -669,7 +707,7 @@ Stay updated with talks, workshops, and presentations about **LLM4S** happening 
 | **28-May-2025**     | Functional World 2025 by Scalac          | Let's Teach LLMs to Write Great Scala! (Updated from Apr 2025)  | Gdansk, Poland 🇵🇱                                                                         | Kannupriya Kalra              | [LinkedIn Post 1](https://www.linkedin.com/posts/scalac_ai-functionalworld-scala-ugcPost-7326538223818563584-U2Ru) , [LinkedIn Post 2](https://www.linkedin.com/posts/scalac_lets-teach-llms-to-write-great-scala-ugcPost-7332752921190625281-K2YD) , [Reddit Discussion](https://www.reddit.com/r/scala/comments/1krvvgv/meetup_lets_teach_llms_to_write_great_scala/) , [Meetup Link](https://www.meetup.com/functionalworld/events/307654612/?eventOrigin=group_upcoming_events) , [X/Twitter Post](https://x.com/FunctionalWorld/status/1920776605015674943)                                                                                           | [Watch Recording](https://www.youtube.com/watch?v=cNAmsIpSsgk&ab_channel=Scalac)                 | [Scalendar (May 2025)](https://www.linkedin.com/pulse/scalendar-may-2025-scalac-qck6e/?trackingId=aSO5CkxeSB2O0U4GPUxJuw%3D%3D) , [Scala Times 1](https://scalatimes.com/ead904f5c2) , [Scala Times 2](https://scalatimes.com/af935bf2d5)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | **13-Jun-2025**     | Dallas Scala Enthusiasts                 | Let's Teach LLMs to Write Great Scala! (Updated from May 2025)  | Dallas, Texas, USA 🇺🇸                                                                     | Kannupriya Kalra              | [Meetup Event](https://www.meetup.com/dallas-scala-enthusiasts/events/307717420/?eventOrigin=find_page%24all) , [LinkedIn Post](https://www.linkedin.com/posts/kannupriyakalra_scala-ai-llm4s-activity-7338339521807212544-t5gT) , [X/Twitter Post](https://x.com/KannupriyaKalra/status/1932864594025836700) , [Reddit Discussion](https://www.reddit.com/r/scala/comments/1l9iheb/talk_llm4s_talk_in_dallas_scala_meets_ai_june_13/) , [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3lrfuplb3oc2n) , [Mastodon Post](https://functional.cafe/@kannupriyakalra/114672918629990024)                                        | [Watch Recording](https://www.youtube.com/watch?v=-PnsSSWTye0&ab_channel=DallasScalaEnthusiasts) | [Scalendar (June 2025)](https://www.linkedin.com/pulse/scalendar-june-2025-scalac-fmiwe/?trackingId=ifE4kllzPvQvBqItbqXL4w%3D%3D)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | **13-Aug-2025**     | London Scala Users Group                 | Scala Meets GenAI: Build the Cool Stuff with LLM4S              | [The Trade Desk](https://www.thetradedesk.com/) office, London, UK 🇬🇧                        | Kannupriya Kalra, Rory Graves | [Meetup Event](https://www.meetup.com/london-scala/events/308564399/?utm_medium=email&utm_campaign=rsvp-confirmation-social) , [X/Twitter Post](https://x.com/KannupriyaKalra/status/1949925385992622131) , [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3lv2g77b2yk2s) , [LinkedIn Post](https://www.linkedin.com/posts/kannupriyakalra_scala-genai-llms-activity-7357084500595482626-CxBe?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM)                                                                                                                                                | Recording pending                                               | [Scalendar (August 2025)](https://www.linkedin.com/pulse/scalendar-august-2025-scalac-cxoje/?trackingId=c5MNCnKeSOeff0LojUz0ug%3D%3D)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| **21-Aug-2025**     | Scala Days 2025                          | Scala Meets GenAI: Build the Cool Stuff with LLM4S              | SwissTech Convention Center,[EPFL](https://www.epfl.ch/en/) campus, Lausanne, Switzerland 🇨🇭 | Kannupriya Kalra, Rory Graves | [Talk Info](https://scaladays.org/editions/2025/talks/scala-meets-genai-build-the) , [LinkedIn Post](https://www.linkedin.com/feed/update/urn:li:activity:7348123421945262080/) , [X/Twitter Post](https://x.com/KannupriyaKalra/status/1942369453267947900) , [Reddit Discussion](https://www.reddit.com/r/scala/comments/1lua1ud/talk_llm4s_at_scala_days_2025_scala_meets_genai/) , [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3ltfyhmlsi22p) , [Mastodon Post](https://functional.cafe/@kannupriyakalra/114814671581110365)                                                                                          | Recording pending                                               | [Scala Days 2025: August in Lausanne – Code, Community &amp; Innovation](https://scalac.io/blog/scala-days-2025-august-lausanne-code-community-innovation/) , [Scalendar (August 2025)](https://www.linkedin.com/pulse/scalendar-august-2025-scalac-cxoje/?trackingId=c5MNCnKeSOeff0LojUz0ug%3D%3D) , [Scala Days 2025 LinkedIn Post](https://www.linkedin.com/posts/scalac_scala-scalac-scaladays2025-activity-7359538627879571456-5YKa?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM) , [Scala Days 2025 Highlights](https://www.linkedin.com/posts/scalac_scala-days-2025-highlights-our-key-takeaways-activity-7370816575886483456-3g6w?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM) , [Scala Days 2025 Wrap](https://www.linkedin.com/posts/scalac_scala-days-2025-ugcPost-7364632095945547778-8sAk?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM) , [Scala Days 2025 Recap – A Scala Community Reunion](https://scalac.io/blog/scala-days-2025-recap-a-scala-community-reunion/) , [Xebia Scala days blog](https://xebia.com/blog/scala-days-2025-ai-integration/) |
+| **21-Aug-2025**     | Scala Days 2025                          | Scala Meets GenAI: Build the Cool Stuff with LLM4S              | SwissTech Convention Center,[EPFL](https://www.epfl.ch/en/) campus, Lausanne, Switzerland 🇨🇭 | Kannupriya Kalra, Rory Graves | [Talk Info](https://scaladays.org/editions/2025/talks/scala-meets-genai-build-the) , [LinkedIn Post](https://www.linkedin.com/feed/update/urn:li:activity:7348123421945262080/) , [X/Twitter Post](https://x.com/KannupriyaKalra/status/1942369453267947900) , [Reddit Discussion](https://www.reddit.com/r/scala/comments/1lua1ud/talk_llm4s_at_scala_days_2025_scala_meets_genai/) , [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3ltfyhmlsi22p) , [Mastodon Post](https://functional.cafe/@kannupriyakalra/114814671581110365)                                                                                          | [Watch Recording](https://www.youtube.com/watch?v=5od95FbNjiI)                                               | [Scala Days 2025: August in Lausanne – Code, Community &amp; Innovation](https://scalac.io/blog/scala-days-2025-august-lausanne-code-community-innovation/) , [Scalendar (August 2025)](https://www.linkedin.com/pulse/scalendar-august-2025-scalac-cxoje/?trackingId=c5MNCnKeSOeff0LojUz0ug%3D%3D) , [Scala Days 2025 LinkedIn Post](https://www.linkedin.com/posts/scalac_scala-scalac-scaladays2025-activity-7359538627879571456-5YKa?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM) , [Scala Days 2025 Highlights](https://www.linkedin.com/posts/scalac_scala-days-2025-highlights-our-key-takeaways-activity-7370816575886483456-3g6w?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM) , [Scala Days 2025 Wrap](https://www.linkedin.com/posts/scalac_scala-days-2025-ugcPost-7364632095945547778-8sAk?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM) , [Scala Days 2025 Recap – A Scala Community Reunion](https://scalac.io/blog/scala-days-2025-recap-a-scala-community-reunion/) , [Xebia Scala days blog](https://xebia.com/blog/scala-days-2025-ai-integration/) |
 | **25-Aug-2025**     | Zürich Scala Enthusiasts                | Fork It Till You Make It: Career Building with Scala OSS        | Rivero AG, ABB Historic Building, Elias-Canetti-Strasse 7, Zürich, Switzerland 🇨🇭        | Kannupriya Kalra              | [Meetup Event](https://lnkd.in/emMVS8Mj) , [LinkedIn Post](https://www.linkedin.com/posts/kannupriyakalra_scala-opensource-llm4s-activity-7354152797799342080-O_ik) , [X/Twitter Post](https://x.com/KannupriyaKalra/status/1948388464837226568) , [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3lupqmo2z722j) , [Mastodon Post](https://functional.cafe/@kannupriyakalra/114908674646390403) , [Reddit Discussion](https://www.reddit.com/r/scala/comments/1m867vu/zurich_career_growth_through_scala_oss_join_our/)                                                                                                      | Recording pending                                               | [Scalendar (August 2025)](https://www.linkedin.com/pulse/scalendar-august-2025-scalac-cxoje/?trackingId=c5MNCnKeSOeff0LojUz0ug%3D%3D)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | **18-Sept-2025**    | Scala Center Talks                       | Lightning Talks Powered by GSoC 2025 for Scala                  | EPFL campus, Lausanne, Switzerland 🇨🇭                                                     | Kannupriya Kalra              | [Event Invite](https://luma.com/3eda0rsz) , [LinkedIn Post](https://www.linkedin.com/posts/shubham-vish_ai-generativeai-artificialintelligence-activity-7373039711487070208-WlYm?utm_source=share&utm_medium=member_desktop&rcm=ACoAADmu6soBQhs2fe8_CNIw2ChlNe0Oon4E3G0) , [Scala Center's LinkedIn Post](https://www.linkedin.com/posts/davidgilmendez_lightning-talks-powered-by-gsoc-2025-activity-7373294561311391746-9gpG?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM) , [X/Twitter Post](https://x.com/KannupriyaKalra/status/1968408400330416301) , [Mastodon Post](https://functional.cafe/@kannupriyakalra/115221495411735909) , [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3lz2oedo5rs2o) , [Reddit Discussion](https://www.reddit.com/r/scala/comments/1nk2t4b/event_today_scala_center_org_google_summer_of/?utm_source=share&utm_medium=web3x&utm_name=web3xcss&utm_term=1&utm_content=share_button)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Recording pending, View LLM4S Slides  [1](docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_lighting_talks_2025/slides/Anshuman_Awasthi_LLM4S_Support_image_voice_and_other_LLM_modalites.pdf), [2](docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_lighting_talks_2025/slides/Elvan_Konukseven_LLM4S_Implement_an_agentic_toolkit_for_Large_Language_Models.pdf), [3](docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_lighting_talks_2025/slides/Gopi_Trinadh_Maddikunta_LLM4S_RAG_in_a_box.pdf), [4](docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_lighting_talks_2025/slides/Shubham_Vishwakarma_LLM4S_Tracing_support.pdf), Download LLM4S Slides  [1](docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_lighting_talks_2025/slides/Anshuman_Awasthi_LLM4S_Support_image_voice_and_other_LLM_modalites.pptx), [2](docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_lighting_talks_2025/slides/Elvan_Konukseven_LLM4S_Implement_an_agentic_toolkit_for_Large_Language_Models.pptx), [3](docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_lighting_talks_2025/slides/Gopi_Trinadh_Maddikunta_LLM4S_RAG_in_a_box.pptx), [4](docs/image_assets/gsoc_assets/gsoc_2025/talks/gsoc_lighting_talks_2025/slides/Shubham_Vishwakarma_LLM4S_Tracing_support.pptx)                                                         | –                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | **12-18-Oct-2025**  | ICFP/SPLASH 2025 (The Scala Workshop 2025) | Mentoring in the Scala Ecosystem: Insights from Google Summer of Code |  Peony West, Marina Bay Sands Convention Center, Singapore 🇸🇬  | Kannupriya Kalra              | [ICFP/SPLASH 2025 Event Website](https://conf.researchr.org/home/icfp-splash-2025) , [The Scala Workshop 2025 Schedule](https://2025.workshop.scala-lang.org/#program) ,  [LinkedIn Post](https://www.linkedin.com/posts/kannupriyakalra_icfp2025-splash2025-functionalprogramming-activity-7379263313022730240-5uOk?utm_source=share&utm_medium=member_desktop&rcm=ACoAAA8qk7UBmvcZ2O7aAJfMpsdEXBvcKSNiHWM) , [X/Twitter Post](https://x.com/KannupriyaKalra/status/1973507011003424968) , [Mastodon Post](https://functional.cafe/@kannupriyakalra/115301118970199281) , [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3m25zmx47nc2u) , [Reddit Discussion](https://www.reddit.com/r/scala/comments/1o5g0wn/announcement_paper_presentation_at_icfpsplash/?utm_source=share&utm_medium=web3x&utm_name=web3xcss&utm_term=1&utm_content=share_button)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Watch Recording](https://www.youtube.com/live/OtFPJNFJSsA?si=XIg9LM2OaRBuXR2C&t=26236)                                             | –                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -678,7 +716,12 @@ Stay updated with talks, workshops, and presentations about **LLM4S** happening 
 | **29-30-Nov-2025** | Oaisys Conf 2025: AI Practitioners Conference | LLM4S: Building Reliable AI Systems in the JVM Ecosystem | MCCIA, Pune, India 🇮🇳 | Kannupriya Kalra, Shubham Vishwakarma | [Event Website](https://theoaisys.com/#registration), [LinkedIn Post](https://www.linkedin.com/posts/kannupriyakalra_ai-genai-llm-ugcPost-7400455606865911808-JWd7?utm_source=share), [X/Twitter Post](https://x.com/KannupriyaKalra/status/1994683063054500035?s=20), [Mastodon Post](https://functional.cafe/@kannupriyakalra/115631876757606748), [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3m6qx6fkwcs2y), [Reddit Post](https://www.reddit.com/r/scala/comments/1p9ovvk/upcoming_talk_llm4s_reliable_genai_for_the_jvm/) | Recording pending. [View Slides](docs/image_assets/talks/Oaisys_2025_AI_Practitioners_Conference/LLM4S_Building_Reliable_AI_Systems_in_the_JVM_Ecosystem.pdf), [Download Slides](docs/image_assets/talks/Oaisys_2025_AI_Practitioners_Conference/LLM4S_Building_Reliable_AI_Systems_in_the_JVM_Ecosystem.pptx) | – |
 | **10-Dec-2025** |AI Compute & Hardware Conference 2025 | Functional Intelligence: Building Scalable AI Systems for the Hardware Era | Samsung HQ, San Jose, California, USA 🇺🇸 | Kannupriya Kalra | [Event Website](https://luma.com/ql64e6yo?tk=RWbeu7), [Event details on Meetup](https://www.meetup.com/bay-area-computer-vision-and-deep-learning-meet-up/events/312286702/?eventOrigin=group_upcoming_events), [LinkedIn Post](https://www.linkedin.com/posts/kannupriyakalra_scala-genai-llm4s-activity-7403208643388903424-nV1c), [X/Twitter Post](https://x.com/KannupriyaKalra/status/1997431694006333475?s=20), [Mastodon Post](https://functional.cafe/@kannupriyakalra/115674987787442544), [Bluesky Post](https://bsky.app/profile/kannupriyakalra.bsky.social/post/3m7dzzdii222w), [Reddit Post](https://www.reddit.com/r/scala/comments/1pg5fn0/talk_at_samsung_semiconductor_san_jose_functional/?utm_source=share&utm_medium=web3x&utm_name=web3xcss&utm_term=1&utm_content=share_button) | Recording pending. Slides pending | – |
 | **16-Sep-2026** | Microsoft Global Hackathon 2026 | Build with LLMs: Open Source AI for the JVM | Microsoft Silicon Valley Campus, 1045 La Avenida St, Mountain View, CA 94043, USA 🇺🇸 | Kannupriya Kalra | [Event Website](https://techcommunity.microsoft.com/blog/mvp-blog/microsoft-global-hackathon-2026-where-mvp-and-rd-community-expertise-meets-innov/4542420), [LinkedIn Post](https://www.linkedin.com/feed/update/urn:li:activity:7505713170179784705/), [X/Twitter Post](https://x.com/llm4sfoundation/status/2099956953363653058?s=20), [Bluesky Post](https://bsky.app/profile/llm4s-foundation.bsky.social/post/3mvlhgkfs3s25), [Mastodon Post](https://mastodon.social/@llm4s_foundation/117276944163595609) | Recording pending. [View Slides](docs/image_assets/talks/Microsoft_Global_Hackathon_2026/Build_with_LLMs_Open_Source_AI_for_the_JVM_Kannupriya_Kalra.pdf), [Download Slides](docs/image_assets/talks/Microsoft_Global_Hackathon_2026/Build_with_LLMs_Open_Source_AI_for_the_JVM_Kannupriya_Kalra.pptx) | – |
-| **27-Nov-2026** | LLMday + Prompt Engineering Conference London Q4 2026 | LLM4S 1.0: From Idea to Production AI in Scala/JVM | Everyman Canary Wharf, London, UK 🇬🇧 | Kannupriya Kalra, Rory Graves | [Event Website](https://llmday.com/2026-london-q4/Kannupriya_Kalra__Rory_Graves_LLM4S_Foundation__The_Trade_Desk_LLM4S_10_From_Idea_to_Production_AI_i) | Recording pending | – |
+| **23-Oct-2026** | E-Cell Orientation & Pitch Please \| Vivekananda Institute of Professional Studies-Technical Campus (VIPS-TC) | LLM4S Foundation: A Retrospective | Vivekananda Institute of Professional Studies-Technical Campus (VIPS-TC), Pitampura, Delhi, India 🇮🇳 · 10:00 am–3:00 pm | Kannupriya Kalra | [Contact E-Cell VIPS-TC](mailto:ecell@vips.edu)<br>[Event](https://e-cellvips.netlify.app/events/ecell-orientation-2026)<br>[Instagram post 1](https://www.instagram.com/p/DewrJQZToeq/)<br>[Instagram post 2](https://www.instagram.com/p/DexAULBE9OR/)<br>[LinkedIn post 1](https://lnkd.in/p/ggdeiydS)<br>[LinkedIn post 2](https://lnkd.in/p/g7SJV_Gy)<br>[LinkedIn post 3](https://lnkd.in/p/gGPUwZM9)<br>[LinkedIn post 4](https://lnkd.in/p/gC8qGGaS)<br>[Bluesky](https://bsky.app/profile/llm4s-foundation.bsky.social/post/3myfjtq5klc2e)<br>[Reddit](https://www.reddit.com/r/scala/s/8gN6AKtv7J)<br>[X/Twitter](https://x.com/llm4sfoundation/status/2112952346674430300?s=20)<br>[Mastodon](https://mastodon.social/@llm4s_foundation/117479898546636829) | Upcoming — Recording pending. [View Slides](docs/image_assets/talks/VIPS_TC_2026/LLM4S_Foundation_A_Retrospective_VIPS_TC_2026_Kannupriya_Kalra.pdf), [Download Slides](docs/image_assets/talks/VIPS_TC_2026/LLM4S_Foundation_A_Retrospective_VIPS_TC_2026_Kannupriya_Kalra.pptx) | – |
+| **31-Oct-2026** | DataverseHub | LLM4S Foundation: A Retrospective | [Apple India, Waverock Building, Tower 2.2, TSIIC Limited, No. 115, Nanakramguda, Serilingampally Mandal, Gachibowli, Hyderabad 500008, Telangana, India 🇮🇳](https://maps.apple.com/place?_provider=9902&address=Apple+India+Private+Limited%2C+Waverock+Building%2C+Tower+2.2%2C+TSIIC+Limited%2C+No.+115%2C+Nanakramguda+Serilingampally+Mandal+Gachibowli%2C+Hyderabad%2C+500008%2C+Telangana%2C+India&coordinate=17.418562%2C78.346864&map=explore&name=Hyderabad+2&place-id=IA10DFA47139804AF) · 12:00–1:00 pm | Kannupriya Kalra | [Event Page](https://dataversehub.in/events/llm4s-foundation-a-retrospective), [Event Image](https://dataversehub.in/api/drive-image?id=1TBOJ_M-x1rWtLx_kGLshY3b8rIggtGbx) | [Watch Recording](https://www.youtube.com/watch?v=Jbav_Gl8LaU) | – |
+| **17-Nov-2026** | Open Source Singapore Meetup (hosted by Black Duck) | LLM4S 1.0: From Idea to Production AI in Scala/JVM | 5 Temasek Blvd, Level 17, Singapore 🇸🇬 · 6:30–8:30 pm SGT | Kannupriya Kalra | [Event Page](https://luma.com/rbz02r24)<br>[Open Source Singapore Events](https://luma.com/ossg?period=past)<br>[LinkedIn post 1](https://lnkd.in/p/gN6iyd4E)<br>[LinkedIn post 2](https://lnkd.in/p/giY3DKex)<br>[LinkedIn post 3](https://lnkd.in/p/gxuNhykW)<br>[LinkedIn post 4](https://lnkd.in/p/gFur4QqT)<br>[LinkedIn post 5](https://www.linkedin.com/feed/update/urn:li:activity:7527974045313683456)<br>[X/Twitter](https://x.com/llm4sfoundation/status/2121867325838393449)<br>[Mastodon](https://mastodon.social/@llm4s_foundation/117619234348909518)<br>[Bluesky](https://bsky.app/profile/llm4s-foundation.bsky.social/post/3n2dkyp3unk26)<br>[Reddit](https://www.reddit.com/r/scala/s/fUbAzGEd43)<br>[Instagram](https://www.instagram.com/p/DfxLw8SxSEp/) | [Watch Recording (talk starts at 46:10)](https://www.youtube.com/live/h05Ld8awlQo?t=2770), [View Slides](docs/image_assets/talks/Open_Source_Singapore_2026/LLM4S_1.0_From_Idea_to_Production_AI_in_Scala_JVM_Open_Source_Singapore_2026_Kannupriya_Kalra.pdf), [Download Slides](docs/image_assets/talks/Open_Source_Singapore_2026/LLM4S_1.0_From_Idea_to_Production_AI_in_Scala_JVM_Open_Source_Singapore_2026_Kannupriya_Kalra.pptx) | – |
+| **18-Nov-2026** | AWS User Group Singapore | Building Agentic AI on Amazon Bedrock with LLM4S 1.0 | IOI Central Boulevard Towers, Level 5 (hosted at AWS), Singapore 🇸🇬 · 6:30–9:00 pm SGT | Kannupriya Kalra | [Event Page](https://www.meetup.com/aws-sg/events/316829731/)<br>[LinkedIn post](https://lnkd.in/p/gp6EiXgk) | Upcoming — Recording pending. [View Slides](docs/image_assets/talks/AWS_User_Group_Singapore_2026/Kannupriya_Kalra_AWS_User_Group_Singapore_2026_Building_Agentic_AI_on_Amazon_Bedrock_with_LLM4S_1.0.pdf), [Download Slides](docs/image_assets/talks/AWS_User_Group_Singapore_2026/Kannupriya_Kalra_AWS_User_Group_Singapore_2026_Building_Agentic_AI_on_Amazon_Bedrock_with_LLM4S_1.0.pptx) | – |
+| **25-Nov-2026** | London Scala Users Group | LLM4S 1.0: From Idea to Production AI in Scala/JVM | London, UK 🇬🇧 | Kannupriya Kalra, Rory Graves | [Meetup Group](https://www.meetup.com/london-scala/) | Upcoming — Recording pending | – |
+| **26-Nov-2026** | LLMday + Prompt Engineering Conference London Q4 2026 | LLM4S 1.0: From Idea to Production AI in Scala/JVM | Everyman Canary Wharf, London, UK 🇬🇧 | Kannupriya Kalra, Rory Graves | [Event Website](https://llmday.com/2026-london-q4/Kannupriya_Kalra__Rory_Graves_LLM4S_Foundation__The_Trade_Desk_LLM4S_10_From_Idea_to_Production_AI_i) | Upcoming — Recording pending | – |
 
 
 > 📝 *Want to invite us for a talk or workshop? Reach out via our respective emails or connect on Discord: [https://discord.gg/4uvTPn6qww](https://discord.gg/4uvTPn6qww)*
@@ -909,8 +952,7 @@ Want to connect with maintainers? The LLM4S project is maintained by:
 
 - [CHANGELOG.md](CHANGELOG.md) — full release history from v0.1.0 to present, following [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format
 - [Migration guides](docs/migrations/) — step-by-step upgrade instructions between versions
-  - [0.x → 1.0 consolidated guide](docs/migrations/0x-to-1x.md) — all breaking changes across the 0.x series
-  - [v0.2.9 → v0.3.0](docs/migrations/v0.2.9-to-v0.3.0.md) — migrate throwing APIs to type-safe `Result[T]`
+  - [0.x → 1.0 consolidated guide](docs/migrations/0x-to-1x.md) — how to upgrade to 1.0 from any 0.x release
 
 ## License
 

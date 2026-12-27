@@ -14,6 +14,11 @@ libraryDependencies += "org.llm4s" %% "llm4s-rag" % "<version>"
 Which release carries which module is in the
 [installation guide](../../docs/getting-started/installation.md); this README describes `main`.
 
+**The code is in `llm4s-rag-core`** ([`modules/rag-core`](../rag-core)), `llm4s-rag-documents`
+([`modules/rag-documents`](../rag-documents)) and `llm4s-rag-s3` ([`modules/rag-s3`](../rag-s3)), and this artifact
+depends on all three. As parts of RAG move to modules of their own ([#4300](https://github.com/llm4s/llm4s/issues/4300)), `llm4s-rag` depends on each of them
+and so keeps bringing everything; an application that wants less names `llm4s-rag-core` and the modules it uses.
+
 **What it pulls in.** `llm4s-core`, `llm4s-media`, `llm4s-knowledgegraph` (for GraphRAG) and
 `llm4s-observability` (for the Langfuse RAGAS observer), plus the document and storage libraries
 that no longer sit on `llm4s-core`'s classpath: Apache Tika, POI, PDFBox, jsoup, the AWS S3 and STS
@@ -28,7 +33,7 @@ the provider module you use (for example `llm4s-openai` or `llm4s-ollama`).
 | Pipeline | `RAG`, `RAGConfig` | `RAG.build(config, ...)` returns a `Result[RAG]`; `ingest*`, `query`, `queryWithAnswer`, `queryWithGraphRAG`, `queryWithPermissions` |
 | Loading and extraction | `FileLoader`, `DirectoryLoader`, `TextLoader`, `UrlLoader`, `WebCrawlerLoader`, `S3Loader`; `TikaDocumentExtractor`, `MediaExtractor` | PDF, Office and plain-text formats go through Tika |
 | Chunking | `ChunkerFactory.Strategy`: `Simple`, `Sentence` (default), `Semantic`, `Markdown`; `ChunkingConfig` | default 800-character target and 150 overlap |
-| Vector stores | `VectorStoreFactory.Backend`: `SQLite`, `PgVector`, `Qdrant`; in-memory | `RAGConfig` builds in-memory unless you set a path or a Postgres connection |
+| Vector stores | `VectorStoreFactory.Backend`: `SQLite`, `PgVector`, `Qdrant`; in-memory. Elasticsearch and OpenSearch: `ElasticsearchVectorStore` and `OpenSearchVectorStore` in `llm4s-vectorstore-elasticsearch`. Redis and Valkey: `RedisVectorStore` in `llm4s-vectorstore-redis` | `RAGConfig` builds in-memory unless you set a path or a Postgres connection |
 | Keyword search | `SQLiteKeywordIndex` (FTS5, BM25), `PgKeywordIndex`, in-memory | |
 | Hybrid search | `HybridSearcher`, `FusionStrategy`: `RRF(k = 60)` (default), `WeightedScore`, `VectorOnly`, `KeywordOnly` | |
 | Reranking | `RerankingStrategy`: `None` (default), `Cohere`, `LLM` | Cohere needs a key, see below |
@@ -78,10 +83,9 @@ import org.llm4s.model.ModelRegistryService
 val hits = for {
   service       <- Llm4sConfig.modelRegistryService()
   given ModelRegistryService = service
-  embeddingPair <- Llm4sConfig.embeddings()
-  (provider, embeddingConfig) = embeddingPair
+  embeddingConfig <- Llm4sConfig.embeddings()
   rag <- RAG.build(
-    RAGConfig().withEmbeddings(provider, embeddingConfig.model).withTopK(3),
+    RAGConfig().withEmbeddings(embeddingConfig.providerId.asString, embeddingConfig.model.asString).withTopK(3),
     _ => Right(embeddingConfig)
   )
   _       <- rag.ingestText("Scala is a statically typed language for the JVM.", "doc-1")
@@ -94,7 +98,11 @@ val hits = for {
 
 With no paths set, `RAG` keeps its vector and keyword stores in memory. For a file-backed index use
 `RAGConfig().withSQLite("./rag.db")`; for Postgres use `withPgVector(...)` or `withPgHybrid(...)`.
-Answer generation needs an LLM: add `withLLM(client)` and call `queryWithAnswer`.
+Answer generation needs an LLM: add `withLLM(client)` and call `queryWithAnswer`. It answers at temperature 0.0;
+`withCompletionOptions(options)` sets the options for every answer, and `queryWithAnswer(question, options = ...)`
+(or `queryWithPermissionsAndAnswer`) for one call. `queryWithAnswerStreaming(question)(onContexts, onChunk)`
+(and `queryWithPermissionsAndAnswerStreaming`) streams the answer: the contexts first, then each chunk, then the whole
+answer as the result.
 
 ## What it supports, and its limits
 

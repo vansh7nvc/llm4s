@@ -1,5 +1,6 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.annotation.Stable
 import org.llm4s.llmconnect.model.TokenUsage
 import org.llm4s.model.{ ModelMetadata, ModelRegistryService }
@@ -14,14 +15,15 @@ import org.llm4s.model.{ ModelMetadata, ModelRegistryService }
  * The estimator:
  * - Uses existing ModelPricing logic (no duplication)
  * - Returns None if pricing is unavailable
- * - Preserves precision of micro-cost values
+ * - Computes in `BigDecimal`, so a micro-cost is exact and sums of them do not drift
  * - Works uniformly across all providers
  *
  * Example usage:
  * {{{
+ *   given ModelRegistryService = registry // e.g. from ModelRegistryService.default()
  *   val usage = TokenUsage(promptTokens = 100, completionTokens = 50, totalTokens = 150)
- *   val cost = CostEstimator.estimate("gpt-4o", usage)
- *   // cost: Some(0.0015) for gpt-4o pricing
+ *   val cost = CostEstimator.estimate(ModelName("gpt-4o"), usage)
+ *   // cost: Some(BigDecimal("0.00075")) at the bundled gpt-4o prices ($2.50 and $10 per million tokens)
  * }}}
  */
 @Stable
@@ -34,13 +36,14 @@ object CostEstimator {
    * the provided usage statistics. It handles:
    * - Standard prompt and completion tokens
    * - Thinking tokens (billed at completion token rate)
+   * - Prompt-cache reads and writes, a write with the 1-hour lifetime at its own price
    * - Missing pricing data (returns None)
    *
    * @param model The model identifier (e.g., "gpt-4o", "claude-3-7-sonnet-latest")
    * @param usage Token usage statistics from the completion
    * @return Estimated cost in USD, or None if pricing is unavailable
    */
-  def estimate(model: String, usage: TokenUsage)(using service: ModelRegistryService): Option[Double] =
+  def estimate(model: ModelName, usage: TokenUsage)(using service: ModelRegistryService): Option[BigDecimal] =
     estimateFromMetadata(service.lookup(model).toOption, usage)
 
   /**
@@ -53,13 +56,26 @@ object CostEstimator {
    * @param usage Token usage statistics
    * @return Estimated cost in USD, or None if pricing is unavailable
    */
-  def estimateFromMetadata(metadata: Option[ModelMetadata], usage: TokenUsage): Option[Double] =
+  private[llm4s] def estimateFromMetadata(metadata: Option[ModelMetadata], usage: TokenUsage): Option[BigDecimal] =
     metadata.flatMap { meta =>
       val pricing = meta.pricing
+      // a price is a decimal fraction of a dollar: `BigDecimal.decimal` reads it as written, so the sums below are exact
+      def price(perToken: Option[Double]): Option[BigDecimal] = perToken.map(BigDecimal.decimal)
 
       val cachedTokens        = usage.cachedTokens.getOrElse(0)
       val cacheCreationTokens = usage.cacheCreationTokens.getOrElse(0)
-      val hasCacheBreakdown   = usage.cachedTokens.isDefined || usage.cacheCreationTokens.isDefined
+      // a write with the 1-hour lifetime has its own price; without one, it is priced as a short write
+      val longWrites  = math.min(math.max(0, usage.longCacheCreationTokens.getOrElse(0)), cacheCreationTokens)
+      val shortWrites = cacheCreationTokens - longWrites
+      def writeCost(cacheCreate: BigDecimal): BigDecimal =
+        cacheCreate * shortWrites + price(pricing.cacheCreationInputTokenCostAbove1hr).getOrElse(
+          cacheCreate
+        ) * longWrites
+      // a count of zero is no cache use, so it needs no cache price: a reply reporting `cached_tokens: 0` is priced
+      // as one reporting nothing (#3130)
+      val cacheReads        = usage.cachedTokens.filter(_ > 0)
+      val cacheWrites       = usage.cacheCreationTokens.filter(_ > 0)
+      val hasCacheBreakdown = cacheReads.isDefined || cacheWrites.isDefined
 
       val normalInputTokens =
         math.max(
@@ -69,70 +85,60 @@ object CostEstimator {
             cacheCreationTokens
         )
 
-      def estimateInputCostWithCaching(outputCost: Double): Option[Double] =
+      // the uncached input at the input rate; an output rate must be known too, as `ModelPricing.estimateCost` requires
+      def plainInputCost: Option[BigDecimal] =
+        for {
+          inCost <- price(pricing.inputCostPerToken)
+          _      <- pricing.outputCostPerToken
+        } yield inCost * normalInputTokens
+
+      def estimateInputCostWithCaching(outputCost: BigDecimal): Option[BigDecimal] =
         if (hasCacheBreakdown) {
-          (usage.cachedTokens, usage.cacheCreationTokens) match {
+          (cacheReads, cacheWrites) match {
             case (Some(_), Some(_)) =>
               for {
-                inCost      <- pricing.inputCostPerToken
-                cacheRead   <- pricing.cacheReadInputTokenCost
-                cacheCreate <- pricing.cacheCreationInputTokenCost
-              } yield (normalInputTokens * inCost) + (cachedTokens * cacheRead) + (cacheCreationTokens * cacheCreate) + outputCost
+                inCost      <- price(pricing.inputCostPerToken)
+                cacheRead   <- price(pricing.cacheReadInputTokenCost)
+                cacheCreate <- price(pricing.cacheCreationInputTokenCost)
+              } yield (inCost * normalInputTokens) + (cacheRead * cachedTokens) + writeCost(cacheCreate) + outputCost
 
             case (Some(_), None) =>
               for {
-                inCost    <- pricing.inputCostPerToken
-                cacheRead <- pricing.cacheReadInputTokenCost
-              } yield (normalInputTokens * inCost) + (cachedTokens * cacheRead) + outputCost
+                inCost    <- price(pricing.inputCostPerToken)
+                cacheRead <- price(pricing.cacheReadInputTokenCost)
+              } yield (inCost * normalInputTokens) + (cacheRead * cachedTokens) + outputCost
 
             case (None, Some(_)) =>
               for {
-                inCost      <- pricing.inputCostPerToken
-                cacheCreate <- pricing.cacheCreationInputTokenCost
-              } yield (normalInputTokens * inCost) + (cacheCreationTokens * cacheCreate) + outputCost
+                inCost      <- price(pricing.inputCostPerToken)
+                cacheCreate <- price(pricing.cacheCreationInputTokenCost)
+              } yield (inCost * normalInputTokens) + writeCost(cacheCreate) + outputCost
 
             case (None, None) =>
-              pricing.estimateCost(normalInputTokens, 0).map(_ + outputCost)
+              plainInputCost.map(_ + outputCost)
           }
         } else {
-          pricing.estimateCost(normalInputTokens, 0).map(_ + outputCost)
+          plainInputCost.map(_ + outputCost)
         }
 
-      (usage.thinkingTokens, pricing.outputCostPerReasoningToken) match {
+      (usage.thinkingTokens, price(pricing.outputCostPerReasoningToken)) match {
         case (Some(thinkingTokens), Some(reasoningCostPerToken)) =>
-          pricing.outputCostPerToken.flatMap { outputCostPerToken =>
-            val effectiveThinkingTokens   = math.max(0, thinkingTokens)
-            val effectiveCompletionTokens = math.max(0, usage.completionTokens)
-            val normalCompletionTokens    = math.max(0, effectiveCompletionTokens - effectiveThinkingTokens)
-            val normalOutputCost          = normalCompletionTokens * outputCostPerToken
-            val reasoningOutputCost       = effectiveThinkingTokens * reasoningCostPerToken
-            val outputCost                = normalOutputCost + reasoningOutputCost
+          price(pricing.outputCostPerToken).flatMap { outputCostPerToken =>
+            // completionTokens never includes thinking: each client takes it out where its provider counted it in
+            val effectiveThinkingTokens = math.max(0, thinkingTokens)
+            val normalCompletionTokens  = math.max(0, usage.completionTokens)
+            val normalOutputCost        = outputCostPerToken * normalCompletionTokens
+            val reasoningOutputCost     = reasoningCostPerToken * effectiveThinkingTokens
+            val outputCost              = normalOutputCost + reasoningOutputCost
             estimateInputCostWithCaching(outputCost)
           }
 
         case _ =>
-          // For models with thinking tokens, include them in the output token count
-          // as they are typically billed at the completion token rate
+          // Thinking is billed at the output rate: totalOutputTokens is the completion plus thinking
           val effectiveOutputTokens = usage.totalOutputTokens
 
-          val outputCostOpt = pricing.outputCostPerToken.map(outCost => math.max(0, effectiveOutputTokens) * outCost)
+          val outputCostOpt = price(pricing.outputCostPerToken).map(_ * math.max(0, effectiveOutputTokens))
           outputCostOpt.flatMap(estimateInputCostWithCaching)
       }
     }
-
-  /**
-   * Estimate cost directly from pricing information.
-   *
-   * This bypasses model lookup entirely and uses the provided pricing.
-   * Useful for testing or when pricing is already available.
-   *
-   * @param inputCost Cost per input token in USD
-   * @param outputCost Cost per output token in USD
-   * @param usage Token usage statistics
-   * @return Estimated cost in USD
-   */
-  private[provider] def estimateDirect(inputCost: Double, outputCost: Double, usage: TokenUsage): Double = {
-    val effectiveOutputTokens = usage.totalOutputTokens
-    (usage.promptTokens * inputCost) + (effectiveOutputTokens * outputCost)
-  }
 }

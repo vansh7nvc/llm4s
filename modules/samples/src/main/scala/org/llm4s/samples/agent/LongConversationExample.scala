@@ -27,7 +27,7 @@ object LongConversationExample {
     val contextConfig = ContextWindowConfig(
       maxMessages = Some(15),                       // Keep max 15 messages
       preserveSystemMessage = true,                 // Always keep system message
-      minRecentTurns = 2,                           // Keep at least 2 recent turns
+      minRecentTurns = 2,                           // Never prune the last 2 turns
       pruningStrategy = PruningStrategy.OldestFirst // Drop oldest messages first
     )
 
@@ -37,9 +37,10 @@ object LongConversationExample {
       given org.llm4s.model.ModelRegistryService = registryService
       client      <- LLMConnect.getClient(providerCfg)
       weatherTool <- WeatherTool.toolSafe
+      registry    <- ToolRegistry.of(Seq(weatherTool))
       agent <- Agent
         .builder("long-conversation", client)
-        .withTools(new ToolRegistry(Seq(weatherTool)))
+        .withTools(registry)
         .withMiddleware(ContextWindowMiddleware(contextConfig)) // Enable automatic pruning
         .build()
 

@@ -1,6 +1,7 @@
 package org.llm4s.http
 
 import org.llm4s.error.{ NetworkError, ServiceError, TimeoutError, UnknownError, ValidationError }
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 import org.llm4s.http.HttpResponse.*
 import org.scalatest.flatspec.AnyFlatSpec
@@ -204,12 +205,12 @@ class Llm4sHttpClientSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
   it should "reject non-success responses via ensureSuccess" in {
     val response = HttpResponse(404, "missing")
 
-    val result = response.ensureSuccess("test-provider")
+    val result = response.ensureSuccess(ProviderId("test-provider"))
 
     result match
       case Left(err: ServiceError) =>
-        err.httpStatus shouldBe 404
-        err.provider shouldBe "test-provider"
+        err.status shouldBe 404
+        err.provider shouldBe ProviderId("test-provider")
       case Left(err) =>
         fail(s"Expected ServiceError, got: ${err.message}")
       case Right(ok) =>
@@ -219,7 +220,7 @@ class Llm4sHttpClientSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
   it should "redact credentials echoed in the body it puts into the ServiceError (#1674)" in {
     val message =
       HttpResponse(401, org.llm4s.testutil.EchoedCredentials.Text)
-        .ensureSuccess("test-provider")
+        .ensureSuccess(ProviderId("test-provider"))
         .left
         .toOption
         .get
@@ -255,8 +256,69 @@ class Llm4sHttpClientSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     val path = java.nio.file.Paths.get("/tmp/test.txt")
     val part = MultipartPart.FilePart("file", path, "test.txt")
     part.name shouldBe "file"
-    part.path shouldBe path
+    part.content shouldBe MultipartPart.Content.File(path)
     part.filename shouldBe "test.txt"
+    part.contentType shouldBe "application/octet-stream"
+  }
+
+  it should "take bytes in memory and a content type (#2802)" in {
+    val part = MultipartPart.FilePart.ofBytes("file", "RIFF".getBytes(StandardCharsets.UTF_8), "a.wav", "audio/wav")
+    val body = client.postMultipart(s"$baseUrl/echo", parts = Seq(part)).ok.body
+    body should include("Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n")
+    body should include("Content-Type: audio/wav\r\n\r\nRIFF\r\n")
+  }
+
+  it should "refuse a content type that holds a line break" in {
+    val part = MultipartPart.FilePart.ofBytes("file", Array.emptyByteArray, "a.wav", "audio/wav\r\nX-Injected: 1")
+    client.postMultipart(s"$baseUrl/echo", parts = Seq(part)).left.toOption.map(_.getClass) shouldBe
+      Some(classOf[ValidationError])
+  }
+
+  "A multipart part's names" should "be escaped, so a quote or a line break cannot end the header (#2802)" in {
+    val parts = Seq(
+      MultipartPart.TextField("na\"me\r\nX-Injected: 1", "v"),
+      MultipartPart.FilePart.ofBytes("file", "x".getBytes(StandardCharsets.UTF_8), "a\".txt\r\nX-Evil: 1")
+    )
+    val body = client.postMultipart(s"$baseUrl/echo", parts = parts).ok.body
+    body should include("name=\"na%22me%0D%0AX-Injected: 1\"\r\n\r\nv\r\n")
+    body should include("filename=\"a%22.txt%0D%0AX-Evil: 1\"\r\n")
+    (body should not).include("\r\nX-Injected")
+    (body should not).include("\r\nX-Evil")
+  }
+
+  "Llm4sHttpClient.send" should "send a method the conveniences do not cover, and leave the body open to read" in {
+    val request  = HttpRequest(HttpMethod.Patch, s"$baseUrl/echo").withTextBody("""{"a":1}""")
+    val response = client.send(request).ok
+    response.statusCode shouldBe 200
+    val text = scala.util.Using.resource(response.body)(in => new String(in.readAllBytes(), StandardCharsets.UTF_8))
+    text should include("method=PATCH")
+    text should include("""body={"a":1}""")
+  }
+
+  "Llm4sHttpClient.sendRaw" should "GET a body as its exact bytes" in {
+    val raw = client.sendRaw(HttpRequest(HttpMethod.Get, s"$baseUrl/binary")).ok
+    raw.body.take(3) shouldEqual Array[Byte](0xff.toByte, 0xd8.toByte, 0xff.toByte)
+  }
+
+  "Llm4sHttpClient.sendText" should "append the query parameters" in {
+    val request = HttpRequest(HttpMethod.Get, s"$baseUrl/params").withQueryParams(Map("q" -> "a b"))
+    client.sendText(request).ok.body shouldBe "q=a+b"
+  }
+
+  "HttpRequest.toString" should "leave out headers and the query, which may carry a credential" in {
+    val request = HttpRequest(HttpMethod.Get, "https://api.example.com/v1/models?key=sk-secret")
+      .withHeader("Authorization", "Bearer sk-secret")
+    request.toString shouldBe "HttpRequest(GET https://api.example.com/v1/models)"
+  }
+
+  "A text body" should "be decoded in the charset its Content-Type names, UTF-8 otherwise" in {
+    HttpFailures.charsetOf(Map("content-type" -> Seq("text/plain; charset=ISO-8859-1"))) shouldBe
+      StandardCharsets.ISO_8859_1
+    HttpFailures.charsetOf(Map("content-type" -> Seq("text/plain; charset=\"utf-16\""))) shouldBe
+      StandardCharsets.UTF_16
+    HttpFailures.charsetOf(Map("content-type" -> Seq("application/json"))) shouldBe StandardCharsets.UTF_8
+    HttpFailures.charsetOf(Map("content-type" -> Seq("text/plain; charset=no-such"))) shouldBe StandardCharsets.UTF_8
+    HttpFailures.charsetOf(Map.empty) shouldBe StandardCharsets.UTF_8
   }
 
   // ============================================================
@@ -275,8 +337,8 @@ class Llm4sHttpClientSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     closing.get(s"$baseUrl/echo").isLeft shouldBe true
   }
 
-  "Llm4sHttpClient.create(connectTimeout)" should "return a working client" in {
-    val withConnectTimeout = Llm4sHttpClient.create(connectTimeout = 5.seconds)
+  "Llm4sHttpClient.create(options)" should "return a working client" in {
+    val withConnectTimeout = Llm4sHttpClient.create(HttpClientOptions(connectTimeout = Some(5.seconds)))
     withConnectTimeout.get(s"$baseUrl/echo").ok.statusCode shouldBe 200
   }
 
@@ -619,7 +681,7 @@ class Llm4sHttpClientSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       case e: org.llm4s.error.NetworkError =>
         e.message should include("Connection reset")
         (e.message should not).include("secret")
-        org.llm4s.error.LLMError.isRecoverable(e) shouldBe true
+        e.isRetryable shouldBe true
       case other => fail(s"expected NetworkError, got $other")
     }
     HttpFailures.streamReadError(new java.net.SocketTimeoutException("read timed out"), url, 3.seconds) shouldBe a[
@@ -674,5 +736,39 @@ class Llm4sHttpClientSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
   "HttpFailures.safeEndpoint" should "fall back to stripping the query from an unparseable URL" in {
     HttpFailures.safeEndpoint("not a url?key=secret") shouldBe "not a url"
     HttpFailures.safeEndpoint("http://h/p?q=1") shouldBe "http://h/p"
+  }
+
+  it should "drop the user info of a URL java.net.URI reports without a host" in {
+    // an underscore in the host name parses, but with a null host, so the fallback is taken
+    HttpFailures.safeEndpoint("http://user:secret@my_host/x?k=v") shouldBe "http://my_host/x"
+  }
+
+  it should "drop the user info of a URL java.net.URI cannot parse" in {
+    HttpFailures.safeEndpoint("http://user:secret@host name/x?k=v") shouldBe "http://host name/x"
+  }
+
+  it should "drop user info up to the last @ of the authority, and keep an @ in the path" in {
+    HttpFailures.safeEndpoint("http://us@er:se@cret@my_host/a@b?k=v") shouldBe "http://my_host/a@b"
+    HttpFailures.safeEndpoint("http://my_host/a@b") shouldBe "http://my_host/a@b"
+    HttpFailures.safeEndpoint("http://user:secret@my_host") shouldBe "http://my_host"
+  }
+
+  "HttpRequest.toString" should "not print the user info or query of a URL that falls back" in {
+    val printed = HttpRequest(HttpMethod.Get, "http://user:secret@my_host/x?k=v").toString
+    printed shouldBe "HttpRequest(GET http://my_host/x)"
+    (printed should not).include("secret")
+    (printed should not).include("user")
+    (printed should not).include("k=v")
+  }
+
+  "HttpFailures.toLLMError" should "not put the user info of a URL that falls back in the endpoint" in {
+    HttpFailures.toLLMError(
+      new java.io.IOException("reset"),
+      "GET",
+      "http://user:secret@host name/x?k=v",
+      5.seconds
+    ) match
+      case err: NetworkError => err.endpoint shouldBe "http://host name/x"
+      case other             => fail(s"Expected NetworkError, got: $other")
   }
 }

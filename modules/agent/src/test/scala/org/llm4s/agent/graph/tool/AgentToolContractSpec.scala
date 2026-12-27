@@ -1,8 +1,9 @@
 package org.llm4s.agent.graph.tool
 
+import org.llm4s.llmconnect.model.ToolCallId
 import org.llm4s.agent.graph._
 import org.llm4s.error.ValidationError
-import org.llm4s.toolapi.{ Schema, SchemaDefinition, ToolBuilder, ToolFunction, ToolHints }
+import org.llm4s.toolapi.{ IdempotencyKey, Schema, SchemaDefinition, ToolBuilder, ToolFunction, ToolHints }
 import org.scalatest.EitherValues
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -29,6 +30,7 @@ class AgentToolContractSpec extends AnyFlatSpec with Matchers with EitherValues 
       NodeEventSink.none
     ),
     ToolCallId("call-1"),
+    IdempotencyKey("key-1"),
     ThreadState.empty(Map.empty),
     approved = false
   )
@@ -68,9 +70,9 @@ class AgentToolContractSpec extends AnyFlatSpec with Matchers with EitherValues 
       Vector("$.extra: property not allowed")
   }
 
-  "toolDefinition" should "have the shape of ToolFunction.toOpenAITool(true)" in {
-    val function = ToolFunction[Search, String]("search", "Searches", searchSchema, _ => Right("ok"))
-    spec("search").toolDefinition shouldBe function.toOpenAITool(true)
+  "toolDefinition" should "have the shape of ToolFunction.toolDefinition(strict = true)" in {
+    val function = ToolFunction[String]("search", "Searches", searchSchema, _ => Right("ok"))
+    spec("search").toolDefinition shouldBe function.toolDefinition(strict = true)
   }
 
   it should "hand out a fresh copy each time, so editing one definition changes no other" in {
@@ -79,8 +81,8 @@ class AgentToolContractSpec extends AnyFlatSpec with Matchers with EitherValues 
     definition("function")("parameters").obj.remove("additionalProperties")
     definition("function")("parameters")("properties").obj.remove("query")
     s.argumentSchema shouldBe searchSchema.toJsonSchema(false)
-    s.toolDefinition shouldBe ToolFunction[Search, String]("search", "Searches", searchSchema, _ => Right("ok"))
-      .toOpenAITool(true)
+    s.toolDefinition shouldBe ToolFunction[String]("search", "Searches", searchSchema, _ => Right("ok"))
+      .toolDefinition(strict = true)
   }
 
   "withValidation" should "store the check" in {
@@ -90,11 +92,47 @@ class AgentToolContractSpec extends AnyFlatSpec with Matchers with EitherValues 
     s.name shouldBe "search"
   }
 
+  "AgentToolSpec's setters" should "replace the name, description and schema" in {
+    val other = Schema.`object`[Search]("Other").withRequiredField("query", Schema.string("Another query"))
+    val s     = spec("search").withName("lookup").withDescription("Looks up").withSchema(other)
+    s.name shouldBe "lookup"
+    s.description shouldBe "Looks up"
+    s.schema shouldBe other
+    s.argumentSchema shouldBe other.toJsonSchema(false)
+  }
+
+  "withName" should "refuse an invalid name, as apply does" in {
+    an[IllegalArgumentException] should be thrownBy spec("search").withName("search web")
+  }
+
+  it should "move the default resource to the new name, and keep declared resources" in {
+    spec("search").withName("lookup").resourcesOf(Search("q")) shouldBe
+      Vector(ToolResource(Operation.Invoke, "lookup"))
+    val declared = Vector(ToolResource(Operation.Read, "/docs"))
+    spec("search").withResources(_ => declared).withName("lookup").resourcesOf(Search("q")) shouldBe declared
+  }
+
+  "withTimeout" should "set the timeout from a value or an Option, and clear it with None" in {
+    import scala.concurrent.duration.*
+    spec("search").withTimeout(2.seconds).timeout shouldBe Some(2.seconds)
+    spec("search").withTimeout(Some(3.seconds)).timeout shouldBe Some(3.seconds)
+    spec("search").withTimeout(2.seconds).withTimeout(None).timeout shouldBe None
+    an[IllegalArgumentException] should be thrownBy spec("search").withTimeout(Some(Duration.Zero))
+  }
+
+  "withLocks" should "set the locks from a function or an Option, and clear them with None" in {
+    val locks: Search => Set[LockKey] = s => Set(LockKey("search", s.query))
+    spec("search").withLocks(locks).locksOf.map(_(Search("q"))) shouldBe Some(Set(LockKey("search", "q")))
+    spec("search").withLocks(Some(locks)).locksOf.map(_(Search("q"))) shouldBe Some(Set(LockKey("search", "q")))
+    spec("search").withLocks(locks).withLocks(None).locksOf shouldBe None
+  }
+
   "AgentTool.apply" should "run its function and declare its writes" in {
-    val key  = StateKey.replace[Int]("count", 0)
-    val tool = AgentTool(spec("search"), Set(key))((args, _) => ToolOutcome.Success(ujson.Str(args.query)))
+    val key = StateKey.replace[Int]("count", 0)
+    val tool =
+      AgentTool(spec("search"), Set(key))((args, _) => ToolOutcome.success(ToolContent.Json(ujson.Str(args.query))))
     tool.writes shouldBe Set(key)
-    tool.execute(Search("hi"), context) shouldBe ToolOutcome.Success(ujson.Str("hi"))
+    tool.execute(Search("hi"), context) shouldBe ToolOutcome.success(ToolContent.Json(ujson.Str("hi")))
   }
 
   it should "refuse answers when it does not ask" in {
@@ -108,28 +146,30 @@ class AgentToolContractSpec extends AnyFlatSpec with Matchers with EitherValues 
     val tool = new AgentTool.Asking[Search, Confirm, Reply](spec("search")) {
       def execute(args: Search, context: ToolContext): ToolOutcome = ask(Confirm(args.query))
       def resume(args: Search, question: Confirm, answer: Reply, context: ToolContext): ToolOutcome =
-        ToolOutcome.Success(ujson.Str(s"${question.prompt}:${answer.ok}"))
+        ToolOutcome.success(ToolContent.Json(ujson.Str(s"${question.prompt}:${answer.ok}")))
     }
     tool.spec.question shouldBe Some(ToolQuestion(summon[ReadWriter[Confirm]], summon[ReadWriter[Reply]]))
     tool.spec.name shouldBe "search"
     tool.execute(Search("go"), context) shouldBe ToolOutcome.Ask(Confirm("go"))
     tool.resumeErased(Search("go"), Confirm("go"), Reply(true), context) shouldBe
-      ToolOutcome.Success(ujson.Str("go:true"))
+      ToolOutcome.success(ToolContent.Json(ujson.Str("go:true")))
   }
 
   "AgentTool.fromToolFunction" should "use the function's name, description and schema" in {
     val schema = Schema.`object`[Map[String, Any]]("Echo").withRequiredField("message", Schema.string("Message"))
-    val function = ToolBuilder[Map[String, Any], Search]("echo", "Echoes", schema)
+    val function = ToolBuilder[Search]("echo", "Echoes", schema)
       .withHandler(extractor => extractor.getString("message").map(Search(_)))
-      .buildSafe()
+      .build()
       .value
     val tool = AgentTool.fromToolFunction(function)
     tool.spec.name shouldBe "echo"
     tool.spec.description shouldBe "Echoes"
     tool.spec.argumentSchema shouldBe schema.toJsonSchema(false)
-    tool.spec.toolDefinition shouldBe function.toOpenAITool(true)
+    tool.spec.toolDefinition shouldBe function.toolDefinition(strict = true)
     tool.writes shouldBe Set.empty
-    tool.execute(ujson.Obj("message" -> "hi"), context) shouldBe ToolOutcome.Success(ujson.Obj("query" -> "hi"))
+    tool.execute(ujson.Obj("message" -> "hi"), context) shouldBe ToolOutcome.success(
+      ToolContent.Json(ujson.Obj("query" -> "hi"))
+    )
     tool.execute(ujson.Obj(), context) match {
       case ToolOutcome.Error(message) => message should include("echo")
       case other                      => fail(s"expected an error, got $other")
@@ -137,7 +177,7 @@ class AgentToolContractSpec extends AnyFlatSpec with Matchers with EitherValues 
   }
 
   it should "not throw for a function whose name is invalid, leaving ToolSet.of to refuse it" in {
-    val function = ToolFunction[Map[String, Any], String]("bad name", "d", Schema.`object`("o"), _ => Right("x"))
+    val function = ToolFunction[String]("bad name", "d", Schema.`object`("o"), _ => Right("x"))
     AgentTool.fromToolFunction(function).spec.name shouldBe "bad name"
   }
 
@@ -157,21 +197,21 @@ class AgentToolContractSpec extends AnyFlatSpec with Matchers with EitherValues 
   it should "be kept by an Asking tool's spec" in {
     val hinted = spec("search").withHints(ToolHints(readOnly = true))
     val tool = new AgentTool.Asking[Search, Confirm, Reply](hinted) {
-      def execute(args: Search, context: ToolContext): ToolOutcome = ToolOutcome.Success(ujson.Null)
+      def execute(args: Search, context: ToolContext): ToolOutcome = ToolOutcome.success(ToolContent.Json(ujson.Null))
       def resume(args: Search, question: Confirm, answer: Reply, context: ToolContext): ToolOutcome =
-        ToolOutcome.Success(ujson.Null)
+        ToolOutcome.success(ToolContent.Json(ujson.Null))
     }
     tool.spec.hints shouldBe hinted.hints
     tool.spec.question should not be empty
   }
 
   it should "be the default for a tool adapted from a ToolFunction" in {
-    val function = ToolFunction[Map[String, Any], String]("f", "d", Schema.`object`("o"), _ => Right("x"))
+    val function = ToolFunction[String]("f", "d", Schema.`object`("o"), _ => Right("x"))
     AgentTool.fromToolFunction(function).spec.hints shouldBe ToolHints.default
   }
 
   it should "be the hints given for a tool adapted from a ToolFunction with them (an MCP tool's annotations)" in {
-    val function = ToolFunction[Map[String, Any], String]("f", "d", Schema.`object`("o"), _ => Right("x"))
+    val function = ToolFunction[String]("f", "d", Schema.`object`("o"), _ => Right("x"))
     val hints    = ToolHints(readOnly = true, openWorld = false)
 
     val tool = AgentTool.fromToolFunction(function, hints)
@@ -194,6 +234,6 @@ class AgentToolContractSpec extends AnyFlatSpec with Matchers with EitherValues 
     error.message should include("search")
     error.message should include("call-1")
     error.message should include("boom")
-    error shouldBe a[org.llm4s.error.NonRecoverableError]
+    error.isRetryable shouldBe false
   }
 }

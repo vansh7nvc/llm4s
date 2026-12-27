@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import org.llm4s.llmconnect.config.{ OpenAICompatibleConfig, ZaiConfig }
 import org.llm4s.llmconnect.model._
 import org.llm4s.model.ModelRegistryService
@@ -20,11 +23,13 @@ class OpenAICompatibleThinkingReplaySpec extends AnyFlatSpec with Matchers {
 
   private def client(dialect: OpenAICompatibleDialect) =
     new OpenAICompatibleClient(
-      OpenAICompatibleClient.settings(OpenAICompatibleConfig(model = "m", baseUrl = "http://localhost:1/v1")),
+      OpenAICompatibleClient.settings(
+        OpenAICompatibleConfig(model = ModelName("m"), baseUrl = BaseUrl("http://localhost:1/v1"))
+      ),
       dialect
     )
 
-  private val call = ToolCall("abcdefghi", "get_weather", ujson.Obj("city" -> "Paris"))
+  private val call = ToolCall(ToolCallId("abcdefghi"), "get_weather", ujson.Obj("city" -> "Paris"))
 
   private val history = Conversation(
     Seq(
@@ -73,14 +78,14 @@ class OpenAICompatibleThinkingReplaySpec extends AnyFlatSpec with Matchers {
     } { baseUrl =>
       val zai = new ZaiClient(
         ZaiConfig(
-          apiKey = "test-key",
-          model = "glm-4.7",
-          baseUrl = baseUrl,
+          apiKey = Secret("test-key"),
+          model = ModelName("glm-4.7"),
+          baseUrl = BaseUrl(baseUrl),
           contextWindow = 128000,
           reserveCompletion = 4096
         )
       )
-      zai.streamComplete(history, CompletionOptions(), _ => ()).isRight shouldBe true
+      zai.streamComplete(history, CompletionOptions())(_ => ()).isRight shouldBe true
     }
     val body = ujson.read(sent.get)
     body("stream").bool shouldBe true
@@ -111,12 +116,12 @@ class OpenAICompatibleThinkingReplaySpec extends AnyFlatSpec with Matchers {
       "messages" -> ujson.Arr(ujson.Obj("role" -> "assistant", "reasoning_content" -> "Check.")),
       "thinking" -> ujson.Obj("type" -> "enabled", "clear_thinking" -> true)
     )
-    ZaiDialect.addReasoning(body, "glm-4.7", CompletionOptions())
+    ZaiDialect.addReasoning(body, ModelName("glm-4.7"), CompletionOptions())
     body("thinking") shouldBe ujson.Obj("type" -> "enabled", "clear_thinking" -> false)
   }
 
   it should "read `reasoning_content` onto the returned message" in {
-    val completion = client(ZaiDialect).parseCompletion(
+    val completion = client(ZaiDialect).parsedCompletion(
       ujson.read(
         """{"id":"1","created":0,"model":"glm","choices":[{"index":0,"message":{"role":"assistant","content":"Sunny.","reasoning_content":"Check."}}]}"""
       )
@@ -167,7 +172,7 @@ class OpenAICompatibleThinkingReplaySpec extends AnyFlatSpec with Matchers {
   }
 
   "every dialect" should "put the thinking it reads on the returned message, not only on the completion" in {
-    val completion = client(DeepSeekDialect).parseCompletion(
+    val completion = client(DeepSeekDialect).parsedCompletion(
       ujson.read(
         """{"id":"1","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"4","reasoning_content":"2+2"}}]}"""
       )

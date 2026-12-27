@@ -51,5 +51,996 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "tool_use_system_prompt_tokens": 159
+    },
+    "anthropic.claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "anthropic.claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "au.anthropic.claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "au.anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "azure_ai/claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-opus-4-7-20260416": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "eu.anthropic.claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "eu.anthropic.claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "eu.anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "global.anthropic.claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "jp.anthropic.claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "us.anthropic.claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "vertex_ai/claude-fable-5@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "vertex_ai/claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-opus-4-7@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-opus-4-8@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "anthropic.claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "apac.anthropic.claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "apac.anthropic.claude-opus-4-7": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "apac.anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "au.anthropic.claude-fable-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "azure_ai/claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "azure_ai/claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "azure_ai/claude-fable-5-2-fast": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "eu.anthropic.claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "eu.anthropic.claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "global.anthropic.claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "global.anthropic.claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "jp.anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "openrouter/anthropic/claude-fable-5.2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "us-gov.anthropic.claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "us-gov.anthropic.claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "us-gov.anthropic.claude-opus-4-8": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "us.anthropic.claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "vertex_ai/claude-fable-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "vertex_ai/claude-fable-5-1@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "vertex_ai/claude-fable-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "vertex_ai/claude-fable-5-2@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false,
+        "supports_none_reasoning_effort": false
+    },
+    "anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-mythos-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "apac.anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "apac.anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "apac.anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "apac.anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "apac.anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "au.anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "au.anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "au.anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "au.anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "au.anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-mythos-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-mythos-5-2-fast": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-opus-5-5-fast": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "azure_ai/claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "ca.anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "ca.anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-mythos-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-mythos-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "eu.anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "eu.anthropic.claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "eu.anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "eu.anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "eu.anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "eu.anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-mythos-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "global.anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "in.anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "in.anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "jp.anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "jp.anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "jp.anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "jp.anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "jp.anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us-gov.anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us-gov.anthropic.claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us-gov.anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us-gov.anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us-gov.anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us-gov.anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-mythos-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-mythos-5-1": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "us.anthropic.claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-haiku-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-haiku-5-5@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-mythos-5-2": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-mythos-5-2@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-opus-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-opus-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-opus-5-5@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-opus-5@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-sonnet-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-sonnet-5-5": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-sonnet-5-5@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "vertex_ai/claude-sonnet-5@default": {
+        "llm4s_patch": true,
+        "supports_budget_thinking": false
+    },
+    "anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "anthropic.claude-haiku-4-5@20251001": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "apac.anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "au.anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "azure_ai/claude-haiku-4-5": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "bedrock/us-gov-east-1/anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "bedrock/us-gov-west-1/anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "claude-haiku-4-5": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "claude-haiku-4-5-20251001": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "databricks/databricks-claude-haiku-4-5": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "eu.anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "global.anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "jp.anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "us.anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "vertex_ai/claude-haiku-4-5": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "vertex_ai/claude-haiku-4-5@20251001": {
+        "llm4s_patch": true,
+        "supports_output_config": false,
+        "supports_adaptive_thinking": false,
+        "supports_budget_thinking": true
+    },
+    "gpt-audio": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/realtime",
+            "/v1/batch"
+        ]
+    },
+    "gpt-audio-2025-08-28": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/realtime",
+            "/v1/batch"
+        ]
+    },
+    "gpt-audio-mini": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/realtime",
+            "/v1/batch"
+        ]
+    },
+    "gpt-audio-mini-2025-10-06": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/realtime",
+            "/v1/batch"
+        ]
+    },
+    "gpt-audio-mini-2025-12-15": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/realtime",
+            "/v1/batch"
+        ]
+    },
+    "gpt-4o": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
+    "gpt-4o-2024-08-06": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
+    "gpt-4o-2024-11-20": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
+    "gpt-4o-mini": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
+    "gpt-4o-mini-2024-07-18": {
+        "llm4s_patch": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
+    "zai/glm-5.3": {
+        "llm4s_patch": true,
+        "supports_max_reasoning_effort": true,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_response_schema": false
+    },
+    "zai/glm-5.3-flash": {
+        "llm4s_patch": true,
+        "supports_max_reasoning_effort": true,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_response_schema": false
+    },
+    "zai/glm-5.4": {
+        "llm4s_patch": true,
+        "supports_max_reasoning_effort": true,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_response_schema": false
+    },
+    "zai/glm-5.2": {
+        "llm4s_patch": true,
+        "supports_max_reasoning_effort": true,
+        "supports_none_reasoning_effort": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-5.1": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-5": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-5-code": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.7": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.7-flash": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.6": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.5": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.5v": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.5-x": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.5-air": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.5-airx": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-4.5-flash": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_none_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-5v-turbo": {
+        "llm4s_patch": true,
+        "supports_high_reasoning_effort": false,
+        "supports_low_reasoning_effort": false,
+        "supports_medium_reasoning_effort": false,
+        "supports_response_schema": false
+    },
+    "zai/glm-4-32b-0414-128k": {
+        "llm4s_patch": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-latest": {
+        "llm4s_patch": true,
+        "supports_response_schema": false
+    },
+    "zai/glm-flash-latest": {
+        "llm4s_patch": true,
+        "supports_response_schema": false
+    },
+    "perplexity/pplx-decider-latest": {
+        "input_cost_per_token": 2e-08,
+        "litellm_provider": "perplexity",
+        "max_input_tokens": 262144,
+        "mode": "evaluation",
+        "output_cost_per_token": 0.0,
+        "source": "https://docs.perplexity.ai/docs/decisions/decisions"
+    },
+    "perplexity/pplx-decider-flash-latest": {
+        "input_cost_per_token": 1e-08,
+        "litellm_provider": "perplexity",
+        "max_input_tokens": 262144,
+        "mode": "evaluation",
+        "output_cost_per_token": 0.0,
+        "source": "https://docs.perplexity.ai/docs/decisions/decisions"
     }
 }

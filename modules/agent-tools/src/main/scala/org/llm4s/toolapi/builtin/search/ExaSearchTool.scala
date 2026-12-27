@@ -1,6 +1,7 @@
 // scalafix:off DisableSyntax.NoKeywordTry, DisableSyntax.NoKeywordCatch
 package org.llm4s.toolapi.builtin.search
 
+import org.llm4s.security.Secret
 import org.llm4s.toolapi._
 import org.llm4s.util.DurationRounding
 import upickle.default._
@@ -43,7 +44,7 @@ object SearchType {
    * @param value Case-insensitive string (e.g. `"auto"`, `"neural"`)
    * @return `Some(SearchType)` if recognised, `None` otherwise
    */
-  def fromString(value: String): Option[SearchType] = value.trim.toLowerCase match {
+  def fromString(value: String): Option[SearchType] = value.trim.toLowerCase(java.util.Locale.ROOT) match {
     case "auto"   => Some(Auto)
     case "neural" => Some(Neural)
     case "fast"   => Some(Fast)
@@ -81,7 +82,7 @@ object Category {
    * @param value Case-insensitive string matching one of the category values
    * @return `Some(Category)` if recognised, `None` otherwise
    */
-  def fromString(value: String): Option[Category] = value.trim.toLowerCase match {
+  def fromString(value: String): Option[Category] = value.trim.toLowerCase(java.util.Locale.ROOT) match {
     case "company"          => Some(Company)
     case "research paper"   => Some(ResearchPaper)
     case "news"             => Some(News)
@@ -186,7 +187,7 @@ object ExaSearchTool {
   //
   // ConfigurationError is converted to ValidationError for consistency with tool error types.
 
-  private[llm4s] def validateApiKey(key: String): Result[String] =
+  private[llm4s] def validateApiKey(key: Secret): Result[Secret] =
     ExaSearchToolConfig
       .validateApiKey(key)
       .left
@@ -268,9 +269,6 @@ object ExaSearchTool {
       case None => Right(None)
     }
 
-  private[llm4s] def validateSearchTypeValue(searchType: SearchType): Result[SearchType] =
-    Right(searchType) // Already type-safe via sealed trait
-
   /**
    * Validate entire ExaSearchToolConfig.
    * Used by create() to ensure all fields are valid.
@@ -335,7 +333,7 @@ object ExaSearchTool {
     config: Option[ExaSearchConfig] = None,
     httpClient: Llm4sHttpClient = Llm4sHttpClient.create(),
     restoreInterrupt: () => Unit = () => Thread.currentThread().interrupt()
-  ): Result[ToolFunction[Map[String, Any], ExaSearchResult]] =
+  ): Result[ToolFunction[ExaSearchResult]] =
     // Validate entire config using shared validators
     for {
       validatedConfig <- validateToolConfig(toolConfig)
@@ -359,7 +357,7 @@ object ExaSearchTool {
         case None                 => Right(defaultConfig)
       }
 
-      tool <- ToolBuilder[Map[String, Any], ExaSearchResult](
+      tool <- ToolBuilder[ExaSearchResult](
         name = "exa_search",
         description =
           "Search the web using Exa's AI-powered search engine. Use this for semantic and intent-based searches that understand natural language queries (e.g., 'companies working on AI safety', 'recent papers about transformers'). Returns high-quality structured results with titles, URLs, text snippets, authors, and publication dates. Best for research, technical documentation, finding specific companies or people, and discovering recent content.",
@@ -367,10 +365,16 @@ object ExaSearchTool {
       ).withHandler { extractor =>
         for {
           rawQuery <- extractor.getString("query")
-          query    <- validateQuery(rawQuery).left.map(_.message) // Convert Result to Either[String, String]
-          result   <- search(query, finalConfig, validatedConfig, httpClient, restoreInterrupt)
+          query    <- validateQuery(rawQuery).left.map(e => ToolHandlerError.failed(e.message))
+          result <- search(query, finalConfig, validatedConfig, httpClient, restoreInterrupt).left.map(
+            ToolHandlerError.failed
+          )
         } yield result
-      }.buildSafe()
+      }.build()
+        .map(
+          org.llm4s.toolapi.builtin.BuiltinToolHints
+            .register(_, org.llm4s.toolapi.builtin.BuiltinToolHints.ReadOnlyNetwork)
+        )
     } yield tool
 
   /**
@@ -392,10 +396,10 @@ object ExaSearchTool {
     config: Option[ExaSearchConfig] = None,
     httpClient: Llm4sHttpClient = Llm4sHttpClient.create(),
     restoreInterrupt: () => Unit = () => Thread.currentThread().interrupt()
-  ): Result[ToolFunction[Map[String, Any], ExaSearchResult]] =
+  ): Result[ToolFunction[ExaSearchResult]] =
     // Validate only the parameters this function receives
     for {
-      validatedApiKey <- validateApiKey(apiKey)
+      validatedApiKey <- validateApiKey(Secret(apiKey))
       validatedApiUrl <- validateHttps(apiUrl)
 
       toolConfig = ExaSearchToolConfig(
@@ -422,12 +426,13 @@ object ExaSearchTool {
 
     // The client reports a transport failure as a Left; turn it into a user-facing message.
     val responseEither: Either[String, HttpResponse] =
-      httpClient
+      SearchHttp
         .post(
+          httpClient,
           url = url,
           headers = Map(
             "Content-Type" -> "application/json",
-            "x-api-key"    -> toolConfig.apiKey,
+            "x-api-key"    -> toolConfig.apiKey.reveal,
             "User-Agent"   -> "llm4s-exa-search/1.0"
           ),
           body = ujson.write(body),
@@ -456,7 +461,7 @@ object ExaSearchTool {
         }
       } else {
         // Redact sensitive information and truncate for logging
-        val body = Redaction.redactForLogging(response.body)
+        val body = Redaction.safeBody(response.body, 1000)
         Left(s"Exa search returned status ${response.statusCode}: $body")
       }
     }

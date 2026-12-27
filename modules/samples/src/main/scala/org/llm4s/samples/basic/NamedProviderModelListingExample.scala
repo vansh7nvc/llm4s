@@ -1,7 +1,7 @@
 package org.llm4s.samples.basic
 
 import org.llm4s.config.Llm4sConfig
-import org.llm4s.config.ProvidersConfigModel.ProviderName
+import org.llm4s.types.ProviderModelTypes.ProviderName
 import org.llm4s.error.ConfigurationError
 import org.slf4j.LoggerFactory
 
@@ -18,6 +18,8 @@ import org.slf4j.LoggerFactory
  *
  * To run:
  *   sbt "samples/runMain org.llm4s.samples.basic.NamedProviderModelListingExample"
+ *
+ * @needs local-model Ollama running: it lists the models of the `ollama-local` section
  */
 object NamedProviderModelListingExample:
   def main(args: Array[String]): Unit =
@@ -26,7 +28,8 @@ object NamedProviderModelListingExample:
 
     val result = for
       loaded <- Llm4sConfig.providerConfigs()
-      (errors, configs) = loaded
+      errors  = loaded.collect { case (name, Left(err)) => name -> err }
+      configs = loaded.collect { case (name, Right(config)) => name -> config }
       _ = errors.toSeq
         .sortBy(_._1.asName)
         .foreach((name, err) => logger.warn("Section '{}' did not load: {}", name.asName, err.formatted))
@@ -38,7 +41,7 @@ object NamedProviderModelListingExample:
             ConfigurationError(s"Configured provider '${providerName.asName}' was not found")
           )
         )
-      models <- Llm4sConfig.listModels(providerName.asName)
+      models <- Llm4sConfig.listModels(providerName)
     yield (config, models)
 
     result.fold(

@@ -1,27 +1,27 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.annotation.Stable
-import org.llm4s.util.{ BoundedJson, Redaction }
+import org.llm4s.util.Redaction
 import org.llm4s.error.AuthenticationError
-import org.llm4s.error.LLMError
-import org.llm4s.error.ValidationError
-import org.llm4s.error.ThrowableOps._
-import org.llm4s.http.{ HttpFailures, Llm4sHttpClient }
+import org.llm4s.error.TroubleshootingLinks
+import org.llm4s.syntax.toLLMError
+import org.llm4s.http.Llm4sHttpClient
+import org.llm4s.llmconnect.LlmClientOptions
 import org.llm4s.llmconnect.BaseLifecycleLLMClient
 import org.llm4s.llmconnect.ProviderExchangeLogging
+import org.llm4s.llmconnect.auth.CachingAccessTokenProvider
 import org.llm4s.llmconnect.config.GeminiConfig
 import org.llm4s.llmconnect.model._
 import org.llm4s.llmconnect.provider.ProviderResultOps.*
-import org.llm4s.llmconnect.streaming._
-import org.llm4s.model.{ ModelRegistryService, TransformationResult }
+import org.llm4s.model.{ AdjustmentLog, ModelRegistryService, TransformationResult, UnmappedOptions }
 import org.llm4s.toolapi.ToolFunction
 import org.llm4s.types.Result
 import org.slf4j.LoggerFactory
 
-import java.io.{ BufferedReader, InputStreamReader }
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.UUID
 import scala.concurrent.duration.*
 import scala.util.{ Try, Using }
 
@@ -51,7 +51,7 @@ import scala.util.{ Try, Using }
  *
  * == Authentication ==
  *
- * The API key is appended as a `?key=` query parameter on every request
+ * The API key is sent in the `x-goog-api-key` header on every request, never in the URL (#3134)
  * (Google's API requires this; it is not sent as a header). The full URL
  * is not logged; only the base URL and model are emitted at DEBUG level.
  *
@@ -63,30 +63,60 @@ import scala.util.{ Try, Using }
  * @param config  `GeminiConfig` with API key, model, and base URL.
  * @param metrics Receives per-call latency and token-usage events.
  *                Defaults to `MetricsCollector.noop`.
+ *
+ * Build one with the companion's factory, or let `LLMConnect.getClient` build it from a named section: the
+ * constructor is not public, so that an option can be added without breaking a caller, and the class is final.
  */
 @Stable
-class GeminiClient(
+final class GeminiClient private[provider] (
   config: GeminiConfig,
   protected val metrics: org.llm4s.metrics.MetricsCollector = org.llm4s.metrics.MetricsCollector.noop,
   exchangeLogging: ProviderExchangeLogging = ProviderExchangeLogging.Disabled,
-  private[provider] val httpClient: Llm4sHttpClient = Llm4sHttpClient.create()
+  httpClient: Llm4sHttpClient = Llm4sHttpClient.FromConfig
 )(using val registryService: ModelRegistryService)
     extends BaseLifecycleLLMClient {
 
+  // The injected client, or one routed by the config's proxy and TLS settings when none was given.
+  private[provider] val http: Llm4sHttpClient = Llm4sHttpClient.resolve(httpClient, config.network)
+
   private val logger = LoggerFactory.getLogger(getClass)
 
+  /**
+   * The key for the next request: asked of the config's `ApiKeyProvider` each time when it has one (a section's
+   * `apiKeyFile`), so a rotated key is sent without rebuilding the client (#2477); otherwise `apiKey`. A provider
+   * that throws fails the request with an `AuthenticationError` rather than escaping it.
+   */
+  private def requestKey(): Result[String] =
+    config.apiKeyProvider.fold[Result[String]](Right(config.apiKey.reveal))(keys =>
+      CachingAccessTokenProvider.guarded(keys.current()).map(_.asKey)
+    )
+
   /** How long a non-streaming call may take: the section's `timeouts.request`, else GeminiClient.DefaultRequestTimeout. */
-  protected[provider] def requestTimeout: FiniteDuration = config.timeouts.requestOr(GeminiClient.DefaultRequestTimeout)
+  private[provider] def requestTimeout: FiniteDuration = config.timeouts.requestOr(GeminiClient.DefaultRequestTimeout)
 
   /** How long a streamed call may take: the section's `timeouts.stream`, else GeminiClient.DefaultStreamTimeout. */
-  protected[provider] def streamTimeout: FiniteDuration = config.timeouts.streamOr(GeminiClient.DefaultStreamTimeout)
+  private[provider] def streamTimeout: FiniteDuration = config.timeouts.streamOr(GeminiClient.DefaultStreamTimeout)
+
+  // the model's path segment: a `models/` prefix is dropped, or the URL would read `models/models/...` (#3134)
+  private val modelPath: String = config.model.asString.stripPrefix("models/")
 
   protected def clientDescription: String = s"Gemini client for model ${config.model}"
-  protected def providerName: String      = "gemini"
-  protected def modelName: String         = config.model
+  protected def provider: ProviderId      = ProviderId("gemini")
+  private def providerName: String        = provider.asString
+  protected def modelName: ModelName      = config.model
 
   // thought signatures are replayed only to the provider and model id they were produced by (see ReplayOrigin)
-  private val replayOrigin = ReplayOrigin(providerName, config.model)
+  private val replayOrigin = ReplayOrigin(providerName, config.model.asString)
+
+  // the references Gemini takes: web URLs and this provider's uploaded files
+  private val fileUri = GeminiParts.geminiFileUri(provider, config.baseUrl.asUrl)
+
+  // what the transformer dropped, and what `reasoning` and `thinking` were sent as (see GeminiThinking), goes
+  // on every Completion; this warns once per model and option
+  private lazy val adjustmentLog = new AdjustmentLog(providerName)
+
+  // the model's registry capabilities, looked up once: the registry is a static snapshot
+  private lazy val capabilities = registryService.lookup(config.model).toOption.map(_.capabilities)
 
   override def complete(
     conversation: Conversation,
@@ -101,27 +131,48 @@ class GeminiClient(
         org.llm4s.model.RequestTransformer.default(registryService),
         dropUnsupported = true
       )
-      .flatMap { transformed =>
-        val transformedConversation = conversation.copy(messages = transformed.messages)
-        val requestBody             = buildRequestBody(transformedConversation, transformed.options)
-        val requestText             = requestBody.render()
-        val url                     = s"${config.baseUrl}/models/${config.model}:generateContent?key=${config.apiKey}"
+      // a part Gemini cannot take fails the request here, before anything is sent
+      .flatMap(transformed =>
+        GeminiParts
+          .check(provider, transformed.messages, fileUri)
+          .map(_ => transformed)
+      )
+      .flatMap(transformed => requestKey().map(transformed -> _))
+      .flatMap { (transformed, key) =>
+        val thinkingPlan = GeminiThinking.plan(config.model.asString, transformed.options, capabilities)
+        val adjustments = transformed.adjustments ++ thinkingPlan.adjustments ++
+          UnmappedOptions.promptCacheAutomatic("Gemini", transformed.options) ++
+          GeminiServiceTier.gemini(transformed.options)._2 ++
+          UnmappedOptions.penalties(GeminiUnsent.Penalties, transformed.options)
+        adjustmentLog.record(config.model.asString, adjustments)
+        val transformedConversation = conversation.withMessages(transformed.messages)
+        val requestBody = buildRequestBody(transformedConversation, transformed.options, thinkingPlan.thinkingConfig)
+        val requestText = requestBody.render()
+        val url         = s"${config.baseUrl}/models/$modelPath:generateContent"
 
-        // Note: URL contains API key as query param - do not log full URL
-        logger.debug(s"[Gemini] Sending request to ${config.baseUrl}/models/${config.model}:generateContent")
-        logger.debug(s"[Gemini] Request body: ${Redaction.redactForLogging(requestText)}")
+        logger.debug(s"[Gemini] Sending request to $url")
+        // a plain slf4j logger builds the message first: redact only for a line that is logged (#2631)
+        // the body is redacted as the JSON value it is (layer B1, #1965), then rendered and cut
+        if (logger.isDebugEnabled)
+          logger.debug(
+            s"[Gemini] Request body: ${Redaction.truncateForLog(Redaction.redact(requestBody).render(), 1000)}"
+          )
 
-        val headers = Map("Content-Type" -> "application/json")
+        val headers = Map("Content-Type" -> "application/json", GeminiClient.ApiKeyHeader -> key)
 
-        httpClient.post(url, headers, requestText, timeout = requestTimeout) match {
+        http.post(url, headers, requestText, timeout = requestTimeout) match {
           case Left(error) =>
             recordingExchange(startedAt, requestText)(Left(error))(None)
           case Right(response) =>
             val result = Try {
               if (response.statusCode >= 200 && response.statusCode < 300)
-                parseCompletionResponse(response.body).map(c =>
-                  c.withMessage(ThinkingReplay.bindOrigin(replayOrigin, c.message))
-                )
+                GeminiReply
+                  .parseCompletionResponse(provider, config.model, "Gemini", response.body)
+                  .map(c =>
+                    c.withMessage(ThinkingReplay.bindOrigin(replayOrigin, c.message))
+                      .withAdjustments(adjustments)
+                      .withServedTier(GeminiServiceTier.served(response.headers).orElse(c.servedTier))
+                  )
               else handleErrorResponse(response.statusCode, response.body, response.headers)
             }.toEither.left
               .map(e => e.toLLMError)
@@ -131,9 +182,7 @@ class GeminiClient(
       }
   }
 
-  override def streamComplete(
-    conversation: Conversation,
-    options: CompletionOptions = CompletionOptions(),
+  override def streamComplete(conversation: Conversation, options: CompletionOptions = CompletionOptions())(
     onChunk: StreamedChunk => Unit
   ): Result[Completion] = completeWithMetrics {
     val startedAt = Instant.now()
@@ -145,18 +194,30 @@ class GeminiClient(
         org.llm4s.model.RequestTransformer.default(registryService),
         dropUnsupported = true
       )
-      .flatMap { transformed =>
-        val transformedConversation = conversation.copy(messages = transformed.messages)
-        val requestBody             = buildRequestBody(transformedConversation, transformed.options)
-        val requestText             = requestBody.render()
-        val url = s"${config.baseUrl}/models/${config.model}:streamGenerateContent?key=${config.apiKey}&alt=sse"
+      // a part Gemini cannot take fails the request here, before anything is sent
+      .flatMap(transformed =>
+        GeminiParts
+          .check(provider, transformed.messages, fileUri)
+          .map(_ => transformed)
+      )
+      .flatMap(transformed => requestKey().map(transformed -> _))
+      .flatMap { (transformed, key) =>
+        val thinkingPlan = GeminiThinking.plan(config.model.asString, transformed.options, capabilities)
+        val adjustments = transformed.adjustments ++ thinkingPlan.adjustments ++
+          UnmappedOptions.promptCacheAutomatic("Gemini", transformed.options) ++
+          GeminiServiceTier.gemini(transformed.options)._2 ++
+          UnmappedOptions.penalties(GeminiUnsent.Penalties, transformed.options)
+        adjustmentLog.record(config.model.asString, adjustments)
+        val transformedConversation = conversation.withMessages(transformed.messages)
+        val requestBody = buildRequestBody(transformedConversation, transformed.options, thinkingPlan.thinkingConfig)
+        val requestText = requestBody.render()
+        val url         = s"${config.baseUrl}/models/$modelPath:streamGenerateContent?alt=sse"
 
-        // Note: URL contains API key as query param - do not log full URL
-        logger.debug(s"[Gemini] Starting stream to ${config.baseUrl}/models/${config.model}:streamGenerateContent")
+        logger.debug(s"[Gemini] Starting stream to $url")
 
-        val headers = Map("Content-Type" -> "application/json")
+        val headers = Map("Content-Type" -> "application/json", GeminiClient.ApiKeyHeader -> key)
 
-        httpClient.postStream(url, headers, requestText, timeout = streamTimeout) match {
+        http.postStream(url, headers, requestText, timeout = streamTimeout) match {
           case Left(error) =>
             recordingExchange(startedAt, requestText)(Left(error))(None)
           case Right(response) if response.statusCode < 200 || response.statusCode >= 300 =>
@@ -165,337 +226,117 @@ class GeminiClient(
               handleErrorResponse(response.statusCode, err, response.headers)
             )(Some(err))
           case Right(response) =>
-            val accumulator = StreamingAccumulator.create()
-            val messageId   = UUID.randomUUID().toString
-            val rawStream   = StringBuilder()
-            val signatures  = scala.collection.mutable.ArrayBuffer.empty[ThinkingBlock] // thought signatures, in order
-            var textLength = 0 // characters of answer text streamed so far: where a text signature sits
-            var refused = Option.empty[LLMError] // a chunk nested too deeply: the stream fails with it, unread
-
-            val result = Using(new BufferedReader(new InputStreamReader(response.body, StandardCharsets.UTF_8))) {
-              reader =>
-                Iterator.continually(reader.readLine()).takeWhile(l => l != null && refused.isEmpty).foreach { line =>
-                  rawStream.append(line).append('\n')
-                  val trimmed = line.trim
-                  // SSE format: lines starting with "data: " contain JSON
-                  if (trimmed.startsWith("data: ")) {
-                    val jsonStr = trimmed.stripPrefix("data: ").trim
-                    if (jsonStr.nonEmpty) {
-                      // a chunk's functionCall.args is the model's JSON, native in the envelope: one nested too
-                      // deeply fails the stream as the same reply fails `complete`, never parsed and sent back
-                      // (#1562); a chunk that is not JSON at all is skipped, as it always was
-                      BoundedJson.read(jsonStr) match {
-                        case Right(json) =>
-                          parseStreamChunk(json, messageId, textLength).foreach { case (parsed, chunks) =>
-                            textLength += parsed.text.length
-                            signatures ++= parsed.signatures
-                            chunks.foreach { chunk =>
-                              accumulator.addChunk(chunk)
-                              onChunk(chunk)
-                            }
-                          }
-                          // Extract token usage from usageMetadata if present
-                          for {
-                            usage      <- Try(json("usageMetadata")).toOption
-                            prompt     <- Try(usage("promptTokenCount").num.toInt).toOption
-                            completion <- Try(usage("candidatesTokenCount").num.toInt).toOption
-                          } accumulator.updateTokens(prompt, completion)
-                        case Left(tooDeep @ BoundedJson.TooDeep()) =>
-                          logger.warn(
-                            s"[Gemini] Stream refused: a chunk is nested more than ${BoundedJson.MaxDepth} levels deep"
-                          )
-                          refused = Some(tooDeep)
-                        case Left(_) => () // unreadable chunk: skipped
-                      }
-                    }
-                  }
-                }
-            }.toEither.left
-              .map(HttpFailures.streamReadError(_, url, streamTimeout))
-              .flatMap(_ => refused.toLeft(()))
-              .flatMap(_ =>
-                accumulator.toCompletion.map { c =>
-                  val cost = c.usage.flatMap(u => CostEstimator.estimate(config.model, u))
-                  // the accumulator holds the streamed thought summary as unsigned text; the signatures go beside it
-                  val message = c.message.withThinking(c.message.thinking ++ signatures.toSeq)
-                  c.withModel(config.model)
-                    .withToolCalls(
-                      c.message.toolCalls.toList
-                    ) // the accumulator keeps streamed calls on the message only
-                    .withEstimatedCost(cost)
-                    .withMessage(ThinkingReplay.bindOrigin(replayOrigin, message))
-                }
-              )
-
+            val (result, raw) = GeminiReply.readStream(
+              provider,
+              config.model,
+              "Gemini",
+              "Gemini",
+              logger,
+              response.body,
+              url,
+              s"${config.baseUrl}/models/$modelPath:streamGenerateContent",
+              streamTimeout,
+              onChunk
+            )(c =>
+              c.withMessage(ThinkingReplay.bindOrigin(replayOrigin, c.message))
+                .withAdjustments(adjustments)
+                .withServedTier(GeminiServiceTier.served(response.headers).orElse(c.servedTier))
+            )
             recordingExchange(startedAt, requestText)(result)(
-              successResponse = Some(rawStream.result()),
-              failureResponse = Option.when(rawStream.nonEmpty)(rawStream.result())
+              successResponse = Some(raw),
+              failureResponse = Option.when(raw.nonEmpty)(raw)
             )
         }
       }
   }
 
-  override def getContextWindow(): Int = config.contextWindow
+  override def contextWindow: Int = config.contextWindow
 
-  override def getReserveCompletion(): Int = config.reserveCompletion
+  override def reserveCompletion: Int = config.reserveCompletion
+
+  /**
+   * Asks for the configured model with `GET <baseUrl>/models/<model>` (the API's `models.get`), sending the key as
+   * a completion does. `Right(())` means the endpoint answered, took the key and has the model. A refused key is an
+   * `AuthenticationError` and an unknown model the `ServiceError` 404 a completion gets.
+   */
+  override def validate(): Result[Unit] = validateNotClosed.flatMap { _ =>
+    requestKey().flatMap { key =>
+      // the key goes in its header, as a completion's does
+      http
+        .get(
+          s"${config.baseUrl}/models/$modelPath",
+          headers = Map(GeminiClient.ApiKeyHeader -> key),
+          timeout = requestTimeout.min(GeminiClient.ValidationTimeout)
+        )
+        .flatMap { response =>
+          if (response.statusCode >= 200 && response.statusCode < 300) Right(())
+          else handleErrorResponse(response.statusCode, response.body, response.headers)
+        }
+    }
+  }
 
   /**
    * Builds the Gemini API request body from a conversation and options.
    *
-   * [[SystemMessage]] is extracted into `systemInstruction`; all other
-   * messages are placed in `contents`. Tool-call IDs are tracked in a local
-   * map so that subsequent [[ToolMessage]] entries can be keyed by function
-   * name rather than ID (Gemini's requirement).
+   * The messages are encoded by [[GeminiWire.encode]], which [[VertexAIClient]] shares: every system message in
+   * `systemInstruction`, and a run of tool results as one `user` content of `functionResponse` parts, each named
+   * for the call it answers (Gemini's requirement).
    */
   private def buildRequestBody(
     conversation: Conversation,
-    options: CompletionOptions
+    options: CompletionOptions,
+    thinkingConfig: Option[ujson.Obj]
   ): ujson.Value = {
-    val contents    = scala.collection.mutable.ArrayBuffer[ujson.Value]()
-    var systemInstr = Option.empty[String]
-
-    // Track tool call IDs to function names for proper tool message handling
-    val toolCallIdToName = scala.collection.mutable.Map[String, String]()
-    // The ids of function calls sent with Gemini's own `functionCall.id`: their results echo it back
-    val callIdsSentWithId = scala.collection.mutable.Set[String]()
-
     // Thought signatures are sent back only to the provider and model that produced them; unlike
     // Anthropic's prefix rule, Google wants them PRESERVED when earlier history is pruned or edited
     // (Gemini 3 answers 400 for a missing function-call signature), so the binding is origin-only
     // and a foreign or re-modelled signature is dropped here (see ThinkingReplay.bindOrigin)
     val messages = ThinkingReplay.replayableOrigin(replayOrigin, conversation.messages)
-
-    // Process messages - Gemini uses "user" and "model" roles
-    messages.foreach {
-      case SystemMessage(content) =>
-        // Gemini handles system messages via systemInstruction
-        systemInstr = Some(content)
-
-      case UserMessage(content) =>
-        contents += ujson.Obj(
-          "role"  -> "user",
-          "parts" -> ujson.Arr(ujson.Obj("text" -> content))
-        )
-
-      case am: AssistantMessage =>
-        // Tool call IDs map to function names so the following ToolMessages can be keyed by name
-        am.toolCalls.foreach(tc => toolCallIdToName(tc.id) = tc.name)
-        // a functionCall part sent with Gemini's own id needs that id echoed on its functionResponse; an empty
-        // id is "no id", as GeminiThoughtSignatures.parse and matchesCall read it, even though the signed part
-        // goes back verbatim with it
-        // text, then function calls, each part carrying the thought signature Gemini gave it (if it is still valid)
-        val parts = GeminiThoughtSignatures.parts(providerName, am)
-        parts.foreach { p =>
-          p.objOpt
-            .flatMap(_.get("functionCall"))
-            .flatMap(_.objOpt)
-            .flatMap(_.get("id"))
-            .flatMap(_.strOpt)
-            .filter(_.nonEmpty)
-            .foreach(callIdsSentWithId += _)
-        }
-        if (parts.nonEmpty && (am.toolCalls.nonEmpty || am.contentOpt.isDefined))
-          contents += ujson.Obj("role" -> "model", "parts" -> ujson.Arr(parts: _*))
-
-      case ToolMessage(content, toolCallId) =>
-        // Gemini uses functionResponse for tool results
-        // The name field should be the function name, not the tool call ID
-        // Look up the function name from our mapping, fallback to toolCallId if not found
-        val functionName = toolCallIdToName.getOrElse(toolCallId, toolCallId)
-        contents += ujson.Obj(
-          "role" -> "user",
-          "parts" -> ujson.Arr(
-            ujson.Obj(
-              "functionResponse" -> {
-                val response = ujson.Obj(
-                  "name"     -> functionName,
-                  "response" -> ujson.Obj("result" -> content)
-                )
-                // a populated functionCall.id must come back on the matching functionResponse
-                if (callIdsSentWithId.contains(toolCallId)) response("id") = toolCallId
-                response
-              }
-            )
-          )
-        )
-    }
+    // the system instruction and contents, shared with the other client (GeminiWire)
+    val encoded = GeminiWire.encode(provider, messages, fileUri)
 
     // Build generation config
-    val generationConfig = ujson.Obj(
-      "temperature" -> options.temperature,
-      "topP"        -> options.topP
-    )
+    // the sampling options are sent only when the caller set them: unset, Gemini's own defaults apply
+    val generationConfig = ujson.Obj()
+    options.temperature.foreach(t => generationConfig("temperature") = t)
+    options.topP.foreach(p => generationConfig("topP") = p)
     options.maxTokens.foreach(mt => generationConfig("maxOutputTokens") = mt)
+    thinkingConfig.foreach(tc => generationConfig("thinkingConfig") = tc)
 
     options.responseFormat.foreach {
       case ResponseFormat.Json =>
         generationConfig("responseMimeType") = "application/json"
       case js: ResponseFormat.JsonSchema =>
         generationConfig("responseMimeType") = "application/json"
-        generationConfig("responseSchema") = js.schema
+        val (field, schema) = GeminiSchema.responseSchema(js.schema, GeminiSchema.Api.Gemini)
+        generationConfig(field) = schema
     }
 
     // Build request
     val request = ujson.Obj(
-      "contents"         -> ujson.Arr(contents.toSeq: _*),
+      "contents"         -> ujson.Arr.from(encoded.contents),
       "generationConfig" -> generationConfig
     )
+    GeminiServiceTier.gemini(options)._1.foreach(tier => request("serviceTier") = tier)
 
-    // Add system instruction if present
-    systemInstr.foreach { sysContent =>
-      request("systemInstruction") = ujson.Obj(
-        "parts" -> ujson.Arr(ujson.Obj("text" -> sysContent))
-      )
-    }
+    encoded.systemInstruction.foreach(instruction => request("systemInstruction") = instruction)
 
-    // Add tools if specified
-    if (options.tools.nonEmpty) {
-      val functionDeclarations = options.tools.map(convertToolToGeminiFormat)
-      request("tools") = ujson.Arr(
-        ujson.Obj("functionDeclarations" -> ujson.Arr(functionDeclarations: _*))
-      )
-    }
+    // Function declarations, and the Google Search grounding tool when the section enables it
+    val functions = Option.when(options.tools.nonEmpty)(
+      ujson.Obj("functionDeclarations" -> ujson.Arr(options.tools.map(convertToolToGeminiFormat): _*))
+    )
+    val search = Option.when(config.googleSearch)(ujson.Obj("google_search" -> ujson.Obj()))
+    val tools  = functions.toSeq ++ search
+    if (tools.nonEmpty) request("tools") = ujson.Arr(tools: _*)
 
     request
   }
 
-  /**
-   * Convert a tool to Gemini's function declaration format.
-   * Strips OpenAI-specific fields like 'strict' and 'additionalProperties' from the schema
-   * to maintain compatibility with the Gemini API.
-   */
-  private[provider] def convertToolToGeminiFormat(tool: ToolFunction[_, _]): ujson.Value = {
-    // Generate base JSON schema without strict mode
-    val schema = ujson.read(tool.schema.toJsonSchema(false).render())
+  /** `tool` as Gemini's function declaration (see [[GeminiSchema]]). */
+  private[provider] def convertToolToGeminiFormat(tool: ToolFunction[_]): ujson.Value =
+    GeminiSchema.functionDeclaration(tool, GeminiSchema.Api.Gemini)
 
-    // Fix: Explicitly remove OpenAI-only fields to meet Gemini's contract
-    schema.obj.remove("strict")
-    schema.obj.remove("additionalProperties")
-
-    // Recursively remove additionalProperties from all nested objects
-    stripAdditionalProperties(schema)
-
-    ujson.Obj(
-      "name"        -> tool.name,
-      "description" -> tool.description,
-      "parameters"  -> schema
-    )
-  }
-
-  /**
-   * Recursively strip additionalProperties from a JSON schema.
-   * Gemini's API doesn't accept this field.
-   */
-  private[provider] def stripAdditionalProperties(json: ujson.Value): Unit =
-    json match {
-      case obj: ujson.Obj =>
-        // Remove additionalProperties at this level
-        obj.value.remove("additionalProperties")
-
-        // Recurse into nested objects
-        obj.value.get("properties").foreach(props => props.obj.values.foreach(stripAdditionalProperties))
-
-        // Handle items in arrays
-        obj.value.get("items").foreach(stripAdditionalProperties)
-
-        // Handle anyOf, oneOf, allOf
-        Seq("anyOf", "oneOf", "allOf").foreach { key =>
-          obj.value.get(key).foreach(arr => arr.arr.foreach(stripAdditionalProperties))
-        }
-      case _ => // Not an object, nothing to do
-    }
-
-  /**
-   * Parse a non-streaming completion response. A `functionCall.args` is the model's own JSON and sits in the
-   * envelope as a native object, so this parse is the boundary it crosses: a reply nested more than 512 levels
-   * deep is refused before it is parsed, since rendering the call back on the next turn would overflow the
-   * stack (#1562).
-   */
-  private def parseCompletionResponse(responseText: String): Result[Completion] =
-    BoundedJson.read(responseText).flatMap { json =>
-      Try {
-        val candidates = json("candidates").arr
-
-        if (candidates.isEmpty) {
-          Left(ValidationError("response", "No candidates in Gemini response"))
-        } else {
-          val candidate = candidates.head
-          val content   = candidate("content")
-          val parts     = content("parts").arr
-
-          // Answer text, function calls (Gemini doesn't provide tool call IDs: each gets a generated one), the
-          // thought summary if one was requested, and the thought signatures, split by part
-          val parsed = GeminiThoughtSignatures.parse(providerName, parts.toSeq, 0, () => UUID.randomUUID().toString)
-          val textContent = parsed.text
-          val toolCalls   = parsed.calls
-
-          // Extract usage
-          val usageOpt = Try {
-            val usage = json("usageMetadata")
-            TokenUsage(
-              promptTokens = usage("promptTokenCount").num.toInt,
-              completionTokens = usage("candidatesTokenCount").num.toInt,
-              totalTokens = usage("totalTokenCount").num.toInt
-            )
-          }.toOption
-
-          // the signatures are sealed thinking: ThinkingReplay binds them to the request in `complete`
-          val thinking =
-            Option.when(parsed.thought.nonEmpty)(ThinkingBlock.Text(parsed.thought)).toSeq ++ parsed.signatures
-          val message = AssistantMessage(
-            contentOpt = if (textContent.nonEmpty) Some(textContent) else None,
-            toolCalls = toolCalls,
-            thinking = thinking
-          )
-
-          // Estimate cost using CostEstimator
-          val cost = usageOpt.flatMap(u => CostEstimator.estimate(config.model, u))
-
-          Right(
-            Completion(
-              id = UUID.randomUUID().toString,
-              content = textContent,
-              model = config.model,
-              toolCalls = toolCalls.toList,
-              created = System.currentTimeMillis() / 1000,
-              message = message,
-              usage = usageOpt,
-              estimatedCost = cost
-            )
-          )
-        }
-      }.toEither.left.map(e => e.toLLMError).flatten
-    }
-
-  /**
-   * Parse a streaming chunk from Gemini into the parts it held and the [[StreamedChunk]]s they make: one per
-   * function call (a chunk holds a single call), or one when there is none. `textOffset` is the number of
-   * answer-text characters streamed before this chunk, so a text signature records where it sits.
-   */
-  private def parseStreamChunk(
-    json: ujson.Value,
-    messageId: String,
-    textOffset: Int
-  ): Option[(GeminiThoughtSignatures.Parsed, Seq[StreamedChunk])] =
-    Try {
-      val candidates = json("candidates").arr
-      if (candidates.nonEmpty) {
-        val candidate = candidates.head
-        val content   = candidate("content")
-        val parts     = content("parts").arr
-
-        // Extract text delta, function calls and thought signatures
-        val parsed =
-          GeminiThoughtSignatures.parse(providerName, parts.toSeq, textOffset, () => UUID.randomUUID().toString)
-
-        // Extract finish reason
-        val finishReason = Try(candidate("finishReason").str).toOption
-
-        Some((parsed, GeminiThoughtSignatures.chunks(parsed, messageId, finishReason)))
-      } else {
-        None
-      }
-    }.toOption.flatten
+  private[provider] def stripAdditionalProperties(json: ujson.Value): Unit = GeminiReply.stripAdditionalProperties(json)
 
   private def handleErrorResponse(
     statusCode: Int,
@@ -503,13 +344,22 @@ class GeminiClient(
     headers: Map[String, Seq[String]]
   ): Result[Nothing] = {
     logger.error(s"[Gemini] Error response: $statusCode")
-    val details = HttpErrorMapper.extractErrorDetails(body, statusCode, providerName)
-    if statusCode == 400 && isInvalidApiKey(details) then Left(AuthenticationError(providerName, details))
-    else HttpErrorMapper.mapHttpError(statusCode, body, providerName, headers)
+    val details = HttpErrorMapper.extractErrorDetails(body, statusCode, provider)
+    if statusCode == 400 && isInvalidApiKey(body, details) then
+      Left(TroubleshootingLinks.annotate(AuthenticationError(provider, details).withHttpStatus(statusCode)))
+    else
+      Left(
+        HttpErrorMapper.naming(HttpErrorMapper.toError(statusCode, body, provider, headers), config.model.asString)
+      )
   }
 
-  private def isInvalidApiKey(details: String): Boolean = {
-    val normalized = details.toLowerCase
+  /**
+   * Whether a 400 refuses the API key: its `google.rpc.ErrorInfo` reason is `API_KEY_INVALID` (what an expired key
+   * gets too, with "API key expired" as the message, #3132), or, for a body without details, its message says so.
+   */
+  private def isInvalidApiKey(body: String, details: String): Boolean = {
+    val normalized = details.toLowerCase(java.util.Locale.ROOT)
+    HttpErrorMapper.googleErrorReasons(body).contains("API_KEY_INVALID") ||
     normalized.contains("api key not valid") ||
     normalized.contains("invalid api key")
   }
@@ -521,13 +371,15 @@ class GeminiClient(
     result: Result[?]
   ): Unit =
     ProviderExchangeRecorder.record(
-      exchangeLogging = exchangeLogging,
-      provider = providerName,
-      model = Some(config.model),
-      startedAt = startedAt,
-      requestBody = requestBody,
-      responseBody = responseBody,
-      result = result
+      exchangeLogging,
+      ProviderExchangeCall(
+        provider = provider,
+        startedAt = startedAt,
+        requestBody = requestBody,
+        model = Some(config.model),
+        responseBody = responseBody
+      ),
+      result
     )
 
   /**
@@ -558,34 +410,42 @@ class GeminiClient(
       .tapRight(c => recordExchange(startedAt, requestBody, successResponse, Right(c)))
       .tapLeft(e => recordExchange(startedAt, requestBody, failureResponse, Left(e)))
 
-  override protected def releaseResources(): Unit =
-    (httpClient: Any) match {
-      case c: AutoCloseable => c.close()
-      case _                => ()
-    }
+  // A client the caller supplied is the caller's to close (#2341).
+  override protected def releaseResources(): Unit = Llm4sHttpClient.closeIfOwned(httpClient, http)
 }
 
 object GeminiClient {
 
+  /** The header the API key goes in, as Google's SDKs and `GeminiModelLister` send it: never the URL (#3134). */
+  private[provider] val ApiKeyHeader: String = "x-goog-api-key"
+
   /** The timeout of a non-streaming call when the section sets no `timeouts.request`: two minutes. */
   val DefaultRequestTimeout: FiniteDuration = 120.seconds
 
+  /** The longest `validate()` waits for its one request: ten seconds. */
+  val ValidationTimeout: FiniteDuration = 10.seconds
+
   /** The timeout of a streamed call when the section sets no `timeouts.stream`: ten minutes. */
   val DefaultStreamTimeout: FiniteDuration = 10.minutes
-  import org.llm4s.types.TryOps
+  import org.llm4s.syntax.toResult
 
-  def apply(config: GeminiConfig)(using ModelRegistryService): Result[GeminiClient] =
-    Try(new GeminiClient(config)).toResult
-
-  def apply(config: GeminiConfig, metrics: org.llm4s.metrics.MetricsCollector)(using
+  /**
+   * A [[GeminiClient]] for `config`, or why one cannot be built: a config its provider refuses, or anything the
+   * client's construction fails on, is a `Left`, never an exception.
+   * `options.httpClient`, when set, carries every request and stays the caller's to close.
+   *
+   * @param config  the provider's configuration.
+   * @param options the metrics collector, exchange logging and HTTP client of the client; none of them by default.
+   */
+  def apply(config: GeminiConfig, options: LlmClientOptions = LlmClientOptions())(using
     ModelRegistryService
   ): Result[GeminiClient] =
-    Try(new GeminiClient(config, metrics)).toResult
-
-  def apply(
-    config: GeminiConfig,
-    metrics: org.llm4s.metrics.MetricsCollector,
-    exchangeLogging: ProviderExchangeLogging
-  )(using ModelRegistryService): Result[GeminiClient] =
-    Try(new GeminiClient(config, metrics, exchangeLogging)).toResult
+    Try(
+      new GeminiClient(
+        config,
+        options.metrics,
+        options.exchangeLogging,
+        Llm4sHttpClient.suppliedOrFromConfig(options.httpClient)
+      )
+    ).toResult
 }

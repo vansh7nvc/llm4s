@@ -11,12 +11,12 @@ import org.slf4j.LoggerFactory
  * Configure a named provider in `application.local.conf`:
  * {{{
  * llm4s {
+ *   defaultProvider = "vertexai-main"
  *   providers {
- *     provider = "vertexai-main"
  *
  *     vertexai-main {
  *       provider  = "vertexai"
- *       model     = "gemini-2.0-flash"
+ *       model     = "gemini-3.8-flash"
  *       project   = "my-gcp-project"   // GCP project ID
  *       location  = "us-central1"      // GCP region (optional, defaults to us-central1)
  *       // apiKey = "/path/to/service-account.json"  // optional credential file path
@@ -33,6 +33,9 @@ import org.slf4j.LoggerFactory
  *
  * Run with:
  *   sbt "samples/runMain org.llm4s.samples.basic.VertexAIExample"
+ *
+ * @needs api-key Google Cloud credentials (`gcloud auth application-default login`, or a service account) and a
+ *   `vertexai` section selected as the default provider
  */
 object VertexAIExample {
   private val logger = LoggerFactory.getLogger(getClass)

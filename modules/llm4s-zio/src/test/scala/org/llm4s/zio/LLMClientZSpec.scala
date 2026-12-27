@@ -1,5 +1,6 @@
 package org.llm4s.zio
 
+import org.llm4s.types.ProviderModelTypes.{ ModelName, ProviderName }
 import org.llm4s.agent.testkit.Fixtures
 import org.llm4s.error.{ CancelledError, SimpleError }
 import org.llm4s.llmconnect.LLMClient
@@ -13,15 +14,16 @@ import org.llm4s.llmconnect.model.{
 }
 import org.llm4s.types.Result
 import zio.{ Chunk, Ref, ZIO }
+import zio.durationInt
 import zio.test.*
+import java.time.Instant
 
 object LLMClientZSpec extends ZIOSpecDefault {
 
   private val testCompletion = Completion(
     id = "test-id",
-    created = 0L,
-    content = "hello",
-    model = "test-model",
+    created = Instant.EPOCH,
+    model = ModelName("test-model"),
     message = AssistantMessage(Some("hello"))
   )
 
@@ -30,25 +32,39 @@ object LLMClientZSpec extends ZIOSpecDefault {
   private def mockClient(completion: Completion, chunks: Seq[StreamedChunk] = Seq.empty): LLMClient =
     new LLMClient {
       def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Right(completion)
-      def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] = {
+      def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] = {
         chunks.foreach(onChunk)
         Right(completion)
       }
-      def getContextWindow(): Int     = 4096
-      def getReserveCompletion(): Int = 256
+      def contextWindow: Int     = 4096
+      def reserveCompletion: Int = 256
     }
 
   private val failingClient: LLMClient = new LLMClient {
     def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
       Left(SimpleError("boom"))
-    def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+    def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
       Left(SimpleError("boom"))
-    def getContextWindow(): Int     = 4096
-    def getReserveCompletion(): Int = 256
+    def contextWindow: Int     = 4096
+    def reserveCompletion: Int = 256
   }
 
   val spec =
     suite("LLMClientZ")(
+      // #3159: a client for a named provider section, not only the default (core's test application.conf)
+      test("layerFor acquires a client for the named provider section") {
+        ZIO
+          .serviceWith[LLMClientZ](_ => "acquired")
+          .provideLayer(LLMClientZ.layerFor(ProviderName("fixturechat-main")))
+          .map(r => assertTrue(r == "acquired"))
+      },
+      test("layerFor fails with the configuration's error for a section that does not exist") {
+        ZIO
+          .serviceWith[LLMClientZ](_ => ())
+          .provideLayer(LLMClientZ.layerFor(ProviderName("no-such-section")))
+          .flip
+          .map(e => assertTrue(e.message.contains("no-such-section")))
+      },
       test("complete returns the completion value") {
         for {
           c <- LLMClientZ(mockClient(testCompletion)).complete(testConversation)
@@ -62,8 +78,8 @@ object LLMClientZSpec extends ZIOSpecDefault {
       },
       test("streamComplete emits all chunks") {
         val chunks = Seq(
-          StreamedChunk(id = "c1", content = Some("hi")),
-          StreamedChunk(id = "c2", content = Some(" there"))
+          StreamedChunk(id = "c1", contentDelta = Some("hi")),
+          StreamedChunk(id = "c2", contentDelta = Some(" there"))
         )
         for {
           emitted <- LLMClientZ(mockClient(testCompletion, chunks))
@@ -82,20 +98,18 @@ object LLMClientZSpec extends ZIOSpecDefault {
         val released = new java.util.concurrent.CountDownLatch(1)
         val client = new LLMClient {
           def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Right(testCompletion)
-          def streamComplete(
-            c: Conversation,
-            o: CompletionOptions,
+          def streamComplete(c: Conversation, o: CompletionOptions)(
             onChunk: StreamedChunk => Unit
           ): Result[Completion] = {
-            onChunk(StreamedChunk(id = "c1", content = Some("a")))
+            onChunk(StreamedChunk(id = "c1", contentDelta = Some("a")))
             // Only returns normally if the consumer observed c1 while this call is still running.
             if (released.await(Fixtures.DeadlineSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
-              onChunk(StreamedChunk(id = "c2", content = Some("b")))
+              onChunk(StreamedChunk(id = "c2", contentDelta = Some("b")))
               Right(testCompletion)
             } else Left(SimpleError("first chunk was not delivered incrementally"))
           }
-          def getContextWindow(): Int     = 4096
-          def getReserveCompletion(): Int = 256
+          def contextWindow: Int     = 4096
+          def reserveCompletion: Int = 256
         }
         LLMClientZ(client)
           .streamComplete(testConversation)
@@ -106,17 +120,15 @@ object LLMClientZSpec extends ZIOSpecDefault {
       test("streamComplete emits chunks received before a mid-stream error, then fails") {
         val client = new LLMClient {
           def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Right(testCompletion)
-          def streamComplete(
-            c: Conversation,
-            o: CompletionOptions,
+          def streamComplete(c: Conversation, o: CompletionOptions)(
             onChunk: StreamedChunk => Unit
           ): Result[Completion] = {
-            onChunk(StreamedChunk(id = "c1", content = Some("a")))
-            onChunk(StreamedChunk(id = "c2", content = Some("b")))
+            onChunk(StreamedChunk(id = "c1", contentDelta = Some("a")))
+            onChunk(StreamedChunk(id = "c2", contentDelta = Some("b")))
             Left(SimpleError("mid-stream"))
           }
-          def getContextWindow(): Int     = 4096
-          def getReserveCompletion(): Int = 256
+          def contextWindow: Int     = 4096
+          def reserveCompletion: Int = 256
         }
         for {
           seen <- Ref.make(Chunk.empty[String])
@@ -133,21 +145,19 @@ object LLMClientZSpec extends ZIOSpecDefault {
         val sawInterrupt = new java.util.concurrent.atomic.AtomicBoolean(false)
         val client = new LLMClient {
           def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Right(testCompletion)
-          def streamComplete(
-            c: Conversation,
-            o: CompletionOptions,
+          def streamComplete(c: Conversation, o: CompletionOptions)(
             onChunk: StreamedChunk => Unit
           ): Result[Completion] = {
             // A cancellation that lands while `onChunk` waits for the chunk to be taken is thrown from
             // it as InterruptedException; one that lands later sets the flag, ending the park.
-            val delivered = CancelledError.catchInterrupt(onChunk(StreamedChunk(id = "c1", content = Some("a"))))
+            val delivered = CancelledError.catchInterrupt(onChunk(StreamedChunk(id = "c1", contentDelta = Some("a"))))
             // The call may only end because it was interrupted, never because the park ran out.
             sawInterrupt.set(delivered.isLeft || Fixtures.parkUntilInterrupted())
             interrupted.countDown()
             Left(SimpleError("interrupted"))
           }
-          def getContextWindow(): Int     = 4096
-          def getReserveCompletion(): Int = 256
+          def contextWindow: Int     = 4096
+          def reserveCompletion: Int = 256
         }
         for {
           taken <- LLMClientZ(client).streamComplete(testConversation).take(1).runCollect
@@ -156,5 +166,5 @@ object LLMClientZSpec extends ZIOSpecDefault {
             .orDie
         } yield assertTrue(taken.map(_.id) == Chunk("c1")) && assertTrue(ok) && assertTrue(sawInterrupt.get())
       }
-    )
+    ) @@ TestAspect.timeout(120.seconds)
 }

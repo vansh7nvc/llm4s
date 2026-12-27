@@ -1,14 +1,15 @@
 package org.llm4s.agent.graph.middleware
 
+import org.llm4s.types.ProviderModelTypes.{ ModelName, ProviderId }
 import org.llm4s.agent.AgentId
 import org.llm4s.agent.graph.toolloop.ToolLoopFixtures.{ answered, completion }
 import org.llm4s.agent.graph.*
 import org.llm4s.agent.graph.GraphTestSupport.*
 import org.llm4s.agent.graph.tool.*
 import org.llm4s.agent.graph.toolloop.*
-import org.llm4s.agent.guardrails.{ GuardrailAction, InputGuardrail, OutputGuardrail }
+import org.llm4s.agent.guardrails.{ CompositeGuardrail, Guardrail, GuardrailAction, InputGuardrail, OutputGuardrail }
 import org.llm4s.agent.guardrails.builtin.*
-import org.llm4s.error.{ LLMError, ValidationError }
+import org.llm4s.error.{ LLMError, RateLimitError, ValidationError }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.*
 import org.llm4s.types.Result
@@ -18,6 +19,7 @@ import org.scalatest.matchers.should.Matchers
 
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.time.Instant
 
 class GuardrailMiddlewareSpec extends AnyFlatSpec with Matchers with EitherValues {
 
@@ -76,23 +78,24 @@ class GuardrailMiddlewareSpec extends AnyFlatSpec with Matchers with EitherValue
     val l             = build(model, new GuardrailMiddleware(Seq(LengthCheck(1, 5)), Nil))
     val (kept, cause) = runInMemory(l.graph, AgentInput("much too long")).failed
     blocked(cause).guardrail shouldBe "LengthCheck"
-    cause.message should include("Input too long")
+    blocked(cause).reason.getOrElse("") should include("Input too long")
+    cause.message shouldBe "Guardrail 'LengthCheck' blocked"
     keptMessages(kept) shouldBe empty
     model.seen.size shouldBe 0
   }
 
-  it should "report the first failing guardrail's name and every reason from beforeAgent" in {
+  it should "report the first failing guardrail's name and every reason from admit" in {
     val mw  = new GuardrailMiddleware(Seq(LengthCheck(1, 5)), Nil)
-    val ctx = testRunContext()
-    mw.beforeAgent("too long input", ctx).left.value match {
-      case GuardrailBlocked(name, reason) =>
+    val ctx = testAdmissionContext()
+    mw.admit("too long input", ctx).left.value match {
+      case GuardrailBlocked(name, Some(reason)) =>
         name shouldBe "LengthCheck"
         reason should include("Input too long")
       case other => fail(s"unexpected: $other")
     }
     val two = new GuardrailMiddleware(Seq(new Reject("A"), new Reject("B")), Nil)
-    two.beforeAgent("hi", ctx).left.value match {
-      case GuardrailBlocked(name, reason) =>
+    two.admit("hi", ctx).left.value match {
+      case GuardrailBlocked(name, Some(reason)) =>
         name shouldBe "A"
         reason should include("A rejected")
         reason should include("B rejected")
@@ -120,18 +123,20 @@ class GuardrailMiddlewareSpec extends AnyFlatSpec with Matchers with EitherValue
     val (kept, cause) = runInMemory(l.graph, AgentInput("hi")).failed
     keptMessages(kept) shouldBe empty
     blocked(cause).guardrail shouldBe "A"
-    cause.message should include("A rejected")
-    cause.message should include("B rejected")
+    blocked(cause).reason.getOrElse("") should include("A rejected")
+    blocked(cause).reason.getOrElse("") should include("B rejected")
   }
 
   it should "block an answer an output guardrail rejects" in {
     val l             = build(ScriptedModel("this is badword"), new GuardrailMiddleware(none, Seq(ProfanityFilter())))
     val (kept, cause) = runInMemory(l.graph, AgentInput("hi")).failed
-    cause.message should include("inappropriate")
+    blocked(cause).reason.getOrElse("") should include("inappropriate")
     // the blocked turn is not kept: neither the input nor the blocked answer
     keptMessages(kept) shouldBe empty
     val l2 = build(ScriptedModel("fine"), new GuardrailMiddleware(none, Seq(new Reject("Z"))))
-    runInMemory(l2.graph, AgentInput("hi"), thread = "z").failed._2.message should include("Z rejected")
+    blocked(runInMemory(l2.graph, AgentInput("hi"), thread = "z").failed._2).reason.getOrElse("") should include(
+      "Z rejected"
+    )
   }
 
   it should "change the run's output when an output guardrail fixes it" in {
@@ -153,15 +158,13 @@ class GuardrailMiddlewareSpec extends AnyFlatSpec with Matchers with EitherValue
     private val n = new AtomicInteger()
     override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] = {
       val s = scores(n.getAndIncrement())
-      Right(Completion("id", 0L, s, "test", AssistantMessage(s)))
+      Right(Completion("id", Instant.EPOCH, ModelName("test"), AssistantMessage(s)))
     }
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
   }
 
   it should "run an LLM-as-judge output guardrail: pass, then block" in {
@@ -171,5 +174,59 @@ class GuardrailMiddlewareSpec extends AnyFlatSpec with Matchers with EitherValue
     val (kept, error) = runInMemory(build(ScriptedModel("unsafe"), mw).graph, AgentInput("hi"), thread = "b").failed
     blocked(error).reason should not be empty
     keptMessages(kept) shouldBe empty
+  }
+
+  /** A judge whose calls fail with a rate limit until `failures` have been made, then score `score`. */
+  final private class Flaky(failures: Int, score: String) extends LLMClient {
+    val calls = new AtomicInteger()
+    override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
+      if (calls.getAndIncrement() < failures) Left(RateLimitError(ProviderId("judge")))
+      else Right(Completion("id", Instant.EPOCH, ModelName("test"), AssistantMessage(score)))
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
+      onChunk: StreamedChunk => Unit
+    ): Result[Completion] = complete(conversation, options)
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
+  }
+
+  it should "fail the run, not block it, when a judge's provider call fails, and keep the turn for recover (#3247)" in {
+    val judge           = new Flaky(1, "0.95")
+    val mw              = new GuardrailMiddleware(none, Seq(LLMSafetyGuardrail(judge)))
+    val graph           = build(ScriptedModel("safe"), mw).graph
+    val runtime         = GraphRuntime.inMemory()
+    val thread          = ThreadId("outage")
+    val (kept, failure) = await(runtime.start(thread, graph, AgentInput("hi")).value).failed
+    val error = failure match {
+      case GraphError.NodeFailed(_, _, unavailable: GuardrailUnavailable) => unavailable
+      case other                                                          => fail(s"not a failed guardrail: $other")
+    }
+    error.guardrail shouldBe "LLMSafetyGuardrail"
+    error.cause shouldBe a[RateLimitError]
+    error.message should include("could not decide")
+    keptMessages(kept).map(_.message.content) should contain("safe")
+    await(runtime.recover(thread, graph).value).answered._2 shouldBe "safe"
+    judge.calls.get shouldBe 2
+  }
+
+  it should "block when one guardrail refuses even though another could not decide (#3247)" in {
+    val outage = LLMSafetyGuardrail(new Flaky(1, "0.95"))
+    val result = GuardrailMiddleware.run(Seq(outage, new Reject("R")), "text", testModelContext())
+    result.left.value shouldBe a[GuardrailBlocked]
+    result.left.value.asInstanceOf[GuardrailBlocked].guardrail shouldBe "R"
+  }
+
+  it should "report an input judge's outage at admission as a GuardrailUnavailable (#3247)" in {
+    val mw = new GuardrailMiddleware(Seq(InputGuardrail.from(LLMSafetyGuardrail(new Flaky(1, "0.95")))), Nil)
+    mw.admit("hi", testAdmissionContext()).left.value shouldBe a[GuardrailUnavailable]
+  }
+
+  "CompositeGuardrail" should "return a judge's provider error unchanged when nothing in it refused (#3247)" in {
+    val all = CompositeGuardrail.all(Seq[Guardrail[String]](LLMSafetyGuardrail(new Flaky(1, "0.95")), new Upper))
+    all.validate("x").left.value shouldBe a[RateLimitError]
+    val refused =
+      CompositeGuardrail.all(Seq[Guardrail[String]](LLMSafetyGuardrail(new Flaky(1, "0.95")), new Reject("R")))
+    refused.validate("x").left.value shouldBe a[ValidationError]
+    val any = CompositeGuardrail.any(Seq[Guardrail[String]](new Reject("R"), LLMSafetyGuardrail(new Flaky(1, "0.95"))))
+    any.validate("x").left.value shouldBe a[RateLimitError]
   }
 }

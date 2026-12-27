@@ -1,8 +1,13 @@
 package org.llm4s.agent.graph
 
+import org.llm4s.annotation.Experimental
+import org.llm4s.agent.delegation.ChildRef
 import org.llm4s.error.LLMError
-import org.llm4s.types.{ Result, TryOps }
+import org.llm4s.syntax.toResult
+import org.llm4s.types.Result
 import upickle.default.ReadWriter
+
+import scala.annotation.unused
 
 /**
  * A handle to a node that consumes `I`, issued by a [[GraphBuilder]].
@@ -12,6 +17,7 @@ import upickle.default.ReadWriter
  * compile. A handle from another builder is rejected when the graph compiles, or when a node
  * returns it at run time.
  */
+@Experimental
 final class NodeRef[I] private[graph] (
   val id: NodeId,
   private[graph] val owner: GraphOwner,
@@ -24,6 +30,7 @@ final class NodeRef[I] private[graph] (
  * A barrier that schedules `target` once every source node has completed a task since its last
  * release. Each source counts once per activation, however many of its tasks complete.
  */
+@Experimental
 final class StaticJoin private[graph] (
   val id: JoinId,
   val sources: Set[NodeId],
@@ -37,6 +44,7 @@ final class StaticJoin private[graph] (
  * of every child it schedules; `target` is scheduled once all of them have completed. An empty
  * fan-out releases immediately.
  */
+@Experimental
 final class DynamicJoin private[graph] (
   val id: JoinId,
   val target: NodeRef[Unit],
@@ -47,7 +55,11 @@ final class DynamicJoin private[graph] (
 /** Identity of the builder that issued a handle; handles compare owners by reference. */
 final private[graph] class GraphOwner(val graphId: String)
 
-/** A routing decision returned by a node; scheduled for the next superstep. */
+/**
+ * A routing decision returned by a node; scheduled for the next superstep. Its cases are closed: each is exactly its
+ * target and what it sends.
+ */
+@Experimental
 enum Route:
   case Goto(target: NodeRef[Unit])
   case Send[I](target: NodeRef[I], payload: I) extends Route
@@ -60,7 +72,11 @@ enum Route:
  * scheduled before the command's routes. A command with no routes and no outgoing edges ends
  * that branch; the run completes when no branch has work left.
  */
-final case class Command(update: StateUpdate, routes: List[Route]):
+@Experimental
+final case class Command private (update: StateUpdate, routes: List[Route]):
+  def withUpdate(value: StateUpdate): Command = copy(update = value)
+  def withRoutes(value: List[Route]): Command = copy(routes = value)
+
   def update[A, U](key: StateKey[A, U], value: U): Command = copy(update = update.update(key, value))
   def remove(key: StateKey[?, ?]): Command                 = copy(update = update.remove(key))
   def goto(target: NodeRef[Unit]): Command                 = copy(routes = routes :+ Route.Goto(target))
@@ -68,10 +84,19 @@ final case class Command(update: StateUpdate, routes: List[Route]):
   def fanOut[I](join: DynamicJoin, target: NodeRef[I], payloads: Vector[I]): Command =
     copy(routes = routes :+ Route.FanOut(join, target, payloads))
 
+@Experimental
 object Command:
+
+  def apply(update: StateUpdate, routes: List[Route]): Command =
+    new Command(update, routes)
+
   val empty: Command = Command(StateUpdate.empty, Nil)
 
-/** What a node task produced. */
+/**
+ * What a node task produced. Its cases are closed, each exactly what the instruction takes; what a node writes and
+ * where it routes grow on [[Command]] and [[StateUpdate]].
+ */
+@Experimental
 enum NodeResult:
   case Continue(command: Command)
 
@@ -97,6 +122,7 @@ enum NodeResult:
    */
   case Block(update: StateUpdate, error: LLMError)
 
+@Experimental
 object NodeResult:
   def fromResult(result: Result[Command]): NodeResult = result.fold(Fail(_), Continue(_))
 
@@ -105,8 +131,34 @@ private[graph] trait NodeEventSink:
   def custom(name: String, version: Int, payload: ujson.Value): Unit
   def progress(name: String, version: Int, payload: ujson.Value): Unit
 
+  /**
+   * Forwards a delegated child's event to the task's thread's nested subscribers (design 4.47), live, as `progress`
+   * does; a no-op outside a runtime.
+   */
+  def nested(event: StreamEvent.Nested): Unit = ()
+
+  /**
+   * Sends `child`'s live `TaskStarted` (`name`, `version`, `payload`) as `progress` does, and remembers the child as
+   * running until its call's `TaskEnded` is handed over or the run releases the thread, for a nested subscriber that
+   * attaches meanwhile (design 4.47, #2074).
+   */
+  def childStarted(@unused child: ChildRef, name: String, version: Int, payload: ujson.Value): Unit =
+    progress(name, version, payload)
+
   /** Drops the custom events buffered so far: the attempt that emitted them failed and is retried. */
   def discardCustom(): Unit
+
+  /**
+   * Settles `child`, a child thread of the task's thread that no call will reattach, as `outcome`, fenced by the run's
+   * claim (`GraphRuntime.settleUnreachable`, #2098): the run that settled it. Outside a runtime there is no child to
+   * settle: `None`.
+   */
+  def settleChild(
+    @unused child: ThreadId,
+    @unused outcome: RunOutcome,
+    @unused message: String
+  ): Result[Option[RunId]] =
+    Right(None)
 
 private[graph] object NodeEventSink:
   val none: NodeEventSink = new NodeEventSink:
@@ -118,10 +170,12 @@ private[graph] object NodeEventSink:
  * A node's behaviour. It reads the superstep's committed snapshot - never another task's
  * uncommitted writes - and returns its effects as data.
  */
+@Experimental
 trait GraphNode[I]:
   def run(input: I, state: ThreadState, context: RunContext): NodeResult
 
 /** A suspended task's question with the answer it was resumed with. */
+@Experimental
 final case class Resumed[Q, A](question: Q, answer: A)
 
 /**
@@ -130,6 +184,7 @@ final case class Resumed[Q, A](question: Q, answer: A)
  * answer codecs belong to the graph - a checkpoint stores the question as JSON and a resume
  * supplies the answer as JSON, and both are decoded here.
  */
+@Experimental
 final class ResumeRef[Q, A] private[graph] (
   val node: NodeRef[Resumed[Q, A]],
   private[graph] val questionCodec: ReadWriter[Q],
@@ -162,5 +217,31 @@ private[graph] object ResumeRef:
         json => Resumed(upickle.default.read[Q](json("question")), upickle.default.read[A](json("answer")))
       )
 
-/** A parked continuation, as reported by a suspended run. */
-final case class PendingInterrupt(id: InterruptId, resumeNode: NodeId, question: ujson.Value)
+/**
+ * A parked continuation, as reported by a suspended run. For a task a static breakpoint holds,
+ * `breakpoint` is its phase, `resumeNode` is the held task's own node, and `question` is the task's
+ * input before it ran, or JSON `null` after; answer it with [[Breakpoint.proceed]], [[Breakpoint.skip]] or
+ * (before) [[Breakpoint.edit]].
+ */
+@Experimental
+final case class PendingInterrupt private (
+  id: InterruptId,
+  resumeNode: NodeId,
+  question: ujson.Value,
+  breakpoint: Option[BreakpointPhase]
+):
+  def withId(value: InterruptId): PendingInterrupt                     = copy(id = value)
+  def withResumeNode(value: NodeId): PendingInterrupt                  = copy(resumeNode = value)
+  def withQuestion(value: ujson.Value): PendingInterrupt               = copy(question = value)
+  def withBreakpoint(value: BreakpointPhase): PendingInterrupt         = copy(breakpoint = Some(value))
+  def withBreakpoint(value: Option[BreakpointPhase]): PendingInterrupt = copy(breakpoint = value)
+
+@Experimental
+object PendingInterrupt:
+  def apply(
+    id: InterruptId,
+    resumeNode: NodeId,
+    question: ujson.Value,
+    breakpoint: Option[BreakpointPhase] = None
+  ): PendingInterrupt =
+    new PendingInterrupt(id, resumeNode, question, breakpoint)

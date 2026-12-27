@@ -42,6 +42,8 @@ import scala.util.chaining.*
  *   export PGVECTOR_USER=postgres
  *   export PGVECTOR_PASSWORD=postgres
  *   sbt "samples/runMain org.llm4s.samples.rag.PermissionBasedRAGExample"
+ *
+ * @needs service PostgreSQL with pgvector (`PGVECTOR_*`), and an embedding model (`EMBEDDING_MODEL`)
  */
 object PermissionBasedRAGExample extends App {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -266,11 +268,11 @@ object PermissionBasedRAGExample extends App {
               val ragResult = for {
                 service       <- Llm4sConfig.modelRegistryService()
                 embeddingPair <- Llm4sConfig.embeddings()
-                (providerName, embeddingCfg) = embeddingPair
+                embeddingCfg = embeddingPair
                 rag <- RAG.build(
                   RAG
                     .builder()
-                    .withEmbeddings(providerName, embeddingCfg.model)
+                    .withEmbeddings(embeddingCfg.providerId.asString, embeddingCfg.model.asString)
                     .withSearchIndex(searchIndex)
                     .withTopK(5),
                   _ => Right(embeddingCfg)

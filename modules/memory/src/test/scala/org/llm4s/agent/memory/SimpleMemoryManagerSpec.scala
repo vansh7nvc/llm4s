@@ -1,6 +1,7 @@
 package org.llm4s.agent.memory
 
 import org.llm4s.llmconnect.model._
+import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -34,7 +35,7 @@ class SimpleMemoryManagerSpec extends AnyFlatSpec with Matchers {
       m1    <- manager.recordMessage(UserMessage("User message"), "conv-1", None)
       m2    <- m1.recordMessage(AssistantMessage("Assistant response"), "conv-1", None)
       m3    <- m2.recordMessage(SystemMessage("System prompt"), "conv-1", None)
-      m4    <- m3.recordMessage(ToolMessage("Tool result", "call-123"), "conv-1", None)
+      m4    <- m3.recordMessage(ToolMessage("Tool result", ToolCallId("call-123")), "conv-1", None)
       stats <- m4.stats
     } yield stats
 
@@ -246,6 +247,45 @@ class SimpleMemoryManagerSpec extends AnyFlatSpec with Matchers {
     result shouldBe Right(Some(0.95))
   }
 
+  /** Records one memory through `record` on a fresh manager and reads back its stored importance. */
+  private def storedImportance(
+    record: MemoryManager => Result[MemoryManager],
+    manager: MemoryManager = SimpleMemoryManager.empty
+  ): Result[Option[Double]] =
+    for {
+      updated  <- record(manager)
+      memories <- updated.store.recall(MemoryFilter.All)
+    } yield memories.head.importance
+
+  it should "clamp an explicit importance to [0, 1] in recordUserFact, recordEntityFact, recordMessage and recordTask" in {
+    val recorders: Seq[(String, Option[Double] => MemoryManager => Result[MemoryManager])] = Seq(
+      "recordUserFact" -> (score => _.recordUserFact("Likes Scala", Some("u1"), score)),
+      "recordEntityFact" -> (score =>
+        _.recordEntityFact(EntityId("acme"), "Acme", "Founded in 1920", "company", score)
+      ),
+      "recordMessage" -> (score => _.recordMessage(UserMessage("Hello"), "conv-1", score)),
+      "recordTask"    -> (score => _.recordTask("Deploy", "Done", success = true, score))
+    )
+    recorders.foreach { case (method, recorder) =>
+      withClue(s"$method: ") {
+        storedImportance(recorder(Some(7.0))) shouldBe Right(Some(1.0))
+        storedImportance(recorder(Some(-1.0))) shouldBe Right(Some(0.0))
+      }
+    }
+  }
+
+  it should "clamp an out-of-range default importance" in {
+    val manager = SimpleMemoryManager(MemoryManagerConfig.default.withDefaultImportance(5.0))
+
+    storedImportance(_.recordUserFact("Likes Scala", Some("u1"), None), manager) shouldBe Right(Some(1.0))
+  }
+
+  it should "use the default importance for a NaN score" in {
+    val manager = SimpleMemoryManager(MemoryManagerConfig.default.withDefaultImportance(0.3))
+
+    storedImportance(_.recordUserFact("Likes Scala", Some("u1"), Some(Double.NaN)), manager) shouldBe Right(Some(0.3))
+  }
+
   it should "not change state when extractEntities is called" in {
     val manager = SimpleMemoryManager.empty
 
@@ -275,7 +315,23 @@ class SimpleMemoryManagerSpec extends AnyFlatSpec with Matchers {
 
   "SimpleMemoryManager.forTesting" should "create a testing instance" in {
     val manager = SimpleMemoryManager.forTesting
-    manager.config.autoRecordMessages shouldBe false
     manager.config.autoExtractEntities shouldBe false
+  }
+
+  // memory is text: a message's media is named in place, never stored, and never lost without a trace (#1913)
+  it should "record a message with media as its text, each media part named by its kind" in {
+    val chart = ContentPart
+      .image(org.llm4s.media.MediaSource.Inline(IArray.fill[Byte](32)(7)), org.llm4s.media.MediaType.Png)
+      .toOption
+      .get
+    val recorded = for {
+      updated <- SimpleMemoryManager.empty.recordMessage(
+        UserMessage(Vector(ContentPart.Text("see"), chart)),
+        "conv-1",
+        None
+      )
+      memories <- updated.store.getConversation("conv-1")
+    } yield memories.map(_.content)
+    recorded shouldBe Right(Seq("see [image (inline, image/png)]"))
   }
 }

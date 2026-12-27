@@ -1,10 +1,11 @@
 package org.llm4s.agent.guardrails.builtin
 
+import org.llm4s.annotation.Experimental
 import org.llm4s.agent.guardrails.{ GuardrailAction, InputGuardrail, OutputGuardrail }
 import org.llm4s.error.ValidationError
 import org.llm4s.types.Result
-import org.llm4s.util.SecretPatterns
-import org.llm4s.util.SecretPatterns.SecretType
+import org.llm4s.agent.guardrails.patterns.SecretPatterns
+import org.llm4s.agent.guardrails.patterns.SecretPatterns.SecretType
 import org.slf4j.LoggerFactory
 
 /**
@@ -22,10 +23,15 @@ import org.slf4j.LoggerFactory
  *  - Google API keys (AIza...)
  *  - Voyage API keys (pa-...)
  *  - Langfuse keys (pk-lf-... / sk-lf-...)
- *  - AWS Access Key IDs (AKIA...)
+ *  - AWS Access Key IDs (AKIA... / ASIA...)
  *  - JWT tokens (eyJ...eyJ...sig)
+ *  - OpenRouter API keys (sk-or-v1-...)
+ *  - xAI API keys (xai-...)
+ *  - Groq API keys (gsk_...)
+ *  - Perplexity API keys (pplx-...)
+ *  - GitHub tokens (ghp_... / gho_... / ghu_... / ghs_... / ghr_... / github_pat_...)
  *
- * Behaviour is controlled by [[GuardrailAction]]:
+ * Behaviour is controlled by [[org.llm4s.agent.guardrails.GuardrailAction GuardrailAction]]:
  *  - `Block` (default) – reject the text and return a `Left` error.
  *  - `Fix`             – replace secrets with typed placeholders and continue
  *                        (e.g. `[REDACTED_OPENAI_KEY]`).
@@ -49,6 +55,7 @@ import org.slf4j.LoggerFactory
  * @param secretTypes Secret types to detect (default: all common provider keys)
  * @param onFail      Action to take when a secret is detected (default: Block)
  */
+@Experimental
 class SecretLeakGuardrail(
   val secretTypes: Seq[SecretType] = SecretType.default,
   val onFail: GuardrailAction = GuardrailAction.Block
@@ -120,6 +127,7 @@ class SecretLeakGuardrail(
     SecretPatterns.summarize(text, secretTypes)
 }
 
+@Experimental
 object SecretLeakGuardrail {
 
   /** Create a guardrail with default secret types and Block behaviour. */

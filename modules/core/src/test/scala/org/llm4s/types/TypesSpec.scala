@@ -3,7 +3,7 @@ package org.llm4s.types
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.llm4s.error.ValidationError
-import org.llm4s.Result
+import org.llm4s.syntax.toResult
 
 import scala.concurrent.{ Await, Future }
 import scala.concurrent.duration._
@@ -16,24 +16,9 @@ import scala.util.{ Failure, Success, Try }
  * - Newtype wrappers (ModelName, ApiKey, ConversationId, etc.)
  * - Validation and smart constructors
  * - Result companion object methods
- * - TryOps, OptionOps, FutureOps conversions
+ * - the Try and Option conversions of org.llm4s.syntax
  */
 class TypesSpec extends AnyFlatSpec with Matchers {
-
-  // ==========================================================================
-  // FilePath Tests
-  // ==========================================================================
-
-  "FilePath" should "extract extension" in {
-    FilePath("/path/to/file.txt").extension shouldBe Some("txt")
-    FilePath("/path/to/file.scala").extension shouldBe Some("scala")
-    FilePath("/path/to/file").extension shouldBe None
-    FilePath("/path/to/.hidden").extension shouldBe Some("hidden")
-  }
-
-  it should "convert to string via toString" in {
-    FilePath("/path/to/file.txt").toString shouldBe "/path/to/file.txt"
-  }
 
   // ==========================================================================
   // HeadroomPercent Tests
@@ -41,7 +26,7 @@ class TypesSpec extends AnyFlatSpec with Matchers {
 
   "HeadroomPercent" should "create valid headroom" in {
     val result = HeadroomPercent.create(0.1)
-    result.map(_.value).getOrElse(fail("Expected success")) shouldBe 0.1
+    result.map(_.asRatio).getOrElse(fail("Expected success")) shouldBe 0.1
   }
 
   it should "reject invalid headroom" in {
@@ -50,25 +35,21 @@ class TypesSpec extends AnyFlatSpec with Matchers {
     HeadroomPercent.create(1.5).isLeft shouldBe true
   }
 
-  it should "validate with isValid" in {
-    HeadroomPercent(0.1).isValid shouldBe true
-    HeadroomPercent(0.0).isValid shouldBe true
-    HeadroomPercent(1.0).isValid shouldBe false
+  it should "accept both ends of the valid range" in {
+    HeadroomPercent.create(0.0).map(_.asRatio) shouldBe Right(0.0)
+    HeadroomPercent.create(0.999).map(_.asRatio) shouldBe Right(0.999)
+  }
+
+  it should "have no constructor that skips validation" in {
+    assertDoesNotCompile("val h: HeadroomPercent = 1.5")
+    assertDoesNotCompile("HeadroomPercent(1.5)")
   }
 
   it should "have preset constants" in {
-    HeadroomPercent.None.value shouldBe 0.0
-    HeadroomPercent.Light.value shouldBe 0.05
-    HeadroomPercent.Standard.value shouldBe 0.08
-    HeadroomPercent.Conservative.value shouldBe 0.15
-  }
-
-  it should "convert to string" in {
-    HeadroomPercent(0.15).toString shouldBe "15.0%"
-  }
-
-  it should "provide asRatio" in {
-    HeadroomPercent(0.15).asRatio shouldBe 0.15
+    HeadroomPercent.Zero.asRatio shouldBe 0.0
+    HeadroomPercent.Light.asRatio shouldBe 0.05
+    HeadroomPercent.Standard.asRatio shouldBe 0.08
+    HeadroomPercent.Conservative.asRatio shouldBe 0.15
   }
 
   // ==========================================================================
@@ -77,12 +58,12 @@ class TypesSpec extends AnyFlatSpec with Matchers {
 
   "ContentSize" should "create from string" in {
     val size = ContentSize.fromString("Hello World")
-    size.bytes shouldBe 11
+    size.asBytes shouldBe 11
   }
 
   it should "create from bytes" in {
     val size = ContentSize.fromBytes("Test".getBytes)
-    size.bytes shouldBe 4
+    size.asBytes shouldBe 4
   }
 
   it should "convert to KB and MB" in {
@@ -97,10 +78,6 @@ class TypesSpec extends AnyFlatSpec with Matchers {
     size.exceedsThreshold(2000) shouldBe false
   }
 
-  it should "convert to string" in {
-    ContentSize(1024).toString shouldBe "1024B"
-  }
-
   // ==========================================================================
   // ArtifactKey Tests
   // ==========================================================================
@@ -109,26 +86,26 @@ class TypesSpec extends AnyFlatSpec with Matchers {
     val key1 = ArtifactKey.generate()
     val key2 = ArtifactKey.generate()
 
-    key1.value should not be key2.value
+    key1.asString should not be key2.asString
   }
 
   it should "create from content with hash" in {
     val key = ArtifactKey.fromContent("Test content")
-    key.value should startWith("content_")
+    key.asString should startWith("content_")
   }
 
   it should "create same key for same content" in {
     val key1 = ArtifactKey.fromContent("Same content")
     val key2 = ArtifactKey.fromContent("Same content")
 
-    key1.value shouldBe key2.value
+    key1.asString shouldBe key2.asString
   }
 
   it should "create different keys for different content" in {
     val key1 = ArtifactKey.fromContent("Content 1")
     val key2 = ArtifactKey.fromContent("Content 2")
 
-    key1.value should not be key2.value
+    key1.asString should not be key2.asString
   }
 
   // ==========================================================================
@@ -137,7 +114,7 @@ class TypesSpec extends AnyFlatSpec with Matchers {
 
   "SemanticBlockId" should "generate short IDs" in {
     val id = SemanticBlockId.generate()
-    id.value.length shouldBe 8
+    id.asString.length shouldBe 8
   }
 
   // ==========================================================================
@@ -208,22 +185,6 @@ class TypesSpec extends AnyFlatSpec with Matchers {
     Result.traverse((1 to 100000).toList)(n => Right(n)).map(_.size) shouldBe Right(100000)
   }
 
-  "Result.combine" should "combine two results into tuple" in {
-    val result = Result.combine(Right(1), Right("a"))
-    result shouldBe Right((1, "a"))
-  }
-
-  it should "fail if first fails" in {
-    val error  = ValidationError("test", "error")
-    val result = Result.combine(Left(error), Right("a"))
-    result shouldBe Left(error)
-  }
-
-  it should "combine three results" in {
-    val result = Result.combine(Right(1), Right("a"), Right(true))
-    result shouldBe Right((1, "a", true))
-  }
-
   "Result.safely" should "wrap successful computation" in {
     val result = Result.safely(42)
     result.getOrElse(fail("Expected success")) shouldBe 42
@@ -232,24 +193,6 @@ class TypesSpec extends AnyFlatSpec with Matchers {
   it should "wrap failed computation" in {
     val result = Result.safely(throw new RuntimeException("boom"))
     result.isLeft shouldBe true
-  }
-
-  "Result.fromBoolean" should "return success for true" in {
-    val error  = ValidationError("test", "error")
-    val result = Result.fromBoolean(condition = true, error)
-    result shouldBe Right(())
-  }
-
-  it should "return failure for false" in {
-    val error  = ValidationError("test", "error")
-    val result = Result.fromBoolean(condition = false, error)
-    result shouldBe Left(error)
-  }
-
-  "Result.fromBooleanWithValue" should "return value for true" in {
-    val error  = ValidationError("test", "error")
-    val result = Result.fromBooleanWithValue(condition = true, 42, error)
-    result shouldBe Right(42)
   }
 
   "Result.validateAll" should "collect all successes" in {
@@ -289,10 +232,10 @@ class TypesSpec extends AnyFlatSpec with Matchers {
   }
 
   // ==========================================================================
-  // TryOps Tests
+  // Try.toResult
   // ==========================================================================
 
-  "TryOps" should "convert Success to Right" in {
+  "Try.toResult" should "convert Success to Right" in {
     val t: Try[Int] = Success(42)
     val result      = t.toResult
     result shouldBe Right(42)
@@ -305,10 +248,10 @@ class TypesSpec extends AnyFlatSpec with Matchers {
   }
 
   // ==========================================================================
-  // OptionOps Tests
+  // Option.toResult
   // ==========================================================================
 
-  "OptionOps" should "convert Some to Right" in {
+  "Option.toResult" should "convert Some to Right" in {
     val error  = ValidationError("test", "missing")
     val opt    = Some(42)
     val result = opt.toResult(error)

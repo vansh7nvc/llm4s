@@ -82,7 +82,7 @@ public final class HelloLLM4S {
                     + usage.promptTokens() + " + " + usage.completionTokens() + " tokens)"));
             })
             .ifFailure(error -> System.err.println("The call failed (" + error.getKind() + ", "
-                + (error.isRecoverable() ? "worth retrying" : "not worth retrying") + "): " + error.getMessage()));
+                + (error.isRetryable() ? "worth retrying" : "not worth retrying") + "): " + error.getMessage()));
         return answer.isSuccess();
     }
 
@@ -169,7 +169,9 @@ public final class HelloLLM4S {
                 + result.get().usage().inputTokens() + " + " + result.get().usage().outputTokens() + " tokens)");
             case BLOCKED -> System.out.println("(blocked by " + status.guardrail().orElse("?") + ": "
                 + status.reason().orElse("") + ")");
+            case TRUNCATED -> System.out.println(status.partialAnswer().orElse("") + " (cut off at the output limit)");
             case STEP_LIMIT_REACHED -> System.out.println("(reached the step limit)");
+            case TOKEN_LIMIT_REACHED -> System.out.println("(reached the token budget)");
             case SUSPENDED -> System.out.println("(waiting for " + status.pending().size() + " answers)");
         }
 
@@ -195,14 +197,20 @@ public final class HelloLLM4S {
             for (PendingInterrupt pending : turn.get().status().pending()) {
                 switch (pending.kind()) {
                     case APPROVAL -> {
-                        System.out.println("Approving " + pending.toolName() + " " + pending.argumentsJson()
-                            + ": " + pending.reason().orElse(""));
+                        System.out.println("Approving " + pending.toolName().orElse("") + " "
+                            + pending.argumentsJson().orElse("") + ": " + pending.reason().orElse(""));
                         answers.add(Answer.approve(pending.id()));
                     }
-                    // the answer is JSON of the asking tool's answer type, Answer.reply(id, json), which only the
+                    // the answer is JSON of the asker's answer type, Answer.reply(id, json), which only the
                     // application knows; the sample leaves the question pending
-                    case QUESTION -> System.out.println(
-                        "Leaving pending: " + pending.toolName() + " asks " + pending.questionJson().orElse(""));
+                    case QUESTION, MIDDLEWARE_QUESTION -> System.out.println(
+                        "Leaving pending: " + pending.toolName().orElse(pending.middleware().orElse("")) + " asks "
+                            + pending.questionJson().orElse(""));
+                    // a static breakpoint holds a task for review: the sample continues it
+                    case BREAKPOINT -> {
+                        System.out.println("Continuing past the breakpoint at " + pending.node().orElse(""));
+                        answers.add(Answer.proceed(pending.id()));
+                    }
                 }
             }
             if (answers.isEmpty()) {

@@ -33,6 +33,7 @@ import org.llm4s.agent.graph.GraphRuntime
 import org.llm4s.agent.graph.InMemoryCheckpointer
 import java.time.Clock
 import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.assertFalse
 import org.llm4s.agent.graph.StateUpdate
@@ -40,6 +41,7 @@ import org.llm4s.agent.graph.middleware.AgentMiddleware
 import org.llm4s.agent.graph.middleware.ApprovalMiddleware
 import org.llm4s.agent.graph.tool.AgentTool
 import org.llm4s.agent.graph.tool.AgentToolSpec
+import org.llm4s.agent.graph.tool.ToolContent
 import org.llm4s.agent.graph.tool.ToolContext
 import org.llm4s.agent.graph.tool.ToolOutcome
 import org.llm4s.agent.graph.tool.ToolSet
@@ -100,7 +102,7 @@ class AgentKtPendingTest {
             json,
         )
 
-    private fun success(text: String): ToolOutcome = ToolOutcome.Success.apply(ujson.Str(text), StateUpdate.empty())
+    private fun success(text: String): ToolOutcome = ToolOutcome.success(ToolContent.Json.apply(ujson.Str(text)), StateUpdate.empty())
 
     /** Approval before it runs, from the agent's middleware; records each run. */
     private val ran = CopyOnWriteArrayList<String>()
@@ -132,11 +134,11 @@ class AgentKtPendingTest {
     private fun completion(text: String, calls: List<ToolCall> = emptyList()): Either<LLMError, Completion> =
         Right(
             Completion.apply(
-                "id", 0L, text, "m",
+                "id", Instant.EPOCH, "m",
                 AssistantMessage.apply(if (calls.isEmpty()) Option.apply(text) else Option.empty(), seq(*calls.toTypedArray()), AssistantMessage.`apply$default$3`()),
-                CollectionConverters.asScala(calls).toList(),
                 Option.empty(), Option.empty(),
                 CollectionConverters.asScala(listOf<Citation>()).toList(),
+                Completion.`apply$default$8`(), Completion.`apply$default$9`(), Completion.`apply$default$10`(),
             ),
         )
 
@@ -150,8 +152,8 @@ class AgentKtPendingTest {
             options: CompletionOptions,
             onChunk: Function1<StreamedChunk, BoxedUnit>,
         ): Either<LLMError, Completion> = reply()
-        override fun getContextWindow(): Int = 4096
-        override fun getReserveCompletion(): Int = 256
+        override fun contextWindow(): Int = 4096
+        override fun reserveCompletion(): Int = 256
     }
 
     private fun agentOf(vararg replies: () -> Either<LLMError, Completion>): AgentKt = Llm4s.wrapAgent(scalaAgentOf(*replies))
@@ -167,7 +169,7 @@ class AgentKtPendingTest {
         )
         val tools = ToolSet.of(seq<AgentTool<*>>(deploy, confirm, whoami)).toOption().get() as ToolSet
         val builder = Agent.builder("test", Scripted(replies.toList(), completion("done")))
-            .withTools(tools)
+            .withToolSet(tools)
             .withMiddleware(seq(approval))
         return (runtime?.let { builder.withRuntime(it) } ?: builder).build().toOption().get() as Agent
     }
@@ -182,9 +184,13 @@ class AgentKtPendingTest {
             return store.commit(threadId, commit)
         }
 
-        override fun deleteThread(threadId: String): Either<LLMError, BoxedUnit> {
+        override fun deleteThread(
+            threadId: String,
+            token: Long,
+            fence: scala.Option<scala.Tuple2<String, Any>>,
+        ): Either<LLMError, BoxedUnit> {
             deleted.add(threadId)
-            return store.deleteThread(threadId)
+            return store.deleteThread(threadId, token, fence)
         }
     }
 
@@ -206,8 +212,8 @@ class AgentKtPendingTest {
         assertEquals(1, pending.size)
         val p = pending.single()
         assertEquals(InterruptKind.APPROVAL, p.kind())
-        assertEquals("deploy", p.toolName())
-        assertEquals("""{"text":"prod"}""", p.argumentsJson())
+        assertEquals(Optional.of("deploy"), p.toolName())
+        assertEquals(Optional.of("""{"text":"prod"}"""), p.argumentsJson())
         assertEquals("deploying", p.reason().get())
         assertTrue(p.questionJson().isEmpty)
         assertTrue(ran.isEmpty())
@@ -224,9 +230,11 @@ class AgentKtPendingTest {
         val first = agent.run("deploy")
         fun describe(result: JAgentResult): String = when (result.status().kind()) {
             AgentStatusKind.COMPLETED -> "completed:" + result.answer().get()
+            AgentStatusKind.TRUNCATED -> "truncated:" + result.status().partialAnswer().get()
             AgentStatusKind.BLOCKED -> "blocked:" + result.status().guardrail().get()
             AgentStatusKind.STEP_LIMIT_REACHED -> "step-limit"
-            AgentStatusKind.SUSPENDED -> "suspended:" + result.status().pending().joinToString { it.toolName() }
+            AgentStatusKind.TOKEN_LIMIT_REACHED -> "token-limit"
+            AgentStatusKind.SUSPENDED -> "suspended:" + result.status().pending().joinToString { it.toolName().get() }
         }
         assertEquals("suspended:deploy", describe(first))
         assertEquals(AgentKt.pending(first), first.status().pending())
@@ -279,7 +287,8 @@ class AgentKtPendingTest {
             val answers = AgentKt.pending(turn).map { p ->
                 when (p.kind()) {
                     InterruptKind.APPROVAL -> Answer.reject(p.id(), "no")
-                    InterruptKind.QUESTION -> Answer.reply(p.id(), """{"ok":false}""")
+                    InterruptKind.QUESTION, InterruptKind.MIDDLEWARE_QUESTION -> Answer.reply(p.id(), """{"ok":false}""")
+                    InterruptKind.BREAKPOINT -> Answer.proceed(p.id())
                 }
             }
             turn = agent.resume(turn.threadId(), answers)
@@ -314,6 +323,26 @@ class AgentKtPendingTest {
         assertEquals(Optional.of("back"), agent.recover(first.threadId()).answer())
         assertEquals(listOf("""{"text":"prod"}"""), ran.toList()) // the approved call is not run again
         assertFailsWith<LLMException> { agent.recover(first.threadId()) }
+    }
+
+    @Test
+    fun `abandon closes a resumed turn that failed, running nothing, and the conversation goes on`() = runBlocking<Unit> {
+        ran.clear()
+        val down = NetworkError.apply("down", Option.empty(), "http://x")
+        val agent = agentOf(
+            { completion("", listOf(call("c1", "deploy", "prod"))) },
+            { Left(down) },
+            { completion("on") },
+        )
+        val first = agent.run("deploy")
+        assertFailsWith<LLMException> { agent.resume(first.threadId(), listOf(Answer.approve(AgentKt.pending(first).single().id()))) }
+        assertFailsWith<LLMException> { agent.abandon(first.threadId(), " ") }
+        agent.abandon(first.threadId(), "abandoned: the provider was down")
+        // closed, not continued: nothing is left to recover or to abandon, and the approved call did not run again
+        assertFailsWith<LLMException> { agent.recover(first.threadId()) }
+        assertFailsWith<LLMException> { agent.abandon(first.threadId()) }
+        assertEquals(listOf("""{"text":"prod"}"""), ran.toList())
+        assertEquals(Optional.of("on"), agent.continueConversation(first, "next").answer())
     }
 
     @Test
@@ -378,6 +407,51 @@ class AgentKtPendingTest {
         val kept = agent.run("again")
         assertTrue(store.stored.contains(kept.threadId()))
         assertFalse(store.deleted.contains(kept.threadId()))
+    }
+
+    // ---- forget(threadId): a named conversation whose turn left no result -----------------------
+
+    @Test
+    fun `forget by thread id removes a named stream's failed conversation, which no result carries`() = runBlocking {
+        val store = WatchedStore()
+        val down = NetworkError.apply("down", Option.empty(), "http://x")
+        val agent = agentOn(store, { Left(down) })
+        assertFailsWith<LLMException> { agent.stream("named", "go").toList() }
+        // the failed turn is kept, for recover - until it is forgotten
+        assertTrue(store.stored.contains("named"))
+        assertTrue(store.deleted.isEmpty())
+
+        agent.forget("named")
+        assertEquals(setOf("named"), store.deleted.toSet())
+        val gone = assertFailsWith<LLMException> { agent.recover("named") }
+        assertTrue(gone.message.orEmpty().contains("no incomplete execution"), gone.message)
+    }
+
+    @Test
+    fun `forget by thread id succeeds for a thread the agent never ran`() = runBlocking {
+        val store = WatchedStore()
+        val agent = agentOn(store)
+        agent.forget("no-such-thread")
+        assertTrue(store.stored.isEmpty())
+    }
+
+    @Test
+    fun `forget by thread id refuses a thread whose turn is running, removing nothing, and forgets it once the turn has ended`() = runBlocking {
+        val parked = CountDownLatch(1)
+        val unparked = CountDownLatch(1)
+        val store = WatchedStore()
+        val agent = agentOn(store, { completion("", listOf(call("c1", "whoami", "x"))) }, parking(parked, unparked))
+        val running = async(Dispatchers.Default) { agent.stream("busy", "go").toList() }
+        assertTrue(withContext(Dispatchers.IO) { parked.await(seconds, TimeUnit.SECONDS) })
+
+        val refused = assertFailsWith<LLMException> { agent.forget("busy") }
+        assertIs<GraphError.ThreadBusy>((refused.cause as LlmException).error())
+        assertTrue(store.deleted.isEmpty())
+
+        withTimeout(seconds * 1000) { running.cancelAndJoin() }
+        assertTrue(withContext(Dispatchers.IO) { unparked.await(seconds, TimeUnit.SECONDS) }, "the model call was interrupted")
+        agent.forget("busy")
+        assertEquals(setOf("busy"), store.deleted.toSet())
     }
 
     @Test

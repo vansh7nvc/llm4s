@@ -1,5 +1,6 @@
 package org.llm4s.llmconnect.caching
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.llmconnect.EmbeddingClient
 import org.llm4s.llmconnect.config.EmbeddingModelConfig
 import org.llm4s.llmconnect.model.{ EmbeddingRequest, EmbeddingResponse, InputPurpose }
@@ -20,7 +21,7 @@ class CachedEmbeddingClientPurposeSpec extends AnyFlatSpec with Matchers {
 
   private given org.llm4s.model.ModelRegistryService = ModelRegistryTestSupport.defaultService()
 
-  private val model = EmbeddingModelConfig("test-model", 2)
+  private val model = EmbeddingModelConfig(ModelName("test-model"), 2)
 
   /** A provider that answers with a vector naming the purpose it was asked for, and records every request. */
   final private class PurposeEchoProvider extends EmbeddingProvider {
@@ -33,10 +34,10 @@ class CachedEmbeddingClientPurposeSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def setup(): (PurposeEchoProvider, InMemoryEmbeddingCache[Seq[Double]], CachedEmbeddingClient) = {
+  private def setup(): (PurposeEchoProvider, InMemoryEmbeddingCache, CachedEmbeddingClient) = {
     val provider = new PurposeEchoProvider
-    val cache    = new InMemoryEmbeddingCache[Seq[Double]]()
-    (provider, cache, new CachedEmbeddingClient(new EmbeddingClient(provider), cache))
+    val cache    = InMemoryEmbeddingCache.create().toOption.get
+    (provider, cache, CachedEmbeddingClient(EmbeddingClient(provider), cache))
   }
 
   "CachedEmbeddingClient" should "not serve a cached document vector for a query with the same text" in {
@@ -80,7 +81,9 @@ class CachedEmbeddingClientPurposeSpec extends AnyFlatSpec with Matchers {
 
     client.embed(EmbeddingRequest(Seq("hello"), model))
 
-    cache.get(CacheKeyGenerator.embeddingKey("hello", model.name, InputPurpose.Document)) shouldBe Some(Seq(0.0, 1.0))
+    cache.get(CacheKeyGenerator.embeddingKey("hello", model.name, InputPurpose.Document)) shouldBe Right(
+      Some(Seq(0.0, 1.0))
+    )
   }
 
   it should "key a query by the text, the model name and the query purpose" in {
@@ -88,27 +91,32 @@ class CachedEmbeddingClientPurposeSpec extends AnyFlatSpec with Matchers {
 
     client.embed(EmbeddingRequest(Seq("hello"), model, InputPurpose.Query))
 
-    cache.get(CacheKeyGenerator.embeddingKey("hello", model.name, InputPurpose.Query)) shouldBe Some(Seq(1.0, 1.0))
-    cache.get(CacheKeyGenerator.embeddingKey("hello", model.name, InputPurpose.Document)) shouldBe None
+    cache.get(CacheKeyGenerator.embeddingKey("hello", model.name, InputPurpose.Query)) shouldBe Right(
+      Some(Seq(1.0, 1.0))
+    )
+    cache.get(CacheKeyGenerator.embeddingKey("hello", model.name, InputPurpose.Document)) shouldBe Right(None)
   }
 
   it should "keep a query for model m apart from a document for a model named m#query" in {
     val (provider, _, client) = setup()
 
-    client.embed(EmbeddingRequest(Seq("same text"), EmbeddingModelConfig("m", 2), InputPurpose.Query))
-    val doc = client.embed(EmbeddingRequest(Seq("same text"), EmbeddingModelConfig("m#query", 2)))
+    client.embed(EmbeddingRequest(Seq("same text"), EmbeddingModelConfig(ModelName("m"), 2), InputPurpose.Query))
+    val doc = client.embed(EmbeddingRequest(Seq("same text"), EmbeddingModelConfig(ModelName("m#query"), 2)))
 
     doc.map(_.embeddings.head) shouldBe Right(Seq(0.0, 1.0))
     provider.requests should have size 2
   }
 
-  it should "hand a custom key generator the text, the model name and the purpose" in {
+  it should "hand a custom key generator the text and its request, with the model name and the purpose" in {
     val seen  = ListBuffer.empty[(String, String, InputPurpose)]
-    val cache = new InMemoryEmbeddingCache[Seq[Double]]()
-    val client = new CachedEmbeddingClient(
-      new EmbeddingClient(new PurposeEchoProvider),
+    val cache = InMemoryEmbeddingCache.create().toOption.get
+    val client = CachedEmbeddingClient(
+      EmbeddingClient(new PurposeEchoProvider),
       cache,
-      (text, modelName, purpose) => { seen += ((text, modelName, purpose)); s"$purpose|$modelName|$text" }
+      (text, request) => {
+        seen += ((text, request.model.name.asString, request.purpose));
+        s"${request.purpose}|${request.model.name}|$text"
+      }
     )
 
     client.embed(EmbeddingRequest(Seq("t"), model))

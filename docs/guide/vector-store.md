@@ -1,8 +1,14 @@
 ---
 layout: page
 title: Vector Store
-parent: User Guide
-nav_order: 3
+description: "The VectorStore API for RAG and semantic search in Scala: in-memory, file, PostgreSQL with pgvector, Qdrant, Elasticsearch and OpenSearch stores."
+search_title: "Vector stores for Scala RAG: pgvector, Qdrant and more"
+parent: RAG and Data
+nav_order: 302
+grand_parent: User Guide
+has_children: true
+type: guide
+module: [llm4s-vectorstore-elasticsearch, llm4s-vectorstore-redis, llm4s-rag-testkit]
 ---
 
 # Vector Store
@@ -21,7 +27,14 @@ Low-level vector storage abstraction for RAG and semantic search.
 
 ## Overview
 
-The `VectorStore` trait provides a backend-agnostic interface for storing and searching vector embeddings. This is the foundation layer for building RAG (Retrieval-Augmented Generation) applications.
+The {% include api.html t="org.llm4s.vectorstore.VectorStore" %} trait provides a backend-agnostic interface for storing and searching vector embeddings. This is the foundation layer for building RAG (Retrieval-Augmented Generation) applications.
+
+The stores, hybrid search, reranking, chunking and the RAG pipeline are in `llm4s-rag`; Elasticsearch, OpenSearch and
+Redis are separate modules (below):
+
+```sbt
+libraryDependencies += "org.llm4s" %% "llm4s-rag" % "{{ site.data.project.latest_release }}"
+```
 
 **Key Features:**
 - Backend-agnostic API supporting multiple vector databases
@@ -32,16 +45,15 @@ The `VectorStore` trait provides a backend-agnostic interface for storing and se
 
 **Current Backends:**
 - **SQLite** - File-based or in-memory storage (default)
-- **pgvector** - PostgreSQL with pgvector extension (production-ready)
-- **Qdrant** - Cloud-native vector database via REST API
+- **pgvector** - PostgreSQL with pgvector extension (production-ready); see [PostgreSQL with pgvector](vector-store-pgvector)
+- **Qdrant** - Cloud-native vector database via REST API; see [Qdrant](vector-store-qdrant)
+- **Elasticsearch** - `dense_vector` kNN search in a cluster you already run, in the separate module `llm4s-vectorstore-elasticsearch` (Experimental); see [Elasticsearch](vector-store-elasticsearch)
+- **OpenSearch** - `knn_vector` search with the k-NN plugin, in the same module (Experimental); see [OpenSearch](vector-store-opensearch)
+- **Redis and Valkey** - KNN search over a vector index in the Redis (Redis Stack, Redis 8+) or Valkey (`valkey-search`) you already run, in the separate module `llm4s-vectorstore-redis` (Experimental); see [Redis and Valkey](vector-store-redis)
 
-**Keyword Backends (for hybrid search):**
+**Keyword Backends (for [hybrid search](hybrid-search)):**
 - **SQLite FTS5** - File-based or in-memory BM25 search (default)
 - **PostgreSQL** - Native full-text search with tsvector/tsquery (production-ready)
-
-**Planned Backends:**
-- Milvus
-- Pinecone
 
 ---
 
@@ -74,9 +86,10 @@ val results = store.search(
   topK = 5
 )
 
-results.foreach { scored =>
+// A Result: Right(hits), or Left(error)
+results.foreach(_.foreach { scored =>
   println(s"${scored.record.id}: ${scored.score}")
-}
+})
 
 // Clean up
 store.close()
@@ -98,56 +111,14 @@ val store = VectorStoreFactory.sqlite("/path/to/vectors.db").fold(
 store.close()
 ```
 
-### PostgreSQL with pgvector
+### Other backends
 
-```scala
-import org.llm4s.vectorstore._
+Each backend has its own page: [PostgreSQL with pgvector](vector-store-pgvector), [Qdrant](vector-store-qdrant),
+[Elasticsearch](vector-store-elasticsearch), [OpenSearch](vector-store-opensearch) and
+[Redis and Valkey](vector-store-redis). Any of them can back the RAG pipeline:
+[Vector Stores in the RAG Pipeline](vector-store-rag).
 
-// Local PostgreSQL with defaults
-val store = VectorStoreFactory.pgvector().fold(
-  e => throw new RuntimeException(s"Failed: ${e.formatted}"),
-  identity
-)
-
-// Or with explicit connection settings
-val store2 = VectorStoreFactory.pgvector(
-  connectionString = "jdbc:postgresql://localhost:5432/mydb",
-  user = "postgres",
-  password = "secret",
-  tableName = "embeddings"
-).fold(...)
-
-// Create HNSW index for faster search (optional)
-store.asInstanceOf[PgVectorStore].createHnswIndex()
-
-store.close()
-```
-
-**Setup:** Requires PostgreSQL with pgvector extension:
-```sql
-CREATE EXTENSION IF NOT EXISTS vector;
-```
-
-### Qdrant
-
-```scala
-import org.llm4s.vectorstore._
-
-// Local Qdrant (docker run -p 6333:6333 qdrant/qdrant)
-val store = VectorStoreFactory.qdrant().fold(
-  e => throw new RuntimeException(s"Failed: ${e.formatted}"),
-  identity
-)
-
-// Or Qdrant Cloud
-val cloudStore = VectorStoreFactory.qdrantCloud(
-  cloudUrl = "https://your-cluster.qdrant.io",
-  apiKey = "your-api-key",
-  collectionName = "my_vectors"
-).fold(...)
-
-store.close()
-```
+Moved: <a id="postgresql-with-pgvector"></a>[PostgreSQL with pgvector](vector-store-pgvector), <a id="sharing-your-applications-connection-pool"></a>[Sharing your application's connection pool](vector-store-pgvector#sharing-your-applications-connection-pool), <a id="qdrant"></a>[Qdrant](vector-store-qdrant), <a id="elasticsearch"></a>[Elasticsearch](vector-store-elasticsearch), <a id="opensearch"></a>[OpenSearch](vector-store-opensearch), <a id="redis-and-valkey"></a>[Redis and Valkey](vector-store-redis), <a id="any-store-in-the-rag-pipeline"></a>[Any store in the RAG pipeline](vector-store-rag#any-store-in-the-rag-pipeline).
 
 ---
 
@@ -205,6 +176,10 @@ final case class ScoredRecord(
 ## Operations
 
 ### CRUD Operations
+
+The fragments from here to the end of the page use `store`, a `VectorStore` such as the one in the Quick Start,
+`record` and `records` (a `VectorRecord` and a `Seq[VectorRecord]`), `ids` (a `Seq[String]`) and `embeddingVector`,
+a query embedding (an `Array[Float]`).
 
 ```scala
 // Single record operations
@@ -307,11 +282,98 @@ val complex = Equals("type", "doc")
   .and(!Equals("draft", "true"))
 ```
 
+The SQLite and PostgreSQL stores and keyword indexes all give the same answers. `Contains` is a literal,
+case-sensitive substring test, so `%` and `_` are ordinary characters. `Not` keeps a record that lacks the key, so
+`!Equals("draft", "true")` matches a record with no `draft` key. An empty `In` matches nothing. A key is matched as
+written, so a key holding `.`, a space, `:` or `/` names itself rather than a JSON path.
+
+### Number ranges
+
+`Gt`, `Gte`, `Lt` and `Lte` compare a metadata value as a number, since every metadata value is stored as text:
+
+```scala
+import org.llm4s.vectorstore.MetadataFilter
+import org.llm4s.vectorstore.MetadataFilter._
+
+val important = Gte("priority", 3)
+val inRange   = MetadataFilter.between("priority", 1, 5)   // both ends included
+val cheap     = Lt("price", 9.99)
+```
+
+A value is a number when it is an optional minus sign and digits with at most one decimal point, in at most 300
+characters (`10`, `-2.5`, `.5`). `+1`, `1e3`, `1,000`, a space, `abc` or a longer text are not numbers. A value that is not a number is treated like a missing key:
+no range filter selects it, and `!Gt("priority", 3)` keeps it. Numbers are compared as doubles, and a bound that is
+NaN or infinite matches nothing.
+
+The SQLite and PostgreSQL stores and keyword indexes run range filters. Qdrant, Elasticsearch, OpenSearch and Redis
+do not yet: they refuse the filter with a `ValidationError`, and never run it without the condition.
+
+### Exact integers
+
+`Gt` and the others compare doubles, so they cannot tell some integers beyond 2^53 (about 9 × 10^15) apart.
+`CompareInteger` compares every `Long` exactly. Use it for large ids, counters and revisions:
+
+```scala
+import org.llm4s.vectorstore.MetadataFilter._
+
+val newer   = CompareInteger("revision", Comparison.Gt, 9007199254740992L)
+val inBatch = CompareInteger("id", Comparison.Gte, 1000L).and(CompareInteger("id", Comparison.Lt, 2000L))
+```
+
+A value is an integer when it is digits, with an optional minus sign, that fit in a `Long`: `42`, `-7`, and `007`, which
+is 7. `7.0`, `+7`, `1e3`, `1,000`, a number too large for a `Long` and other text are not. They are treated like a missing
+key: no integer filter selects them, and `!CompareInteger("revision", Comparison.Gt, 5L)` keeps them.
+
+The SQLite and PostgreSQL stores and keyword indexes and `PgSearchIndex` run integer filters, on every PostgreSQL
+version the stores support. Qdrant, Elasticsearch, OpenSearch and Redis refuse them with a `ValidationError`.
+
+### Times
+
+`after`, `before` and `between` compare a metadata value as a time. `CompareTime` is the full form, with any of the
+four operators:
+
+```scala
+import org.llm4s.vectorstore.MetadataFilter
+import org.llm4s.vectorstore.MetadataFilter._
+
+import java.time.Instant
+
+val start = Instant.parse("2026-01-01T00:00:00Z")
+val end   = Instant.parse("2026-03-31T23:59:59.999Z")
+
+val changedSince = CompareTime("lastModified", Comparison.Gte, start)
+val olderThan    = before("lastModified", start)
+val firstQuarter = MetadataFilter.between("lastModified", start, end)   // both ends included
+```
+
+A value is a time in either of two forms. One store can hold both, and no schema is needed:
+
+| Stored text | Read as |
+|---|---|
+| Digits, with an optional minus sign: `1767225600000` | Epoch milliseconds, any number that fits in a `Long` |
+| UTC ISO-8601: `2026-01-01T00:00:00Z` | A date and time with seconds, up to nine decimals, and `Z` or `+00:00` |
+
+- **Epoch seconds are not supported.** They are digits too, so they are read as milliseconds: `1767225600` is a day in
+  January 1970. Store milliseconds.
+- **Anything else is treated like a missing key:** another time zone or none, a date without a time, a date that does
+  not exist such as `2026-02-30T00:00:00Z`, or other text. No time filter selects it, and
+  `!after("lastModified", start)` keeps it.
+- **Times are compared in whole milliseconds.** Finer decimals, stored or in the bound, are cut off.
+- `FileLoader`, `UrlLoader`, `S3Loader` and `WebCrawlerLoader` store `lastModified` in epoch milliseconds, when the
+  source gives a date.
+
+The SQLite stores and keyword indexes run time filters, and so do the PostgreSQL ones and `PgSearchIndex` on
+PostgreSQL 16 or later. An older PostgreSQL server, Qdrant, Elasticsearch, OpenSearch and Redis refuse them with a
+`ValidationError`. No index serves a time filter: every record the rest of the query leaves is read, so on a large
+store combine it with a selective filter.
+
 ### Using Filters
+
+With `byType` and `complex` from the filters above:
 
 ```scala
 // In search
-store.search(queryVector, topK = 10, filter = Some(byType))
+store.search(embeddingVector, topK = 10, filter = Some(byType))
 
 // In list
 store.list(filter = Some(complex))
@@ -328,6 +390,10 @@ store.deleteByFilter(Equals("archived", "true"))
 ## Factory Configuration
 
 ### Using VectorStoreFactory
+
+`VectorStoreFactory` covers the backends inside `llm4s-rag` (SQLite, pgvector, Qdrant). A backend in a module of its
+own, such as [Elasticsearch](vector-store-elasticsearch), [OpenSearch](vector-store-opensearch) or [Redis](vector-store-redis), is built with its own constructor, and any `VectorStore` can be passed
+wherever one is taken.
 
 ```scala
 import org.llm4s.vectorstore._
@@ -349,6 +415,7 @@ val configStore = VectorStoreFactory.create(config)
 ### Configuration Options
 
 ```scala
+import org.llm4s.security.Secret
 // Default in-memory config
 val defaultConfig = VectorStoreFactory.Config.default
 
@@ -373,7 +440,7 @@ val qdrantConfig = VectorStoreFactory.Config.qdrant(
 // Qdrant Cloud config
 val qdrantCloudConfig = VectorStoreFactory.Config.qdrantCloud(
   cloudUrl = "https://xxx.qdrant.io",
-  apiKey = "your-api-key",
+  apiKey = Secret("your-api-key"),
   collectionName = "vectors"
 )
 
@@ -387,728 +454,39 @@ val withOptions = VectorStoreFactory.Config()
 
 ## Hybrid Search
 
-Hybrid search combines vector similarity (semantic) with BM25 keyword matching for better retrieval quality. LLM4S provides a `HybridSearcher` that fuses results from both search types.
+Hybrid search combines vector similarity with BM25 keyword search, fused by reciprocal rank or by weighted
+scores, with PostgreSQL's native full-text search as one keyword backend: [Hybrid Search](hybrid-search).
 
-### Quick Start
-
-```scala
-import org.llm4s.vectorstore._
-
-// Create stores
-val vectorStore = VectorStoreFactory.inMemory().getOrElse(???)
-val keywordIndex = KeywordIndex.inMemory().getOrElse(???)
-
-// Create hybrid searcher
-val searcher = HybridSearcher(vectorStore, keywordIndex)
-
-// Index documents in both stores
-val embedding = Array(0.1f, 0.2f, 0.3f)
-vectorStore.upsert(VectorRecord("doc-1", embedding, Some("Scala programming language")))
-keywordIndex.index(KeywordDocument("doc-1", "Scala programming language"))
-
-// Search with both vector and keyword
-val results = searcher.search(
-  queryEmbedding = embedding,
-  queryText = "Scala",
-  topK = 10
-)
-
-results.foreach { r =>
-  println(s"${r.id}: ${r.score} (vector: ${r.vectorScore}, keyword: ${r.keywordScore})")
-}
-
-searcher.close()
-```
-
-### Fusion Strategies
-
-Choose how to combine vector and keyword scores:
-
-```scala
-import org.llm4s.vectorstore.FusionStrategy._
-
-// Reciprocal Rank Fusion (default) - rank-based, robust to score differences
-val rrfResults = searcher.search(embedding, "query", strategy = RRF(k = 60))
-
-// Weighted Score - normalized scores with configurable weights
-val weightedResults = searcher.search(
-  embedding, "query",
-  strategy = WeightedScore(vectorWeight = 0.7, keywordWeight = 0.3)
-)
-
-// Single-mode search
-val vectorOnly = searcher.search(embedding, "query", strategy = VectorOnly)
-val keywordOnly = searcher.search(embedding, "query", strategy = KeywordOnly)
-```
-
-**When to use each strategy:**
-
-| Strategy | Best For |
-|----------|----------|
-| RRF (default) | General use, heterogeneous sources |
-| WeightedScore | When you know relative importance |
-| VectorOnly | Semantic/conceptual queries |
-| KeywordOnly | Exact term matching, names, codes |
-
-#### How WeightedScore combines the two channels
-
-Vector similarity and BM25 scores live on different scales, so each channel is first rescaled on its own: its best
-hit becomes `1.0`, its weakest hit becomes `0.1`, and everything between is spread linearly. A chunk the channel did
-not return at all scores `0.0` for that channel. The final score is the weighted average of the two channel scores,
-so it lies in `[0, 1]`. If a channel returned a single hit, or all its hits tie, each of them scores `1.0`.
-
-The `0.1` floor is deliberate. With plain min-max the weakest hit would map to `0.0`, the same as a miss, so a
-relevant chunk that happened to rank last in one channel would contribute nothing from it.
-
-```scala
-import org.llm4s.vectorstore._
-
-// Only the vector channel counts (vector weight 1.0), and the keyword channel finds nothing.
-val hits = for {
-  store    <- VectorStoreFactory.inMemory()
-  keywords <- KeywordIndex.inMemory()
-  _        <- store.upsert(VectorRecord("strong", Array(1f, 0f), Some("strong")))
-  _        <- store.upsert(VectorRecord("weak", Array(0.6f, 0.8f), Some("weak")))
-  found <- HybridSearcher(store, keywords).search(
-    Array(1f, 0f),
-    "no keyword matches this",
-    topK = 5,
-    strategy = FusionStrategy.WeightedScore(vectorWeight = 1.0, keywordWeight = 0.0)
-  )
-} yield found.map(hit => hit.id -> hit.score)
-// Right(Seq("strong" -> 1.0, "weak" -> 0.1)): the weak hit is not 0.0
-```
-
-#### Invalid weights
-
-`WeightedScore` needs finite, non-negative weights that are not both zero and whose sum is finite. Anything else
-(`WeightedScore(0.0, 0.0)`, a negative, `NaN` or infinite weight) throws `IllegalArgumentException` from the
-constructor, as does `RAGConfig.withWeightedScore`, which builds one. That is deliberate: weights written in code are
-a programming error, like any `require`-guarded case class, and the chainable `RAGConfig` builders return a
-`RAGConfig`, so they cannot return a `Left`.
-
-If the weights come from user input, check them first so a bad value becomes a `Left` instead of an exception.
-Letting the constructor do the checking keeps the rules in one place:
-
-```scala
-import org.llm4s.types.{ Result, TryOps }
-import org.llm4s.vectorstore.FusionStrategy
-import scala.util.Try
-
-def weightedScore(vector: Double, keyword: Double): Result[FusionStrategy] =
-  Try(FusionStrategy.WeightedScore(vector, keyword)).toResult
-```
-
-### BM25 Keyword Index
-
-The `KeywordIndex` provides BM25-scored full-text search using SQLite FTS5:
-
-```scala
-import org.llm4s.vectorstore._
-
-// Create keyword index
-val index = KeywordIndex.inMemory().getOrElse(???)
-
-// Index documents
-index.index(KeywordDocument("doc-1", "Scala is a programming language"))
-index.index(KeywordDocument("doc-2", "Python is also popular"))
-
-// Search with highlights
-val results = index.searchWithHighlights("programming", topK = 5)
-results.foreach { r =>
-  println(s"${r.id}: ${r.score}")
-  r.highlights.foreach(h => println(s"  ...${h}..."))
-}
-
-index.close()
-```
-
-### Factory Methods
-
-```scala
-// In-memory (development)
-val memSearcher = HybridSearcher.inMemory().getOrElse(???)
-
-// File-based SQLite
-val fileSearcher = HybridSearcher.sqlite(
-  vectorDbPath = "/path/to/vectors.db",
-  keywordDbPath = "/path/to/keywords.db"
-).getOrElse(???)
-
-// From configuration
-val config = HybridSearcher.Config()
-  .withVectorStore(VectorStoreFactory.Config.pgvector(...))
-  .withRRF(k = 60)
-
-val configSearcher = HybridSearcher(config).getOrElse(???)
-```
-
-### PostgreSQL Native Hybrid Search
-
-For production deployments, you can run fully PostgreSQL-based hybrid search using pgvector for vector similarity and PostgreSQL native full-text search (tsvector/tsquery) for BM25-like keyword matching. This eliminates the need for a separate SQLite database.
-
-**Requirements:** PostgreSQL 16+ with pgvector extension (PostgreSQL 18+ recommended for best performance)
-
-```scala
-import org.llm4s.vectorstore._
-
-// Create fully PostgreSQL-based hybrid searcher with shared connection pool
-val searcher = HybridSearcher.pgvectorShared(
-  connectionString = "jdbc:postgresql://localhost:5432/mydb",
-  user = "postgres",
-  password = "secret",
-  vectorTableName = "vectors",
-  keywordTableName = "documents"
-).getOrElse(???)
-
-// Index documents (both vector and keyword stores share the same PostgreSQL database)
-val embedding = Array(0.1f, 0.2f, 0.3f)
-searcher.vectorStore.upsert(VectorRecord("doc-1", embedding, Some("Scala programming")))
-searcher.keywordIndex.index(KeywordDocument("doc-1", "Scala programming"))
-
-// Search using both vector similarity and PostgreSQL full-text search
-val results = searcher.search(embedding, "Scala", topK = 10)
-
-searcher.close()
-```
-
-**PostgreSQL Keyword Index:**
-
-The `PgKeywordIndex` uses PostgreSQL native full-text search capabilities:
-- **tsvector** for tokenized document representation
-- **ts_rank_cd** for BM25-like relevance scoring
-- **websearch_to_tsquery** for natural search syntax (supports `"exact phrases"`, `OR`, `-exclude`)
-- **ts_headline** for highlighted snippets
-- **GIN indexes** for fast full-text and metadata queries
-
-```scala
-import org.llm4s.vectorstore._
-
-// Create standalone PostgreSQL keyword index
-val keywordIndex = KeywordIndex.postgres(
-  connectionString = "jdbc:postgresql://localhost:5432/mydb",
-  user = "postgres",
-  password = "secret",
-  tableName = "documents"  // Creates documents_keyword table
-).getOrElse(???)
-
-// Index with metadata
-keywordIndex.index(KeywordDocument(
-  id = "doc-1",
-  content = "PostgreSQL provides powerful full-text search",
-  metadata = Map("lang" -> "en", "type" -> "tutorial")
-))
-
-// Search with highlights
-val results = keywordIndex.searchWithHighlights("full-text search", topK = 5)
-results.foreach { r =>
-  println(s"${r.id}: ${r.score}")
-  r.highlights.foreach(h => println(s"  ${h}"))  // Contains <b>highlighted</b> terms
-}
-
-// Filter by metadata
-val filtered = keywordIndex.search(
-  "PostgreSQL",
-  topK = 10,
-  filter = Some(MetadataFilter.Equals("lang", "en"))
-)
-
-keywordIndex.close()
-```
-
-**RAG Configuration:**
-
-Use `withPgHybrid()` to configure fully PostgreSQL-based hybrid search in the RAG pipeline:
-
-```scala
-import org.llm4s.rag._
-
-val config = RAGConfig()
-  .withEmbeddings("openai")
-  .withPgHybrid(
-    connectionString = "jdbc:postgresql://localhost:5432/mydb",
-    user = "postgres",
-    password = "secret",
-    vectorTableName = "vectors",
-    keywordTableName = "documents"
-  )
-  .withRRF(60)  // Reciprocal Rank Fusion
-
-val rag = RAG.build(config, resolveProvider).getOrElse(???)
-
-// Documents are stored in PostgreSQL for both vector and keyword search
-rag.ingestText("PostgreSQL hybrid search combines vector and full-text.", "doc-1")
-
-val results = rag.query("database search")
-```
-
-**Benefits of PostgreSQL Native Hybrid:**
-- Single database for all RAG storage (vectors, keywords, metadata)
-- Shared connection pool for efficiency
-- Native PostgreSQL transactions and ACID guarantees
-- Simplified deployment and backup strategy
-- Full-text search with stemming, stop words, and language support
+Moved: <a id="quick-start-1"></a>[Quick Start](hybrid-search#quick-start), <a id="fusion-strategies"></a>[Fusion Strategies](hybrid-search#fusion-strategies), <a id="keyword-search-in-other-languages"></a>[Keyword search in other languages](hybrid-search#keyword-search-in-other-languages), <a id="how-weightedscore-combines-the-two-channels"></a>[How WeightedScore combines the two channels](hybrid-search#how-weightedscore-combines-the-two-channels), <a id="invalid-weights"></a>[Invalid weights](hybrid-search#invalid-weights), <a id="bm25-keyword-index"></a>[BM25 Keyword Index](hybrid-search#bm25-keyword-index), <a id="factory-methods"></a>[Factory Methods](hybrid-search#factory-methods), <a id="postgresql-native-hybrid-search"></a>[PostgreSQL Native Hybrid Search](hybrid-search#postgresql-native-hybrid-search).
 
 ---
 
 ## Reranking
 
-Reranking improves retrieval quality by re-scoring initial search results using a more powerful model (like Cohere's cross-encoder). This is particularly useful when you retrieve many candidates and want to refine the ranking.
+A reranker reorders the hits of a search by relevance to the query, with Cohere's API or an LLM:
+[Reranking](reranking).
 
-### Quick Start
-
-```scala
-import org.llm4s.vectorstore._
-import org.llm4s.reranker._
-
-// Create hybrid searcher and reranker
-val searcher = HybridSearcher.inMemory().getOrElse(???)
-val reranker = RerankerFactory.cohere(apiKey = "your-cohere-api-key")
-
-// Search with reranking
-val results = searcher.searchWithReranking(
-  queryEmbedding = embedding,
-  queryText = "What is Scala?",
-  topK = 5,           // Final results to return
-  rerankTopK = 50,    // Candidates to rerank
-  reranker = Some(reranker)
-)
-
-results.foreach { r =>
-  println(s"${r.id}: ${r.score}")
-}
-```
-
-### Reranker Options
-
-```scala
-import org.llm4s.reranker._
-
-// Cohere reranker (recommended for production)
-val cohereReranker = RerankerFactory.cohere(
-  apiKey = "your-api-key",
-  model = "rerank-english-v3.0",  // or rerank-multilingual-v3.0
-  baseUrl = "https://api.cohere.com"
-)
-
-// Passthrough reranker (no-op, preserves original order)
-val passthrough = RerankerFactory.passthrough
-
-// From typed config
-val config = RerankProviderConfig(
-  apiKey = "your-api-key",
-  model = "rerank-english-v3.0",
-  baseUrl = "https://api.cohere.com"
-)
-val fromConfig = RerankerFactory.fromConfig(Some(config))
-```
-
-### Direct Reranking API
-
-```scala
-import org.llm4s.reranker._
-
-val reranker = RerankerFactory.cohere(apiKey = "xxx")
-
-val request = RerankRequest(
-  query = "What is Scala?",
-  documents = Seq(
-    "Scala is a programming language",
-    "Python is popular for ML",
-    "Scala runs on the JVM"
-  ),
-  topK = Some(2)
-)
-
-val response = reranker.rerank(request)
-response.foreach { r =>
-  r.results.foreach { result =>
-    println(s"[${result.index}] ${result.score}: ${result.document}")
-  }
-}
-```
-
-### Configuration
-
-Load the reranker from configuration at the edge of your application with
-`RerankerConfigLoader` (in `llm4s-rag`), and hand it to `RAG.build`:
-
-```scala
-import org.llm4s.config.RerankerConfigLoader
-
-for {
-  reranker <- RerankerConfigLoader.default()   // Option[RerankProviderConfig]; None when disabled
-  rag      <- RAG.build(config, resolveProvider, resolveRerankerConfig = () => Right(reranker))
-} yield rag
-```
-
-It reads `llm4s.rerank`. The Cohere key is `llm4s.rerank.cohere.apiKey` when set, and otherwise
-Cohere's shared `llm4s.credentials.cohere.apiKey`, bound to `COHERE_API_KEY` - the key a Cohere
-chat section uses too, so one variable serves both. Set `llm4s.rerank.cohere.apiKey` only to bill
-reranking to another account. (Before `RerankerConfigLoader`, nothing read `llm4s.rerank`,
-although `reference.conf` bound it.)
-
-| Environment Variable | Description | Default |
-|---------------------|-------------|---------|
-| `RERANK_PROVIDER` | Provider: cohere, none | none |
-| `COHERE_API_KEY` | Cohere API key, shared with Cohere chat (`llm4s.credentials.cohere.apiKey`) | - |
-| `COHERE_RERANK_MODEL` | Model name | rerank-english-v3.0 |
-| `COHERE_RERANK_BASE_URL` | API base URL | https://api.cohere.com |
+Moved: <a id="quick-start-2"></a>[Quick Start](reranking#quick-start), <a id="reranker-options"></a>[Reranker Options](reranking#reranker-options), <a id="llm-reranker"></a>[LLM Reranker](reranking#llm-reranker), <a id="reranking-in-the-rag-pipeline"></a>[Reranking in the RAG pipeline](reranking#reranking-in-the-rag-pipeline), <a id="direct-reranking-api"></a>[Direct Reranking API](reranking#direct-reranking-api), <a id="configuration"></a>[Configuration](reranking#configuration).
 
 ---
 
 ## Document Chunking
 
-Document chunking splits text into manageable pieces for embedding and retrieval. LLM4S provides multiple chunking strategies optimized for different content types.
+Chunking strategies, presets, source metadata and the validated settings that split documents before they are
+embedded: [Document Chunking](document-chunking).
 
-### Quick Start
-
-```scala
-import org.llm4s.chunking._
-
-// Create a sentence-aware chunker (recommended)
-val chunker = ChunkerFactory.sentence()
-
-// Chunk a document
-val chunks = chunker.chunk(documentText, ChunkingConfig(
-  targetSize = 800,   // Target chunk size in characters
-  maxSize = 1200,     // Longer sentences are split at whitespace; a single longer word stays whole
-  overlap = 150       // Overlap between consecutive chunks
-))
-
-chunks.foreach { chunk =>
-  println(s"[${chunk.index}] ${chunk.content.take(50)}...")
-}
-```
-
-### Chunking Strategies
-
-```scala
-import org.llm4s.chunking._
-
-// Sentence-aware chunking (recommended for most text)
-// Respects sentence boundaries for semantic coherence
-val sentenceChunker = ChunkerFactory.sentence()
-
-// Simple character-based chunking
-// Fast but may split mid-sentence
-val simpleChunker = ChunkerFactory.simple()
-
-// Auto-detect based on content
-// Detects markdown and chooses appropriate strategy
-val autoChunker = ChunkerFactory.auto(documentText)
-
-// By strategy name
-val chunker = ChunkerFactory.create("sentence")  // or "simple"
-```
-
-### Configuration Presets
-
-```scala
-import org.llm4s.chunking._
-
-// Default: 800 char target, 150 overlap
-val defaultConfig = ChunkingConfig.default
-
-// Small chunks: 400 char target, 75 overlap
-// Better for precise retrieval
-val smallConfig = ChunkingConfig.small
-
-// Large chunks: 1500 char target, 250 overlap
-// Better for broader context
-val largeConfig = ChunkingConfig.large
-
-// No overlap
-val noOverlapConfig = ChunkingConfig.noOverlap
-
-// Custom configuration
-val customConfig = ChunkingConfig(
-  targetSize = 600,
-  maxSize = 900,
-  overlap = 100,
-  minChunkSize = 50,
-  preserveCodeBlocks = true,
-  preserveHeadings = true
-)
-```
-
-### With Source Metadata
-
-```scala
-import org.llm4s.chunking._
-
-val chunker = ChunkerFactory.sentence()
-
-// Chunks include source file in metadata
-val chunks = chunker.chunkWithSource(
-  text = documentText,
-  sourceFile = "docs/guide.md",
-  config = ChunkingConfig.default
-)
-
-chunks.foreach { chunk =>
-  println(s"From: ${chunk.metadata.sourceFile.getOrElse("unknown")}")
-  println(s"Content: ${chunk.content.take(50)}...")
-}
-```
-
-### Invalid Chunking Settings
-
-`ChunkingConfig` checks its values when you build it, so a chunker never receives a configuration it cannot handle:
-
-| Rule | Failing example |
-|------|-----------------|
-| `targetSize` is positive | `ChunkingConfig(targetSize = 0)` |
-| `maxSize >= targetSize` | `ChunkingConfig(targetSize = 800, maxSize = 400)` |
-| `0 <= overlap < targetSize` | `ChunkingConfig(targetSize = 800, overlap = 800)` |
-| `minChunkSize` is not negative | `ChunkingConfig(minChunkSize = -1)` |
-
-A value that breaks a rule throws `IllegalArgumentException` (the message names the rule, for example
-`overlap must be >= 0 and < targetSize`). `RAGConfig.withChunking(strategy, size, overlap)` builds a
-`ChunkingConfig`, so it throws too. Every configuration that *can* be built is safe: no chunker throws for it, and the
-largest overlap allowed (`targetSize - 1`) still moves each chunk one character forward.
-
-When the sizes come from user input, check them first. To get a `Left(ValidationError)` straight from the numbers, use
-`ChunkingUtils.chunkTextValidated`; to build a config, let the constructor decide:
-
-```scala
-import org.llm4s.chunking.ChunkingConfig
-import org.llm4s.llmconnect.utils.ChunkingUtils
-import org.llm4s.types.{ Result, TryOps }
-import scala.util.Try
-
-val text = "one two three four five six seven eight nine ten"
-
-// Left(ValidationError) with field "overlap" (or "size"), not an exception
-val chunks = ChunkingUtils.chunkTextValidated(text, size = 20, overlap = 20)
-
-def chunkingConfig(size: Int, overlap: Int): Result[ChunkingConfig] =
-  Try(
-    ChunkingConfig(
-      targetSize = size,
-      maxSize = math.min(size.toLong * 3 / 2, Int.MaxValue.toLong).toInt, // Long: no overflow for a large size
-      overlap = overlap
-    )
-  ).toResult
-```
-
-### Chunking Best Practices
-
-| Content Type | Recommended Strategy | Config |
-|--------------|---------------------|--------|
-| Prose/articles | `sentence` | `default` |
-| Technical docs | `sentence` | `large` |
-| Code files | `simple` | Custom with no overlap |
-| Q&A pairs | `sentence` | `small` |
-| Mixed content | `auto` | `default` |
-
-**Tips:**
-- Use overlap for context continuity in retrieval
-- Smaller chunks improve retrieval precision but may lose context
-- Larger chunks preserve context but may dilute relevance
-- Sentence chunking prevents mid-thought splits
+Moved: <a id="quick-start-3"></a>[Quick Start](document-chunking#quick-start), <a id="chunking-strategies"></a>[Chunking Strategies](document-chunking#chunking-strategies), <a id="configuration-presets"></a>[Configuration Presets](document-chunking#configuration-presets), <a id="with-source-metadata"></a>[With Source Metadata](document-chunking#with-source-metadata), <a id="chunk-metadata"></a>[Chunk Metadata](document-chunking#chunk-metadata), <a id="invalid-chunking-settings"></a>[Invalid Chunking Settings](document-chunking#invalid-chunking-settings), <a id="chunking-best-practices"></a>[Chunking Best Practices](document-chunking#chunking-best-practices).
 
 ---
 
-## Integration with RAG Pipeline
+## In an application
 
-### Complete RAG Example
+- [Vector Stores in the RAG Pipeline](vector-store-rag): a store behind the RAG pipeline, a complete example and
+  measuring the answers' quality.
+- [Vector Store Best Practices](vector-store-practices): resources, batches, errors, metadata, the contract suites
+  and each backend's performance.
 
-```scala
-import org.llm4s.config.Llm4sConfig
-import org.llm4s.vectorstore._
-import org.llm4s.llmconnect.{ EmbeddingClient, LLMConnect }
-
-// 1. Create embedding client and vector store
-val embeddingClient = Llm4sConfig
-  .embeddings()
-  .flatMap { case (provider, cfg) => EmbeddingClient.from(provider, cfg) }
-  .fold(_ => ???, identity)
-val vectorStore = VectorStoreFactory.inMemory().getOrElse(???)
-
-// 2. Ingest documents
-val documents = Seq(
-  "Scala is a programming language",
-  "LLM4S provides LLM integration",
-  "Vector stores enable semantic search"
-)
-
-documents.zipWithIndex.foreach { case (doc, idx) =>
-  val embedding = embeddingClient.embed(doc).getOrElse(???)
-  vectorStore.upsert(VectorRecord(
-    id = s"doc-$idx",
-    embedding = embedding,
-    content = Some(doc)
-  ))
-}
-
-// 3. Query with retrieval
-val query = "What is Scala?"
-val queryEmbedding = embeddingClient.embed(query).getOrElse(???)
-
-val relevant = vectorStore.search(queryEmbedding, topK = 3).getOrElse(Seq.empty)
-
-// 4. Augment prompt with context
-val context = relevant.map(_.record.content.getOrElse("")).mkString("\n")
-val prompt = s"""Based on the following context:
-$context
-
-Answer this question: $query"""
-
-// 5. Generate response
-val llm = Llm4sConfig
-  .provider()
-  .flatMap(LLMConnect.getClient)
-  .fold(_ => ???, identity)
-val response = llm.complete(prompt)
-```
-
----
-
-## Best Practices
-
-### Resource Management
-
-Always close stores when done:
-
-```scala
-val store = VectorStoreFactory.inMemory().getOrElse(???)
-// Use scala.util.Using for automatic cleanup
-scala.util.Using.resource(new java.io.Closeable {
-  def close(): Unit = store.close()
-}) { _ =>
-  // Use the store
-}
-```
-
-### Batch Operations
-
-Use batch operations for efficiency:
-
-```scala
-// Good - single batch call
-store.upsertBatch(records)
-
-// Less efficient - individual calls
-records.foreach(store.upsert)
-```
-
-### Error Handling
-
-All operations return `Result[A]`:
-
-```scala
-store.search(query, topK = 10) match {
-  case Right(results) =>
-    results.foreach(r => println(r.score))
-  case Left(error) =>
-    println(s"Search failed: ${error.formatted}")
-}
-
-// Or use for-comprehension
-for {
-  results <- store.search(query, topK = 10)
-  count <- store.count()
-} yield (results, count)
-```
-
-### Metadata Design
-
-Design metadata for your filtering needs:
-
-```scala
-// Good - filterable metadata
-VectorRecord(
-  id = "doc-1",
-  embedding = embedding,
-  metadata = Map(
-    "type" -> "article",
-    "source" -> "wikipedia",
-    "lang" -> "en",
-    "year" -> "2024"
-  )
-)
-
-// Then filter efficiently
-store.search(
-  query,
-  topK = 10,
-  filter = Some(Equals("type", "article").and(Equals("lang", "en")))
-)
-```
-
----
-
-## Performance Considerations
-
-### SQLite Backend
-
-The SQLite backend is suitable for:
-- Development and testing
-- Small to medium datasets (~100K vectors)
-- Single-machine deployments
-- Scenarios where simplicity is preferred
-
-**Limitations:**
-- Vector similarity computed in Scala (not hardware-accelerated)
-- All candidate vectors loaded into memory during search
-- No built-in sharding or replication
-
-### pgvector Backend
-
-PostgreSQL with pgvector is ideal for:
-- Production workloads with existing PostgreSQL infrastructure
-- Medium to large datasets (millions of vectors)
-- Teams familiar with PostgreSQL operations
-- Applications requiring ACID transactions
-
-**Features:**
-- HNSW indexing for fast approximate nearest neighbor search
-- Connection pooling with HikariCP
-- Native vector operations in PostgreSQL
-- Excellent SQL tooling and monitoring
-
-**Setup:**
-```bash
-# Enable pgvector extension
-psql -c "CREATE EXTENSION IF NOT EXISTS vector;"
-```
-
-### Qdrant Backend
-
-Qdrant is recommended for:
-- High-performance production workloads
-- Large-scale deployments (billions of vectors)
-- Cloud-native architectures
-- Teams wanting managed vector database service
-
-**Features:**
-- Cloud-native architecture with horizontal scaling
-- REST and gRPC APIs
-- Rich filtering on payload fields
-- Snapshot and backup capabilities
-- Managed cloud offering available
-
-**Setup:**
-```bash
-# Local development with Docker
-docker run -p 6333:6333 qdrant/qdrant
-
-# Or use Qdrant Cloud for production
-```
-
-### Choosing a Backend
-
-| Requirement | Recommended Backend |
-|-------------|---------------------|
-| Development/testing | SQLite (in-memory) |
-| Single-machine production | SQLite (file-based) |
-| Existing PostgreSQL | pgvector |
-| Full PostgreSQL hybrid RAG | pgvector + PgKeywordIndex |
-| High-scale production | Qdrant |
-| Managed service | Qdrant Cloud |
-
-**Note:** For hybrid search with PostgreSQL, use `HybridSearcher.pgvectorShared()` or `RAGConfig.withPgHybrid()` to run both vector and keyword search against a single PostgreSQL database. This provides simplified operations, shared connection pooling, and ACID guarantees.
+Moved: <a id="integration-with-rag-pipeline"></a>[Integration with RAG Pipeline](vector-store-rag#integration-with-rag-pipeline), <a id="complete-rag-example"></a>[Complete RAG Example](vector-store-rag#complete-rag-example), <a id="best-practices"></a>[Best Practices](vector-store-practices#best-practices), <a id="resource-management"></a>[Resource Management](vector-store-practices#resource-management), <a id="batch-operations"></a>[Batch Operations](vector-store-practices#batch-operations), <a id="error-handling"></a>[Error Handling](vector-store-practices#error-handling), <a id="metadata-design"></a>[Metadata Design](vector-store-practices#metadata-design), <a id="testing-a-store-with-the-contract-suites"></a>[Testing a store with the contract suites](vector-store-practices#testing-a-store-with-the-contract-suites), <a id="performance-considerations"></a>[Performance Considerations](vector-store-practices#performance-considerations), <a id="sqlite-backend"></a>[SQLite Backend](vector-store-practices#sqlite-backend), <a id="pgvector-backend"></a>[pgvector Backend](vector-store-practices#pgvector-backend), <a id="qdrant-backend"></a>[Qdrant Backend](vector-store-practices#qdrant-backend), <a id="choosing-a-backend"></a>[Choosing a Backend](vector-store-practices#choosing-a-backend).
 
 ---
 
@@ -1126,6 +504,7 @@ trait VectorStore {
   def getBatch(ids: Seq[String]): Result[Seq[VectorRecord]]
   def delete(id: String): Result[Unit]
   def deleteBatch(ids: Seq[String]): Result[Unit]
+  def deleteByPrefix(prefix: String): Result[Long]
   def deleteByFilter(filter: MetadataFilter): Result[Long]
   def count(filter: Option[MetadataFilter] = None): Result[Long]
   def list(limit: Int = 100, offset: Int = 0,
@@ -1138,53 +517,13 @@ trait VectorStore {
 
 ---
 
-## Measuring RAG Quality
-
-Once you have a RAG pipeline, use the evaluation framework to measure and improve retrieval quality.
-
-### Quick Evaluation
-
-```scala
-import org.llm4s.rag.evaluation._
-
-val evaluator = new RAGASEvaluator(llmClient)
-val sample = EvalSample(
-  question = "What is Scala?",
-  answer = generatedAnswer,
-  contexts = retrievedChunks,
-  groundTruth = Some("Scala is a programming language.")
-)
-
-val metrics = evaluator.evaluate(sample)
-metrics.foreach { m =>
-  println(s"RAGAS Score: ${m.ragasScore}")
-  println(s"Faithfulness: ${m.faithfulness}")
-}
-```
-
-### Benchmarking Different Configurations
-
-Compare chunking strategies, fusion methods, and embedding providers:
-
-```bash
-# Compare fusion strategies
-sbt "samples/runMain org.llm4s.samples.rag.BenchmarkExample --suite fusion"
-
-# Compare chunking strategies
-sbt "samples/runMain org.llm4s.samples.rag.BenchmarkExample --suite chunking"
-```
-
-**See the full [RAG Evaluation Guide](rag-evaluation.md) for:**
-- RAGAS metrics explained (faithfulness, relevancy, precision, recall)
-- Running benchmarks programmatically
-- Optimization workflow and best practices
-- Actual benchmark results and recommendations
+Moved: <a id="measuring-rag-quality"></a>[Measuring RAG Quality](vector-store-rag#measuring-rag-quality), <a id="quick-evaluation"></a>[Quick Evaluation](vector-store-rag#quick-evaluation), <a id="benchmarking-different-configurations"></a>[Benchmarking Different Configurations](vector-store-rag#benchmarking-different-configurations).
 
 ---
 
 ## Next Steps
 
-- **[RAG Evaluation Guide](rag-evaluation.md)** - Measure and improve RAG quality
+- **[RAG Evaluation Guide](rag-evaluation)** - Measure and improve RAG quality
 - **[Embeddings Configuration](../getting-started/configuration#embeddings-configuration)** - Configure embedding providers
-- **[Examples Gallery](/examples/#embeddings-examples)** - See RAG examples in action
+- **[Examples Gallery](/examples/#embeddings)** - See RAG examples in action
 - **[RAG in a Box](https://github.com/llm4s/rag_in_a_box)** - Production-ready RAG server with REST API, admin UI, and deployment options

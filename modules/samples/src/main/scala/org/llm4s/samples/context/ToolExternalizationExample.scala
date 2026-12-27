@@ -18,7 +18,7 @@ import ujson._
  * Expected behavior:
  *   • If output size > threshold → externalized with [EXTERNALIZED: key | KIND | preview].
  *   • If compressed size < threshold → remains inline (smaller representation).
- *   • Binary/base64 content → always externalized, regardless of threshold.
+ *   • Binary content (a data: URI, a base64 run) over 2KB → externalized whole, never cut.
  *   • Lower thresholds → more externalization; higher thresholds → more inline results.
  *
  * Output:
@@ -53,28 +53,32 @@ object ToolExternalizationExample {
   }
 
   private def createTokenCounter(): Result[ConversationTokenCounter] =
-    ConversationTokenCounter.openAI()
+    ConversationTokenCounter.cl100k()
 
-  private def runExternalizationTests(tokenCounter: ConversationTokenCounter): Result[ExternalizationResults] = {
+  /**
+   * Compresses every synthetic tool message at each threshold, stopping at the first message that fails.
+   *
+   * @param newArtifactStore makes the store each threshold externalizes into
+   */
+  private[samples] def runExternalizationTests(
+    tokenCounter: ConversationTokenCounter,
+    newArtifactStore: () => ArtifactStore = () => ArtifactStore.inMemory()
+  ): Result[ExternalizationResults] = {
     val toolMessages = createSyntheticToolMessages()
     val thresholds   = Seq(2048, 8192) // 2KB and 8KB thresholds
 
-    val allResults = for {
-      threshold <- thresholds
-    } yield {
-      logger.info(s"Testing with threshold: ${threshold} bytes")
-      val artifactStore = ArtifactStore.inMemory()
+    Result
+      .traverse(thresholds) { threshold =>
+        logger.info(s"Testing with threshold: ${threshold} bytes")
+        val artifactStore = newArtifactStore()
 
-      val results = toolMessages.map { case (description, message) =>
-        testToolMessage(description, message, threshold, tokenCounter, artifactStore)
+        Result
+          .traverse(toolMessages) { case (description, message) =>
+            testToolMessage(description, message, threshold, tokenCounter, artifactStore)
+          }
+          .map(results => ThresholdTestResult(threshold, results, results.count(_.wasExternalized)))
       }
-
-      val successfulResults = results.collect { case Right(result) => result }
-      val artifactCount     = successfulResults.count(_.wasExternalized)
-      ThresholdTestResult(threshold, successfulResults, artifactCount)
-    }
-
-    Right(ExternalizationResults(allResults))
+      .map(ExternalizationResults(_))
   }
 
   private def createSyntheticToolMessages(): Seq[(String, ToolMessage)] = Seq(
@@ -115,7 +119,7 @@ object ToolExternalizationExample {
       "timestamp" -> Str("2024-01-01T00:00:00Z")
     )
 
-    ToolMessage(write(largeJson, indent = 2), "fetch_users_api")
+    ToolMessage(write(largeJson, indent = 2), ToolCallId("fetch_users_api"))
   }
 
   private def createLogOutput(): ToolMessage = {
@@ -128,7 +132,7 @@ object ToolExternalizationExample {
       }
       .mkString("\n")
 
-    ToolMessage(logLines, "system_monitoring")
+    ToolMessage(logLines, ToolCallId("system_monitoring"))
   }
 
   private def createErrorOutput(): ToolMessage = {
@@ -145,7 +149,7 @@ java.sql.SQLException: Connection to database 'production' failed after 30 secon
 	at java.base/java.lang.Thread.run(Thread.java:833)""" +
       (1 to 40).map(i => s"\n	at com.example.deep.nested.Frame$i.method$i(Frame$i.java:${100 + i})").mkString
 
-    ToolMessage(errorContent, "error_diagnostics")
+    ToolMessage(errorContent, ToolCallId("error_diagnostics"))
   }
 
   private def createBinaryOutput(): ToolMessage = {
@@ -154,7 +158,7 @@ java.sql.SQLException: Connection to database 'production' failed after 30 secon
     val base64Data =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" * 200
 
-    ToolMessage(base64Header + base64Data, "image_generation")
+    ToolMessage(base64Header + base64Data, ToolCallId("image_generation"))
   }
 
   private def createDatabaseOutput(): ToolMessage = {
@@ -164,7 +168,7 @@ java.sql.SQLException: Connection to database 'production' failed after 30 secon
 
     ToolMessage(
       s"Query executed successfully. Results:\nid|name|price|status|category|created\n$queryResult",
-      "database_query"
+      ToolCallId("database_query")
     )
   }
 
@@ -175,14 +179,14 @@ java.sql.SQLException: Connection to database 'production' failed after 30 secon
     tokenCounter: ConversationTokenCounter,
     artifactStore: ArtifactStore
   ): Result[MessageTestResult] = {
-    val originalSize   = ContentSize.fromString(toolMessage.content).bytes
+    val originalSize   = ContentSize.fromString(toolMessage.content).asBytes
     val originalTokens = tokenCounter.countMessage(toolMessage)
 
     logger.debug(s"Testing '$description': $originalSize bytes, $originalTokens tokens")
 
     ToolOutputCompressor.compressToolOutputs(Seq(toolMessage), artifactStore, threshold).map { compressed =>
       val processedMessage = compressed.head
-      val compressedSize   = ContentSize.fromString(processedMessage.content).bytes
+      val compressedSize   = ContentSize.fromString(processedMessage.content).asBytes
       val compressedTokens = tokenCounter.countMessage(processedMessage)
       val wasExternalized  = processedMessage.content.contains("EXTERNALIZED")
 

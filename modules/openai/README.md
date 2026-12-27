@@ -33,17 +33,16 @@ section's own `apiKey`, else the shared `llm4s.credentials.<id>.apiKey` this mod
 `reference.conf` binds to the variable above:
 
 ```hocon
+llm4s.defaultProvider = "openai-main"         # the default section
 llm4s.providers {
-  provider = "openai-main"         # the default section
-
   openai-main {
     provider = "openai"
-    model    = "gpt-4o-mini"
+    model    = "gpt-5.6-luna"
   }
 
   azure-main {
     provider   = "azure"
-    model      = "gpt-4o"
+    model      = "gpt-5.6-terra"
     endpoint   = ${?AZURE_API_BASE}
     apiVersion = ${?AZURE_API_VERSION}
   }
@@ -60,11 +59,12 @@ keep the `openai-java` SDK's own timeouts, which bound the whole call, retries i
 | Key | Environment variable |
 |---|---|
 | `llm4s.embeddings.openai.baseUrl` | `OPENAI_EMBEDDING_BASE_URL` |
-| `llm4s.embeddings.openai.model` | `OPENAI_EMBEDDING_MODEL` |
+| `llm4s.embeddings.openai.path` | `OPENAI_EMBEDDING_PATH` |
 
 The base URL defaults to `https://api.openai.com/v1`, the same root as the chat provider; requests go
 to `<baseUrl>/embeddings`, and a base URL without the `/v1` (a proxy root, say) gets
-`<baseUrl>/v1/embeddings`. The key is `llm4s.credentials.openai.apiKey` unless that block sets an
+`<baseUrl>/v1/embeddings`. Set `path` when a gateway serves embeddings elsewhere: requests then go to
+`<baseUrl><path>`. The key is `llm4s.credentials.openai.apiKey` unless that block sets an
 `apiKey` of its own; its `timeouts.request` defaults to 2 minutes. Select
 OpenAI with `llm4s.embeddings.model` (environment variable `EMBEDDING_MODEL`, in `provider/model`
 form, e.g. `openai/text-embedding-3-small`).
@@ -76,9 +76,10 @@ import org.llm4s.config.Llm4sConfig
 import org.llm4s.llmconnect.LLMConnect
 import org.llm4s.llmconnect.model._
 import org.llm4s.model.ModelRegistryService
+import org.llm4s.types.ProviderModelTypes.ProviderName
 
 val reply = for {
-  providerConfig  <- Llm4sConfig.provider("openai-main")
+  providerConfig  <- Llm4sConfig.provider(ProviderName("openai-main"))
   registryService <- Llm4sConfig.modelRegistryService()
   given ModelRegistryService = registryService
   client     <- LLMConnect.getClient(providerConfig)
@@ -91,8 +92,9 @@ val reply = for {
 - **Streaming and tool calling**, through the `openai-java` SDK.
 - **Structured output:** `ResponseFormat.Json` maps to the SDK's `json_object` response format and
   `ResponseFormat.JsonSchema` to `json_schema`.
-- **Reasoning:** `CompletionOptions.reasoning` is sent as `reasoning_effort` to a reasoning model
-  (`ReasoningEffort.None` sends nothing) and never to a model known not to reason. On Azure, a
+- **Reasoning:** `CompletionOptions.reasoning` is sent as `reasoning_effort` to a reasoning model, a level the
+  model lacks as the nearest it accepts, and `Thinking.Off` as the lowest it accepts (`none` where it can turn
+  thinking off); never to a model known not to reason. On Azure, a
   deployment name the model registry cannot resolve gets it whenever reasoning is asked for.
 - **OpenAI model rules:** the o-series and `max_completion_tokens` handling live in this module
   (`OpenAIModelRules`), not in core.

@@ -11,6 +11,40 @@ import upickle.default._
  */
 class WorkspaceAgentProtocolSpec extends AnyFlatSpec with Matchers {
 
+  // ============ The protocol version (#3063) ============
+
+  "GetWorkspaceInfoResponse" should "read a runner's answer from before the protocol version as version 0" in {
+    // an llm4s 1.0 runner's JSON, which has neither key
+    val old =
+      """{"$type":"org.llm4s.shared.GetWorkspaceInfoResponse","commandId":"i","root":"/workspace",""" +
+        """"defaultExclusions":[],"limits":{"maxFileSize":1,"maxDirectoryEntries":1,"maxSearchResults":1,""" +
+        """"maxOutputSize":1}}"""
+    val info = read[WorkspaceAgentResponse](old).asInstanceOf[GetWorkspaceInfoResponse]
+    info.protocolVersion shouldBe 0
+    info.runnerVersion shouldBe None
+  }
+
+  it should "carry the version and the runner's llm4s version both ways" in {
+    val info =
+      GetWorkspaceInfoResponse("i", "/w", Nil, WorkspaceLimits(1L, 1, 1, 1L), WorkspaceProtocol.Version, Some("1.1.0"))
+    val json = write[WorkspaceAgentResponse](info)
+    json should include(s""""protocolVersion":${WorkspaceProtocol.Version}""")
+    read[WorkspaceAgentResponse](json) shouldBe info
+  }
+
+  "WorkspaceProtocol.commandIdOf" should "find the command id of a message this side cannot parse" in {
+    WorkspaceProtocol.commandIdOf(
+      """{"$type":"org.llm4s.shared.CommandMessage","command":{"$type":"NewCommand","commandId":"c-1"}}"""
+    ) shouldBe Some("c-1")
+    WorkspaceProtocol.commandIdOf("""{"$type":"x.ResponseMessage","response":{"commandId":"r-1","new":1}}""") shouldBe
+      Some("r-1")
+    WorkspaceProtocol.commandIdOf("""{"$type":"x.NewCancel","commandId":"k-1"}""") shouldBe Some("k-1")
+    WorkspaceProtocol.commandIdOf("""{"command":{"commandId":""}}""") shouldBe None
+    WorkspaceProtocol.commandIdOf("""{"command":{"commandId":3}}""") shouldBe None
+    WorkspaceProtocol.commandIdOf("not json") shouldBe None
+    WorkspaceProtocol.commandIdOf("[1,2]") shouldBe None
+  }
+
   // ============ FileMetadata ============
 
   "FileMetadata" should "serialize to JSON" in {
@@ -250,6 +284,20 @@ class WorkspaceAgentProtocolSpec extends AnyFlatSpec with Matchers {
     parsed.exitCode shouldBe 0
     parsed.duration shouldBe 150.millis
     ujson.read(json)("durationMs").num shouldBe 150
+  }
+
+  it should "say whether the command ran out of memory, and read an older runner's response as not (#3379)" in {
+    val plain = ExecuteCommandResponse("exec-1", "", "", 0, isOutputTruncated = false, duration = 1.millis)
+    plain.outOfMemory shouldBe false
+    // not written when false: an older client reads the response unchanged
+    (write(plain) should not).include("outOfMemory")
+    val oom = plain.copy(exitCode = 137, outOfMemory = true)
+    read[ExecuteCommandResponse](write(oom)) shouldBe oom
+    // an older runner's response, without the key
+    val older = ujson.read(write(oom))
+    older.obj.remove("outOfMemory")
+    val read137 = read[ExecuteCommandResponse](older)
+    (read137.exitCode, read137.outOfMemory) shouldBe ((137, false))
   }
 
   "CommandCompletedMessage" should "carry its duration as durationMs, in milliseconds" in {

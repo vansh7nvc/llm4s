@@ -5,12 +5,12 @@
 # docs/reference/v1-scope.md, where it drifts". The code side is enforced by sbt: `stabilityTierCheck` needs
 # every top-level public type of a frozen module to carry @Stable or @Experimental, `frozenDependencyCheck`
 # keeps a frozen module off the heavy dependencies, and `publishedArtifactsCheck` needs every published
-# artifact to be *mentioned* in v1-scope.md and installation.md. None of them reads the tier a page states,
+# artifact to be *mentioned* in v1-scope.md and the module catalogue. None of them reads the tier a page states,
 # and the frozen set is written down in seven places, only some of which are derived from another. This check
 # compares them. It reads text only (no sbt, no compilation), so it runs in the `quick-checks` job first.
 #
 # The build's frozen set is the `mimaFrozen("llm4s-...")` call sites in build.sbt: the modules whose binary
-# compatibility MiMa will enforce once the 0.5.0 baseline is set. Everything else is compared with it:
+# compatibility MiMa checks against the 1.0.0 baseline. Everything else is compared with it:
 #
 #   1. build.sbt, against itself
 #        - a frozen module is a published project (not `publish / skip`);
@@ -32,7 +32,7 @@
 # (a renamed heading, a reworded sentence), update this script in the same change.
 #
 # Not checked, on purpose: the tier of a module from anywhere but the Package Map; module names that prose
-# merely mentions; which package a row covers (that is `stabilityTierCheck`'s job); installation.md.
+# merely mentions; which package a row covers (that is `stabilityTierCheck`'s job); the module catalogue.
 #
 # Opt out of a Package Map row by putting `tier-drift: ignore` on its line (an HTML comment is enough).
 #
@@ -205,7 +205,7 @@ if tier_line is not None:
 elif build:
     fatal.append(f"{BUILD}: `val stabilityTierModules = Seq(...)` not found")
 
-check_line = next((i for i, l in enumerate(build, 1) if re.match(r"^lazy val stabilityTierCheck\b", l)), None)
+check_line = next((i for i, l in enumerate(build, 1) if re.match(r"^(@transient )?lazy val stabilityTierCheck\b", l)), None)
 exceptions = set()
 if check_line is not None:
     j = check_line - 1

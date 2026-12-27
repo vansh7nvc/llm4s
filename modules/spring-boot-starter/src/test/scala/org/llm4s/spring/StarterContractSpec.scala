@@ -1,5 +1,6 @@
 package org.llm4s.spring
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.javaapi.{ JLlmClient, JLlmClientTestFactory }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
@@ -7,7 +8,7 @@ import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.springframework.beans.factory.support.AbstractBeanDefinition
-import org.springframework.boot.actuate.health.HealthIndicator
+import BootLine.HealthIndicator
 import org.springframework.boot.autoconfigure.AutoConfigurations
 import org.springframework.boot.context.annotation.ImportCandidates
 import org.springframework.boot.test.context.FilteredClassLoader
@@ -17,19 +18,29 @@ import org.springframework.context.annotation.{ Bean, Configuration }
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.jdk.CollectionConverters._
+import java.time.Instant
 
 object StarterContractSpec {
 
-  val closes = new AtomicInteger(0)
-
   def client(onClose: () => Unit = () => ()): LLMClient = new LLMClient {
     override def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
-      Right(Completion("id", 0L, "mock", "m", AssistantMessage("mock")))
-    override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit): Result[Completion] =
+      Right(Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage("mock")))
+    override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit): Result[Completion] =
       complete(c, o)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
-    override def close(): Unit               = onClose()
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
+    override def close(): Unit          = onClose()
+  }
+
+  /** Closes of [[CloseCountingBeans]]' client only: SpringProvidersSpec also uses [[UserBeans]], and may run alongside. */
+  val lifecycleCloses = new AtomicInteger(0)
+
+  /** One client bean whose close only the lifecycle test counts. */
+  @Configuration
+  class CloseCountingBeans {
+    @Bean def countedClient(): JLlmClient = JLlmClientTestFactory.create(client { () =>
+      lifecycleCloses.incrementAndGet(); ()
+    })
   }
 
   /**
@@ -38,11 +49,9 @@ object StarterContractSpec {
    */
   @Configuration
   class UserBeans {
-    @Bean def myOwnClient(): JLlmClient = JLlmClientTestFactory.create(client { () =>
-      closes.incrementAndGet(); ()
-    })
-    @Bean def myOwnTemplate(c: JLlmClient): LLM4STemplate       = StarterTestSupport.template(c)
-    @Bean def myOwnIndicator(c: JLlmClient): LlmHealthIndicator = StarterTestSupport.indicator(c)
+    @Bean def myOwnClient(): JLlmClient                   = JLlmClientTestFactory.create(client())
+    @Bean def myOwnTemplate(c: JLlmClient): LLM4STemplate = StarterTestSupport.template(c)
+    @Bean def myOwnIndicator(c: JLlmClient): LlmIndicator = StarterTestSupport.indicator(c)
   }
 }
 
@@ -52,7 +61,7 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
   private val secret = "sk-SUPER-SECRET-KEY-1234567890"
 
   private val runner = new ApplicationContextRunner()
-    .withConfiguration(AutoConfigurations.of(classOf[Llm4sAutoConfiguration], classOf[LlmActuatorAutoConfiguration]))
+    .withConfiguration(AutoConfigurations.of(classOf[Llm4sAutoConfiguration], classOf[ActuatorAutoConfiguration]))
 
   private def failureText(ctx: AssertableApplicationContext): String = {
     ctx.getStartupFailure should not be null
@@ -79,7 +88,7 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
         ctx.getStartupFailure shouldBe null
         ctx.getBean(classOf[JLlmClient]) should not be null
         ctx.getBean(classOf[LLM4STemplate]) should not be null
-        ctx.getBean(classOf[LlmHealthIndicator]) should not be null
+        ctx.getBean(classOf[LlmIndicator]) should not be null
         val p = ctx.getBean(classOf[Llm4sProperties])
         p.apiKey shouldBe secret
         p.baseUrl shouldBe "https://example.invalid/v1"
@@ -106,7 +115,7 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
         ctx.getStartupFailure shouldBe null
         ctx.getBeansOfType(classOf[JLlmClient]).keySet.asScala shouldBe Set("myOwnClient")
         ctx.getBeansOfType(classOf[LLM4STemplate]).keySet.asScala shouldBe Set("myOwnTemplate")
-        ctx.getBeansOfType(classOf[LlmHealthIndicator]).keySet.asScala shouldBe Set("myOwnIndicator")
+        ctx.getBeansOfType(classOf[LlmIndicator]).keySet.asScala shouldBe Set("myOwnIndicator")
       }
   }
 
@@ -115,7 +124,7 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
       ctx.getStartupFailure shouldBe null
       ctx.getBeansOfType(classOf[JLlmClient]).size shouldBe 0
       ctx.getBeansOfType(classOf[LLM4STemplate]).size shouldBe 0
-      ctx.getBeansOfType(classOf[LlmHealthIndicator]).size shouldBe 0
+      ctx.getBeansOfType(classOf[LlmIndicator]).size shouldBe 0
     }
   }
 
@@ -141,29 +150,63 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
       .run { ctx =>
         ctx.getStartupFailure shouldBe null
         ctx.getBeansOfType(classOf[LLM4STemplate]).size shouldBe 1
-        ctx.getBeansOfType(classOf[LlmHealthIndicator]).size shouldBe 0
+        ctx.getBeansOfType(classOf[LlmIndicator]).size shouldBe 0
       }
   }
 
-  it should "list both auto-configurations in AutoConfiguration.imports, all loadable" in {
+  it should "list every auto-configuration in AutoConfiguration.imports, all loadable" in {
     val names =
       ImportCandidates.load(classOf[org.springframework.boot.autoconfigure.AutoConfiguration], getClass.getClassLoader)
+    // By name: each health configuration's indicator extends the HealthIndicator of one Spring Boot line only.
     names.getCandidates.asScala.filter(_.startsWith("org.llm4s.")).toSet shouldBe Set(
-      classOf[Llm4sAutoConfiguration].getName,
-      classOf[LlmActuatorAutoConfiguration].getName
+      "org.llm4s.spring.Llm4sAutoConfiguration",
+      "org.llm4s.spring.Llm4sAiServicesAutoConfiguration",
+      "org.llm4s.spring.LlmActuatorAutoConfiguration",
+      "org.llm4s.spring.LlmBoot4ActuatorAutoConfiguration",
+      "org.llm4s.spring.LlmMetricsAutoConfiguration",
+      "org.llm4s.spring.Llm4sReactiveAutoConfiguration",
+      "org.llm4s.spring.Llm4sSseAutoConfiguration"
     )
   }
 
-  "LlmActuatorAutoConfiguration" should "be ordered after Llm4sAutoConfiguration, so the client bean is already defined" in {
+  it should s"register one health indicator, its Spring Boot ${BootLine.Major} one, with both health configurations listed" in {
+    // An application gets every configuration in AutoConfiguration.imports: the other line's must stand aside.
+    new ApplicationContextRunner()
+      .withConfiguration(
+        AutoConfigurations.of(
+          classOf[Llm4sAutoConfiguration],
+          classOf[LlmActuatorAutoConfiguration],
+          classOf[LlmBoot4ActuatorAutoConfiguration]
+        )
+      )
+      .withPropertyValues("llm4s.provider=ollama", "llm4s.model=llama3")
+      .run { ctx =>
+        ctx.getStartupFailure shouldBe null
+        ctx.getBeansOfType(classOf[HealthIndicator]).keySet.asScala shouldBe Set("llmHealthIndicator")
+        ctx.getBean("llmHealthIndicator") shouldBe a[LlmIndicator]
+      }
+  }
+
+  "LlmMetricsAutoConfiguration" should "be ordered after Boot's MeterRegistry configurations and before the client" in {
+    // @ConditionalOnBean(MeterRegistry) is only reliable once Boot's metrics auto-configurations have run, and
+    // the collector bean must be defined before Llm4sAutoConfiguration's client asks for it.
+    val meta = classOf[LlmMetricsAutoConfiguration].getAnnotation(
+      classOf[org.springframework.boot.autoconfigure.AutoConfiguration]
+    )
+    meta.before().toSeq should contain(classOf[Llm4sAutoConfiguration])
+    (meta.afterName().toSeq should contain).allElementsOf(BootLine.meterRegistryAutoConfigurations.map(_.getName))
+  }
+
+  s"The Spring Boot ${BootLine.Major} health configuration" should "be ordered after Llm4sAutoConfiguration, so the client bean is already defined" in {
     // The alphabetical default order already happens to put Llm4s first, so only the declared
     // ordering protects @ConditionalOnBean(JLlmClient) if either class is ever renamed.
-    val meta = classOf[LlmActuatorAutoConfiguration].getAnnotation(
+    val meta = classOf[ActuatorAutoConfiguration].getAnnotation(
       classOf[org.springframework.boot.autoconfigure.AutoConfiguration]
     )
     meta.after().toSeq should contain(classOf[Llm4sAutoConfiguration])
   }
 
-  "configuration metadata" should "document exactly the bound properties plus llm4s.enabled, with defaults that match" in {
+  "configuration metadata" should "document exactly the bound properties, llm4s.enabled and the keys read from the environment" in {
     // The Scala sources get no annotation-processor-generated metadata, so IDE completion depends
     // on this hand-written file staying in sync with Llm4sProperties.
     val stream = getClass.getClassLoader.getResourceAsStream("META-INF/additional-spring-configuration-metadata.json")
@@ -185,7 +228,27 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
         }
     val bound = leaves(classOf[Llm4sProperties], "llm4s")
 
-    documented.keySet shouldBe bound + "llm4s.enabled"
+    // Read from the Spring Environment by SpringProviderSource rather than bound to Llm4sProperties (#1467).
+    val environmentRead = Set(
+      SpringProviderSource.ProvidersPrefix,
+      SpringProviderSource.DefaultProviderKey,
+      SpringProviderSource.CredentialsPrefix,
+      // the embedding client's and the tracer's, read the same way (#2279)
+      SpringProviderSource.EmbeddingsPrefix,
+      s"${SpringProviderSource.EmbeddingsPrefix}.model",
+      SpringProviderSource.TracingPrefix,
+      s"${SpringProviderSource.TracingPrefix}.mode"
+    ) ++ Set(
+      "llm4s.http.proxy.url",
+      "llm4s.http.proxy.username",
+      "llm4s.http.proxy.password",
+      "llm4s.http.proxy.non-proxy-hosts",
+      "llm4s.http.tls.trust-store",
+      "llm4s.http.tls.trust-store-password",
+      "llm4s.http.tls.key-store",
+      "llm4s.http.tls.key-store-password"
+    )
+    documented.keySet shouldBe bound + "llm4s.enabled" ++ environmentRead
     documented.values.foreach(p => p("description").str should not be empty)
 
     val defaults = new Llm4sProperties
@@ -249,7 +312,7 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
       .run { ctx =>
         (ctx.getBean(classOf[Llm4sProperties]).toString should not).include(secret)
         (ctx.getBean(classOf[JLlmClient]).toString should not).include(secret)
-        val details = ctx.getBean(classOf[LlmHealthIndicator]).health().getDetails.asScala.values.map(_.toString)
+        val details = ctx.getBean(classOf[LlmIndicator]).health().getDetails.asScala.values.map(_.toString)
         details.exists(_.contains(secret)) shouldBe false
       }
     val p = new Llm4sProperties
@@ -260,9 +323,11 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
   // ---- lifecycle --------------------------------------------------------------------------
 
   "context shutdown" should "close the JLlmClient bean exactly once" in {
-    closes.set(0)
-    runner.withUserConfiguration(classOf[UserBeans]).run(ctx => ctx.getBean(classOf[JLlmClient]) should not be null)
-    closes.get shouldBe 1
+    lifecycleCloses.set(0)
+    runner
+      .withUserConfiguration(classOf[CloseCountingBeans])
+      .run(ctx => ctx.getBean(classOf[JLlmClient]) should not be null)
+    lifecycleCloses.get shouldBe 1
   }
 
   it should "have a destroy method for the auto-configured client bean (Spring infers close())" in {
@@ -281,12 +346,12 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
       override def complete(c: Conversation, o: CompletionOptions): Result[Completion] = {
         calls.incrementAndGet()
         val text = c.messages.last.content
-        Right(Completion("id", 0L, text, "m", AssistantMessage(text)))
+        Right(Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage(text)))
       }
-      override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit): Result[Completion] =
+      override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit): Result[Completion] =
         complete(c, o)
-      override def getContextWindow(): Int     = 4096
-      override def getReserveCompletion(): Int = 512
+      override def contextWindow: Int     = 4096
+      override def reserveCompletion: Int = 512
     }
     val template = StarterTestSupport.template(JLlmClientTestFactory.create(echo))
     val threads  = 16
@@ -314,12 +379,12 @@ class StarterContractSpec extends AnyFlatSpec with Matchers {
     val capturing = new LLMClient {
       override def complete(c: Conversation, o: CompletionOptions): Result[Completion] = {
         seenConv.set(c); seenOptions.set(o)
-        Right(Completion("id", 0L, "r", "m", AssistantMessage("r")))
+        Right(Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage("r")))
       }
-      override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit): Result[Completion] =
+      override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit): Result[Completion] =
         complete(c, o)
-      override def getContextWindow(): Int     = 4096
-      override def getReserveCompletion(): Int = 512
+      override def contextWindow: Int     = 4096
+      override def reserveCompletion: Int = 512
     }
     val template = StarterTestSupport.template(JLlmClientTestFactory.create(capturing))
     val conv     = Conversation(Seq(UserMessage("hi")))

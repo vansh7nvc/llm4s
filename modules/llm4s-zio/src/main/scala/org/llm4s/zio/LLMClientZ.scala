@@ -4,6 +4,9 @@ import java.util.concurrent.CountDownLatch
 
 import org.llm4s.agent.{ Agent, AgentBuilder }
 import org.llm4s.config.Llm4sConfig
+import org.llm4s.llmconnect.config.ProviderConfig
+import org.llm4s.types.ProviderModelTypes.ProviderName
+import org.llm4s.types.Result
 import org.llm4s.error.{ CancelledError, LLMError }
 import org.llm4s.llmconnect.{ LLMClient, LLMConnect }
 import org.llm4s.llmconnect.model.{ Completion, CompletionOptions, Conversation, StreamedChunk }
@@ -11,7 +14,7 @@ import zio.{ IO, Queue, Unsafe, ZIO, ZLayer }
 import zio.stream.{ Take, ZStream }
 
 /**
- * ZIO wrapper for [[LLMClient]].
+ * ZIO wrapper for [[org.llm4s.llmconnect.LLMClient LLMClient]].
  *
  * Blocking LLM calls are shifted to ZIO's blocking thread pool via
  * `ZIO.attemptBlockingInterrupt`, keeping the fiber executor free. Interrupting the fiber (or a
@@ -27,7 +30,7 @@ trait LLMClientZ {
   ): ZIO[Any, LLMError, Completion]
 
   /**
-   * Streams chunks incrementally as a [[ZStream]].
+   * Streams chunks incrementally as a `ZStream`.
    *
    * The underlying blocking call runs on an interruptible blocking thread and pushes each chunk
    * into a bounded queue (backpressure: the provider thread blocks while the consumer lags).
@@ -50,28 +53,36 @@ trait LLMClientZ {
 
 object LLMClientZ {
 
-  /** Wraps an already-constructed [[LLMClient]]. Does not manage its lifecycle. */
+  /** Wraps an already-constructed [[org.llm4s.llmconnect.LLMClient LLMClient]]. Does not manage its lifecycle. */
   def apply(underlying: LLMClient): LLMClientZ = new Impl(underlying)
 
   /**
-   * Capacity of the bounded buffer between the provider thread and the consumer. Kept small because
-   * each slot holds a full chunk's content; AgentZ's StreamBufferSize is larger because its events
-   * are lightweight metadata, not provider payloads.
+   * Capacity of the bounded buffer between the provider thread and the consumer. This buffer
+   * applies backpressure - a slow consumer stalls the producer, it never drops a chunk - so a
+   * small size costs nothing.
    */
   private val StreamBufferSize = 64
 
   /**
-   * ZLayer that acquires an [[LLMClient]] from the environment (via [[Llm4sConfig]])
+   * ZLayer that acquires an [[org.llm4s.llmconnect.LLMClient LLMClient]] from the environment (via [[org.llm4s.config.Llm4sConfig Llm4sConfig]])
    * on the blocking thread pool and finalises it on scope exit.
    */
-  val layer: ZLayer[Any, LLMError, LLMClientZ] =
+  val layer: ZLayer[Any, LLMError, LLMClientZ] = layerOf(Llm4sConfig.defaultProvider())
+
+  /**
+   * As [[layer]], for the provider section `llm4s.providers.<provider>` rather than the default (#3159), so an
+   * application holds a client per configured provider: `LLMClientZ.layerFor(ProviderName("anthropic-main"))`.
+   */
+  def layerFor(provider: ProviderName): ZLayer[Any, LLMError, LLMClientZ] = layerOf(Llm4sConfig.provider(provider))
+
+  private def layerOf(config: => Result[ProviderConfig]): ZLayer[Any, LLMError, LLMClientZ] =
     ZLayer.scoped {
       val acquireClient: ZIO[Any, LLMError, LLMClient] =
         ZIO.blocking {
           ZIO.fromEither {
             for {
               registry <- Llm4sConfig.modelRegistryService()
-              config   <- Llm4sConfig.defaultProvider()
+              config   <- config
               client   <- LLMConnect.getClient(config)(using registry)
             } yield client
           }
@@ -108,19 +119,19 @@ object LLMClientZ {
             .attemptBlockingInterrupt {
               underlying.streamComplete(
                 conversation,
-                options,
-                chunk =>
-                  Unsafe.unsafe { implicit u =>
-                    // Not `rt.unsafe.run`: if this thread is interrupted while the offer is parked
-                    // on a full queue, `run` throws and leaves the offer fiber suspended forever.
-                    val offer = rt.unsafe.fork(queue.offer(Take.single(chunk)).unit)
-                    val done  = new CountDownLatch(1)
-                    offer.unsafe.addObserver(_ => done.countDown())
-                    CancelledError.catchInterrupt(done.await()).left.foreach { e =>
-                      rt.unsafe.fork(offer.interrupt)
-                      throw e
-                    }
+                options
+              )(chunk =>
+                Unsafe.unsafe { implicit u =>
+                  // Not `rt.unsafe.run`: if this thread is interrupted while the offer is parked
+                  // on a full queue, `run` throws and leaves the offer fiber suspended forever.
+                  val offer = rt.unsafe.fork(queue.offer(Take.single(chunk)).unit)
+                  val done  = new CountDownLatch(1)
+                  offer.unsafe.addObserver(_ => done.countDown())
+                  CancelledError.catchInterrupt(done.await()).left.foreach { e =>
+                    rt.unsafe.fork(offer.interrupt)
+                    throw e
                   }
+                }
               )
             }
             .foldZIO(

@@ -1,8 +1,11 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import com.sun.net.httpserver.HttpExchange
 import org.llm4s.error.{ AuthenticationError, ServiceError }
-import org.llm4s.llmconnect.{ ProviderExchange, ProviderExchangeLogging, ProviderExchangeSink }
+import org.llm4s.llmconnect.{ LlmClientOptions, ProviderExchange, ProviderExchangeLogging, ProviderExchangeSink }
 import org.llm4s.llmconnect.config.OpenAICompatibleConfig
 import org.llm4s.llmconnect.model._
 import org.llm4s.model.ModelRegistryService
@@ -16,6 +19,7 @@ import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
+import java.time.Instant
 
 /**
  * The shared `OpenAICompatibleClient`, driven through the generic `openai-compatible`
@@ -28,10 +32,15 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
   private given ModelRegistryService = org.llm4s.model.ModelRegistryTestSupport.defaultService()
 
   private def config(baseUrl: String, apiKey: Option[String] = None, headers: Map[String, String] = Map.empty) =
-    OpenAICompatibleConfig(model = "local-model", baseUrl = baseUrl, apiKey = apiKey, headers = headers)
+    OpenAICompatibleConfig(
+      model = ModelName("local-model"),
+      baseUrl = BaseUrl(baseUrl),
+      apiKey = apiKey.map(Secret(_)),
+      headers = headers
+    )
 
   private def client(cfg: OpenAICompatibleConfig, logging: ProviderExchangeLogging = ProviderExchangeLogging.Disabled) =
-    OpenAICompatibleClient(cfg, exchangeLogging = logging).value
+    OpenAICompatibleClient(cfg, LlmClientOptions(exchangeLogging = logging)).value
 
   private def conversation = Conversation(Seq(UserMessage("hello")))
 
@@ -42,7 +51,7 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
     val recorded = ListBuffer.empty[ProviderExchange]
     val sink = new ProviderExchangeSink:
       override def record(exchange: ProviderExchange): Unit = recorded += exchange
-    (recorded, ProviderExchangeLogging.enabled(sink))
+    (recorded, ProviderExchangeLogging.Enabled(sink))
   }
 
   /** A port nothing listens on, so a request to it fails in transport. */
@@ -103,15 +112,15 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
       sendSseResponse(exchange, openAISseBody(Seq("Hello", " local"), "local-model"))
     } { baseUrl =>
       val chunks = ListBuffer.empty[StreamedChunk]
-      val result = client(config(baseUrl)).streamComplete(conversation, CompletionOptions(), chunks += _)
+      val result = client(config(baseUrl)).streamComplete(conversation, CompletionOptions())(chunks += _)
       result.value.content shouldBe "Hello local"
-      result.value.model shouldBe "local-model"
-      chunks.flatMap(_.content).mkString shouldBe "Hello local"
+      result.value.model shouldBe ModelName("local-model")
+      chunks.flatMap(_.contentDelta).mkString shouldBe "Hello local"
     }
 
   it should "report the configured context window and reserve" in {
-    val c = client(OpenAICompatibleConfig("m", "http://localhost:1/v1", None, 32768, 4096))
-    (c.getContextWindow(), c.getReserveCompletion()) shouldBe (32768, 4096)
+    val c = client(OpenAICompatibleConfig(ModelName("m"), BaseUrl("http://localhost:1/v1"), None, 32768, 4096))
+    (c.contextWindow, c.reserveCompletion) shouldBe (32768, 4096)
   }
 
   // ==========================================================================
@@ -128,8 +137,8 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
         Seq(
           SystemMessage("sys"),
           UserMessage("hi"),
-          AssistantMessage(None, List(ToolCall("c1", "f", ujson.Obj("a" -> 1)))),
-          ToolMessage("out", "c1")
+          AssistantMessage(None, List(ToolCall(ToolCallId("c1"), "f", ujson.Obj("a" -> 1)))),
+          ToolMessage("out", ToolCallId("c1"))
         )
       ),
       CompletionOptions(maxTokens = Some(10)).withReasoning(ReasoningEffort.High)
@@ -148,7 +157,7 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
       OpenAICompatibleClient.settings(config("http://localhost:1/v1")),
       OpenAICompatibleDialect.Standard
     )
-    val completion = c.parseCompletion(
+    val completion = c.parsedCompletion(
       ujson.read(
         """{"id":"x","created":1,"model":"m","choices":[{"message":{"content":"a","reasoning_content":"r","thinking":"t"}}]}"""
       )
@@ -164,30 +173,43 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
       OpenAICompatibleClient.settings(config("http://localhost:1/v1")),
       OpenAICompatibleDialect.Standard
     )
-    val completion = c.parseCompletion(
+    val completion = c.parsedCompletion(
       ujson.read(
         """{"choices":[{"message":{"content":null}}],"usage":[{"prompt_tokens":3,"completion_tokens":4}]}"""
       )
     )
     completion.id shouldBe ""
-    completion.created shouldBe 0L
-    completion.model shouldBe "local-model"
+    completion.created shouldBe Instant.EPOCH
+    completion.model shouldBe ModelName("local-model")
     completion.content shouldBe ""
-    completion.message.contentOpt shouldBe None
+    completion.message.text shouldBe None
     completion.usage shouldBe Some(TokenUsage(3, 4, 7))
   }
 
-  it should "parse tool calls leniently" in {
-    OpenAICompatibleDialect.lenientToolCalls(
-      ujson.read(
-        """[{"id":"a","function":{"name":"f","arguments":"{\"x\":1}"}},{"function":{"arguments":"{bad"}},{}]"""
-      )
-    ) shouldBe Seq(
-      ToolCall("a", "f", ujson.Obj("x" -> 1)),
-      ToolCall("", "", ujson.Obj()),
-      ToolCall("", "", ujson.Obj())
+  it should "read created as an Instant from the wire's epoch seconds, and an out-of-range one as the epoch" in {
+    val c = new OpenAICompatibleClient(
+      OpenAICompatibleClient.settings(config("http://localhost:1/v1")),
+      OpenAICompatibleDialect.Standard
     )
-    OpenAICompatibleDialect.lenientToolCalls(ujson.Null) shouldBe empty
+    def created(value: String): Instant =
+      c.parsedCompletion(ujson.read(s"""{"created":$value,"choices":[{"message":{"content":"a"}}]}""")).created
+
+    created("1677652288") shouldBe Instant.parse("2023-03-01T06:31:28Z")
+    created("1e300") shouldBe Instant.EPOCH
+  }
+
+  it should "parse tool calls leniently about their shape, and strictly about their arguments" in {
+    OpenAICompatibleDialect.lenientToolCalls(
+      ujson.read("""[{"id":"a","function":{"name":"f","arguments":"{\"x\":1}"}},{"function":{}},{}]""")
+    ) shouldBe Right(
+      Seq(
+        ToolCall(ToolCallId("a"), "f", ujson.Obj("x" -> 1)),
+        ToolCall(ToolCallId(""), "", ujson.Obj()),
+        ToolCall(ToolCallId(""), "", ujson.Obj())
+      )
+    )
+    OpenAICompatibleDialect.lenientToolCalls(ujson.read("""[{"function":{"arguments":"{bad"}}]""")).isLeft shouldBe true
+    OpenAICompatibleDialect.lenientToolCalls(ujson.Null) shouldBe Right(Seq.empty)
   }
 
   it should "skip a streamed event with no choices" in {
@@ -211,7 +233,7 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
       ]
     }
     recorded should have size 1
-    recorded.head.provider shouldBe "openai-compatible"
+    recorded.head.provider.asString shouldBe "openai-compatible"
     recorded.head.responseBody shouldBe Some("""{"error":"nope"}""")
   }
 
@@ -229,7 +251,7 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
     val c                   = client(config(deadBaseUrl), logging)
 
     c.complete(conversation, CompletionOptions()).isLeft shouldBe true
-    c.streamComplete(conversation, CompletionOptions(), _ => ()).isLeft shouldBe true
+    c.streamComplete(conversation, CompletionOptions())(_ => ()).isLeft shouldBe true
 
     recorded should have size 2
     recorded.foreach(_.requestBody should include("hello"))
@@ -239,7 +261,7 @@ class OpenAICompatibleClientSpec extends AnyFlatSpec with Matchers with EitherVa
   it should "record a streaming error status with its body" in {
     val (recorded, logging) = recordingSink()
     withServer("/chat/completions")(exchange => sendJsonResponse(exchange, 503, """{"error":"busy"}""")) { baseUrl =>
-      val result = client(config(baseUrl), logging).streamComplete(conversation, CompletionOptions(), _ => ())
+      val result = client(config(baseUrl), logging).streamComplete(conversation, CompletionOptions())(_ => ())
       result.left.value shouldBe a[ServiceError]
     }
     recorded should have size 1

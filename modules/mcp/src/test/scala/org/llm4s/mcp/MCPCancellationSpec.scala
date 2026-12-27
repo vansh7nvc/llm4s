@@ -1,6 +1,6 @@
 package org.llm4s.mcp
 
-import org.llm4s.error.{ CancelledError, LLMError }
+import org.llm4s.error.CancelledError
 import org.llm4s.testkit.{ LocalProviderTestServer, ProviderModuleChecks }
 import org.llm4s.toolapi._
 import org.scalatest.BeforeAndAfterAll
@@ -19,8 +19,6 @@ import scala.concurrent.duration._
  */
 class MCPCancellationSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
 
-  private val isWindows = System.getProperty("os.name").toLowerCase.contains("win")
-
   private val request = JsonRpcRequest(jsonrpc = "2.0", id = "1", method = "tools/list", params = None)
 
   // A real MCP server with one tool that never returns, for the end-to-end case.
@@ -31,13 +29,13 @@ class MCPCancellationSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
 
   override def beforeAll(): Unit = {
     val noArgs = Schema.`object`[Map[String, Any]]("No parameters")
-    val hang = ToolBuilder[Map[String, Any], String]("hang", "Never returns until released", noArgs)
+    val hang = ToolBuilder[String]("hang", "Never returns until released", noArgs)
       .withHandler { _ =>
         hangStarted.countDown()
         release.await(60, TimeUnit.SECONDS): Unit
         Right("late")
       }
-      .buildSafe()
+      .build()
       .fold(e => fail(e.formatted), identity)
     server = new MCPServer(MCPServerOptions(0, "/mcp", "CancellationServer", "1.0.0"), Seq(hang))
     server.start().fold(e => throw e, _ => ())
@@ -98,15 +96,21 @@ class MCPCancellationSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
 
   // ---- the stdio transport
 
-  "StdioTransportImpl" should "return CancelledError and stop the server it started when interrupted during startup" in {
-    assume(!isWindows, "needs a POSIX shell")
+  "StdioTransportImpl" should "return CancelledError and stop the server it started when interrupted awaiting initialize" in {
     val pidFile = Files.createTempFile("llm4s-mcp-", ".pid")
-    // A server that starts and says nothing: the transport is still waiting for it to be ready.
+    val gotFile = Files.createTempFile("llm4s-mcp-", ".got")
+    // A server that reads `initialize` and never answers it: a server that may be half way through the handshake is
+    // not kept for the next attempt (#3077).
     val transport =
-      new StdioTransportImpl(Seq("sh", "-c", "echo $$ > '" + pidFile + "'; exec sleep 30", "sh"), "silent")
-    ProviderModuleChecks.assertCallCancelsOnceReady("stdio sendRequest during startup")(
-      transport.sendRequest(request)
-    )(awaitContent(pidFile, "recorded its process id"))
+      new StdioTransportImpl(
+        StdioTestServers.command("--pidfile=" + pidFile, "--gotfile=" + gotFile, "--hang"),
+        "silent"
+      )
+    val initialize = request.copy(method = "initialize")
+    ProviderModuleChecks.assertCallCancelsOnceReady("stdio sendRequest awaiting initialize")(
+      transport.sendRequest(initialize)
+    )(awaitContent(gotFile, "read the request"))
+    Files.deleteIfExists(gotFile): Unit
     val stopped = programStopped(pidFile)
     transport.close()
     Files.deleteIfExists(pidFile): Unit
@@ -114,14 +118,14 @@ class MCPCancellationSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
   }
 
   it should "return CancelledError and keep no request pending when interrupted while awaiting a response" in {
-    assume(!isWindows, "needs a POSIX shell")
     val pidFile = Files.createTempFile("llm4s-mcp-", ".pid")
     val gotFile = Files.createTempFile("llm4s-mcp-", ".got")
     // A server that is ready (it prints a line) and reads a request, but never answers it: once it has
     // read the request, the transport is known to be waiting for the response.
-    val script =
-      "echo $$ > '" + pidFile + "'; echo ready; read line; echo got > '" + gotFile + "'; exec sleep 30"
-    val transport = new StdioTransportImpl(Seq("sh", "-c", script, "sh"), "mute")
+    val transport = new StdioTransportImpl(
+      StdioTestServers.command("--pidfile=" + pidFile, "--hello", "--gotfile=" + gotFile, "--hang"),
+      "mute"
+    )
     ProviderModuleChecks.assertCallCancelsOnceReady("stdio sendRequest awaiting a response")(
       transport.sendRequest(request)
     )(awaitContent(gotFile, "read the request"))
@@ -175,6 +179,6 @@ class MCPCancellationSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
   }
 
   "the cancellation the MCP layers return" should "be a CancelledError, which no retry layer retries" in {
-    LLMError.isRecoverable(CancelledError("mcp.http")) shouldBe false
+    CancelledError("mcp.http").isRetryable shouldBe false
   }
 }

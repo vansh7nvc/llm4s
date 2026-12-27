@@ -26,6 +26,10 @@ import java.io.File
  *
  *   # Use your own directory (supports .txt/.md/.pdf/.docx via RAG.ingest)
  *   sbt "samples/runMain org.llm4s.samples.rag.modular.ModularRAGExample ./docs \"What does this system do?\""
+ *
+ * @needs provider a configured provider and an embedding model (`EMBEDDING_MODEL`)
+ *
+ * @run sbt "samples/runMain org.llm4s.samples.rag.modular.ModularRAGExample [docs-dir] [question]"
  */
 object ModularRAGExample extends App {
   private val logger        = LoggerFactory.getLogger(getClass)
@@ -108,11 +112,11 @@ object ModularRAGExample extends App {
 
       for {
         providerTuple <- Llm4sConfig.embeddings()
-        (providerName, embeddingCfg) = providerTuple
+        embeddingCfg = providerTuple
         rag <- {
           val base = RAG
             .builder()
-            .withEmbeddings(providerName, embeddingCfg.model)
+            .withEmbeddings(embeddingCfg.providerId.asString, embeddingCfg.model.asString)
             .withChunking(ChunkerFactory.Strategy.Sentence, 800, 150)
             .withTopK(defaultTopK)
             .inMemory
@@ -133,7 +137,7 @@ object ModularRAGExample extends App {
     }
 
   private def loadOptionalLlmClient()(using ModelRegistryService): Option[LLMClient] =
-    Llm4sConfig.defaultProvider().flatMap(LLMConnect.getClient) match {
+    Llm4sConfig.defaultProvider().flatMap(LLMConnect.getClient(_)) match {
       case Right(client) =>
         logger.info("LLM provider detected; generation module will run.")
         Some(client)

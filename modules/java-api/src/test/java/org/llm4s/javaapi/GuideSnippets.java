@@ -5,23 +5,42 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Flow;
 
+import org.llm4s.javaapi.CompletionStream;
 import org.llm4s.javaapi.ConversationBuilder;
+import org.llm4s.javaapi.FakeLlmClient;
 import org.llm4s.javaapi.JCompletion;
 import org.llm4s.javaapi.JCompletionOptions;
+import org.llm4s.javaapi.JContextWindow;
 import org.llm4s.javaapi.JEmbeddingClient;
 import org.llm4s.javaapi.JEmbeddingPurpose;
 import org.llm4s.javaapi.JEmbeddings;
+import org.llm4s.javaapi.JGuardrails;
 import org.llm4s.javaapi.JLlmClient;
 import org.llm4s.javaapi.JReasoningEffort;
+import org.llm4s.javaapi.JTool;
+import org.llm4s.javaapi.JToolArgs;
 import org.llm4s.javaapi.JToolCall;
 import org.llm4s.javaapi.Llm4s;
+import org.llm4s.javaapi.LlmErrorKind;
 import org.llm4s.javaapi.LlmException;
 import org.llm4s.javaapi.LlmResult;
+import org.llm4s.javaapi.Param;
+import org.llm4s.javaapi.Tool;
 import org.llm4s.llmconnect.config.AnthropicConfig;
 import org.llm4s.llmconnect.config.OllamaConfig;
 import org.llm4s.llmconnect.config.OpenAIConfig;
 import org.llm4s.llmconnect.model.Conversation;
+import org.llm4s.metrics.MetricsCollector;
+import org.llm4s.security.Secret;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The fragments of {@code docs/guide/java.md}, compiled, and run by {@code JavaGuideSpec} against a client the
@@ -33,13 +52,53 @@ final class GuideSnippets {
 
     private GuideSnippets() {}
 
-    /** The "Configure in code" block: a client from a provider config, with no application.conf. */
+    /** The first "Configure in code" block: clients from the builders, with no application.conf (#1489). */
+    static List<LlmResult<JLlmClient>> builders(String apiKey) {
+        LlmResult<JLlmClient> openai = Llm4s.openAi()
+            .apiKey(apiKey)
+            .model("gpt-5.6-luna")
+            .build();
+        LlmResult<JLlmClient> local = Llm4s.ollama()
+            .model("llama3.2")
+            .build();
+        LlmResult<JLlmClient> gateway = Llm4s.openAiCompatible()
+            .baseUrl("http://localhost:8000/v1")
+            .model("qwen2.5-coder")
+            .header("X-Team-Id", "platform")
+            .build();
+
+        return Arrays.asList(openai, local, gateway);
+    }
+
+    /** The second "Configure in code" block: a client from a provider config, with no application.conf. */
     static List<LlmResult<JLlmClient>> inCode(String apiKey) {
-        LlmResult<JLlmClient> openai = Llm4s.createClient(OpenAIConfig.apply(apiKey, "gpt-4o-mini"));
-        LlmResult<JLlmClient> anthropic = Llm4s.createClient(AnthropicConfig.apply(apiKey, "claude-sonnet-4-20250514"));
+        LlmResult<JLlmClient> openai = Llm4s.createClient(OpenAIConfig.apply(Secret.apply(apiKey), "gpt-5.6-luna"));
+        LlmResult<JLlmClient> anthropic = Llm4s.createClient(AnthropicConfig.apply(Secret.apply(apiKey), "claude-sonnet-5-5"));
         LlmResult<JLlmClient> local = Llm4s.createClient(OllamaConfig.apply("llama3.2", "http://localhost:11434"));
 
         return Arrays.asList(openai, anthropic, local);
+    }
+
+    /** The "Recording metrics" block: a client that reports every call to a MetricsCollector. */
+    static LlmResult<JLlmClient> withMetrics(MetricsCollector metrics) {
+        LlmResult<JLlmClient> measured = Llm4s.createClient(OllamaConfig.apply("llama3.2", "http://localhost:11434"), metrics);
+
+        return measured;
+    }
+
+    /** The "Behind a proxy or a corporate CA" block: a client routed through a proxy, trusting a corporate CA. */
+    static LlmResult<JLlmClient> behindAProxy(
+            String apiKey, String proxyUser, String proxyPassword, String trustStorePassword) {
+        LlmResult<JLlmClient> corporate = Llm4s.openAi()
+            .apiKey(apiKey)
+            .model("gpt-5.6-terra")
+            .proxy("http://proxy.corp:3128")
+            .proxyCredentials(proxyUser, proxyPassword)
+            .nonProxyHosts("localhost", "*.internal")
+            .trustStore(java.nio.file.Path.of("/etc/pki/corp-ca.p12"), trustStorePassword)
+            .build();
+
+        return corporate;
     }
 
     /** The "A conversation" block. */
@@ -93,6 +152,176 @@ final class GuideSnippets {
         return reply;
     }
 
+    /** Code under test in the "Testing your code" block: anything that takes a {@code JLlmClient}. */
+    static final class Calculator {
+        private final JLlmClient client;
+
+        Calculator(JLlmClient client) {
+            this.client = client;
+        }
+
+        String ask(String question) {
+            return client.complete(question).getOrNull();
+        }
+    }
+
+    /** The "Testing your code" block (#1497): a JUnit 5 test of code that calls llm4s, with a fake model. */
+    static final class CalculatorTest {
+
+        @Test
+        void answersFromTheModel() {
+            FakeLlmClient fake = FakeLlmClient.replying("4");
+
+            String answer = new Calculator(fake.client()).ask("What is 2+2?");
+
+            assertEquals("4", answer);
+            assertEquals(List.of("What is 2+2?"), fake.prompts());
+        }
+
+        @Test
+        void reportsAProviderFailure() {
+            FakeLlmClient fake = FakeLlmClient.builder()
+                .failWith(LlmErrorKind.RATE_LIMIT, "slow down")
+                .build();
+
+            LlmResult<String> result = fake.client().complete("What is 2+2?");
+
+            assertTrue(result.isFailure());
+            assertEquals(LlmErrorKind.RATE_LIMIT, result.getError().getKind());
+        }
+    }
+
+    /** The "Tools" section's annotated class (#1484). */
+    public static final class WeatherTools {
+        @Tool(description = "The current weather in a city")
+        public String weather(@Param(name = "city", description = "City name") String city) {
+            return "Sunny in " + city;
+        }
+    }
+
+    /** The "Tools" section's agent block (#1484). */
+    static JAgentResult tools(JLlmClient client) {
+        List<JTool> weather = JTool.fromAnnotated(new WeatherTools()).get();
+        LlmResult<JTool> add = JTool.builder("add", "Adds two numbers")
+            .param("a", long.class, "First")
+            .param("b", long.class, "Second")
+            .handler(args -> args.getLong("a") + args.getLong("b"))
+            .build();
+
+        JAgent agent = Llm4s.createAgentWithTools(client, List.of(weather.get(0), add.get())).get();
+        JAgentResult result = agent.run("What is the weather in Paris?").get();
+
+        return result;
+    }
+
+    /** The system the "Tools" section's side effects reach: it de-duplicates by idempotency key (#1740). */
+    interface Billing {
+        String charge(long cents, String idempotencyKey);
+
+        String refund(String charge, String idempotencyKey);
+    }
+
+    /** The "Tools" section's annotated method that reads the call's idempotency key (#1740). */
+    public static final class Payments {
+        private final Billing billing;
+
+        Payments(Billing billing) {
+            this.billing = billing;
+        }
+
+        @Tool(description = "Charges a card once")
+        public String charge(@Param(name = "cents", description = "Amount in cents") long cents, JToolArgs call) {
+            return billing.charge(cents, call.idempotencyKey().orElse(null));   // empty outside an agent run
+        }
+    }
+
+    /** The "Tools" section's lambda that reads the call's idempotency key (#1740), and an agent with both tools. */
+    static JAgentResult idempotentTools(JLlmClient client, Billing billing) {
+        LlmResult<JTool> refund = JTool.builder("refund", "Refunds a charge once")
+            .param("charge", String.class, "The charge to refund")
+            .handler(args -> billing.refund(args.getString("charge"), args.idempotencyKey().orElse(null)))
+            .build();
+
+        List<JTool> tools = new java.util.ArrayList<>(JTool.fromAnnotated(new Payments(billing)).get());
+        tools.add(refund.get());
+        return Llm4s.createAgentWithTools(client, tools).get().run("Charge 5 cents, then refund it").get();
+    }
+
+    /** The "An agent with a system prompt, guardrails and a context window" block (#2476). */
+    static JAgentResult agentBuilder(JLlmClient client, JTool add) {
+        LlmResult<JAgent> built = Llm4s.agentBuilder("support", client)
+            .systemPrompt("You are a support assistant. Answer in JSON.")
+            .tools(List.of(add))
+            .inputGuardrails(List.of(JGuardrails.length(1, 10_000), JGuardrails.profanity()))
+            .outputGuardrails(List.of(JGuardrails.json()))
+            .contextWindow(JContextWindow.lastMessages(20))
+            .streaming(true)
+            .build();
+
+        JAgent agent = built.get();
+        JAgentResult result = agent.run("What is 2 + 3?").get();
+        result.status().guardrail().ifPresent(g ->
+            System.out.println("Blocked by " + g + ": " + result.status().reason().orElse("")));
+
+        return result;
+    }
+
+    /** The "Streaming the reply" block (#1485). */
+    static JCompletion streaming(JLlmClient client, Conversation conversation) {
+        JCompletion reply;
+        try (CompletionStream stream = client.stream(conversation, System.out::print).get()) {
+            reply = stream.await().get();
+        }
+        System.out.println();
+
+        Flow.Publisher<String> pieces = client.streamAsPublisher(conversation);
+
+        pieces.subscribe(new PrintingSubscriber());
+        return reply;
+    }
+
+    /** Only for the spec: prints what the publisher sends, as the guide's Reactor or RxJava code would. */
+    static final class PrintingSubscriber implements Flow.Subscriber<String> {
+        public void onSubscribe(Flow.Subscription subscription) { subscription.request(Long.MAX_VALUE); }
+        public void onNext(String piece) { }
+        public void onError(Throwable error) { }
+        public void onComplete() { }
+    }
+
+    /** The "Asynchronous calls" block (#2276). */
+    static String asynchronous(JLlmClient client, JAgent agent) {
+        CompletableFuture<String> first = client.completeAsync("Summarise the first report");
+        CompletableFuture<String> second = client.completeAsync("Summarise the second report");
+        CompletableFuture<JAgentResult> turn = agent.runAsync("Plan the release");
+
+        CompletableFuture.allOf(first, second, turn).join();
+        System.out.println(first.join() + " / " + second.join() + " / " + turn.join().answer().orElse(""));
+
+        CompletableFuture<String> answer = client.completeAsync("A long question").orTimeout(30, TimeUnit.SECONDS);
+
+        return answer.join();
+    }
+
+    /** The executor block of "Asynchronous calls" (#2276). */
+    static String asynchronousOnAPool(JLlmClient client) {
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        JLlmClient pooled = client.withAsyncExecutor(pool);   // shares client's connection; never shuts pool down
+
+        String answer = pooled.completeAsync("What is 2+2?").join();
+        pool.shutdown();
+        return answer;
+    }
+
+    /** The "Structured output" block (#1486). */
+    static String structured(JLlmClient client) {
+        record City(String name, String country, int population) {}
+
+        City city = client.complete("The largest city in Japan, with its population", City.class).get();
+        System.out.println(city.name() + ", " + city.country() + ": " + city.population());
+
+        return city.name();
+    }
+
     /** The "Handling a failure" block. */
     static void handlingAFailure(JLlmClient client) {
         try {
@@ -106,9 +335,10 @@ final class GuideSnippets {
                     + e.getRetryAfter().map(d -> d.toSeconds() + " s").orElse("a while"));
                 case SERVICE -> System.err.println("the provider answered HTTP "
                     + (e.getStatusCode().isPresent() ? e.getStatusCode().getAsInt() : "?"));
+                case CONTEXT_LENGTH -> System.err.println("the conversation is too long for the model; shorten it");
                 default -> { }
             }
-            if (e.isRecoverable()) {
+            if (e.isRetryable()) {
                 System.err.println("a retry may succeed");
             }
         }
@@ -121,8 +351,10 @@ final class GuideSnippets {
 
         switch (result.status().kind()) {
             case COMPLETED -> System.out.println(result.answer().orElseThrow());
+            case TRUNCATED -> System.out.println("Cut off: " + result.status().partialAnswer().orElseThrow());
             case BLOCKED -> System.out.println("Blocked by " + result.status().guardrail().orElseThrow());
             case STEP_LIMIT_REACHED -> System.out.println("Hit the step limit");
+            case TOKEN_LIMIT_REACHED -> System.out.println("Hit the token budget");
             case SUSPENDED -> System.out.println("Waiting for " + result.status().pending().size() + " answers");
         }
         for (JMessage message : result.messages()) {
@@ -143,6 +375,17 @@ final class GuideSnippets {
         JEmbeddingClient embedder = created.getOrNull();   // null when it failed
 
         return embedder;
+    }
+
+    /**
+     * The "Embeddings" block that names its models (#1781). Compiled, not run: the first needs an OpenAI key, which a
+     * test must not depend on; {@code JEmbeddingClientSpec} runs the factory itself.
+     */
+    static List<JEmbeddingClient> namedEmbedders() {
+        JEmbeddingClient large = Llm4s.createEmbeddingClient("openai/text-embedding-3-large").get();
+        JEmbeddingClient local = Llm4s.createEmbeddingClient("ollama/bge-m3").get();   // dimensions() is empty
+
+        return List.of(large, local);
     }
 
     /** The "Embeddings" block that embeds two sentences and prints how similar they are. */

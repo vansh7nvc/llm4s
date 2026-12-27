@@ -1,6 +1,9 @@
 package org.llm4s.llmconnect.provider
 
-import org.llm4s.http.{ HttpResponse, Llm4sHttpClient, StreamingHttpResponse }
+import org.llm4s.types.ProviderModelTypes.{ BaseUrl, ProviderId }
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
+import org.llm4s.http.{ HttpResponse, StreamingHttpResponse, StubbedHttpCalls }
 import org.llm4s.llmconnect.{ LLMClient, ProviderExchangeLogging }
 import org.llm4s.llmconnect.config.{ GeminiConfig, VertexAIConfig }
 import org.llm4s.llmconnect.model.*
@@ -41,20 +44,20 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
 
   private def geminiClient(model: String = "gemini-2.0-flash"): (LLMClient, Wire) = {
     val wire = new Wire
-    val http = stub[Llm4sHttpClient]
-    (http.post _).when(*, *, *, *).onCall { (_: String, _: Map[String, String], body: String, _: FiniteDuration) =>
+    val http = stub[StubbedHttpCalls]
+    (http.onPost _).when(*, *, *, *).onCall { (_: String, _: Map[String, String], body: String, _: FiniteDuration) =>
       wire.requests += ujson.read(body)
       Right(HttpResponse(200, wire.body, Map.empty))
     }
-    (http.postStream _).when(*, *, *, *).onCall {
+    (http.onPostStream _).when(*, *, *, *).onCall {
       (_: String, _: Map[String, String], body: String, _: FiniteDuration) =>
         wire.requests += ujson.read(body)
         Right(StreamingHttpResponse(200, new ByteArrayInputStream(wire.sse.getBytes(StandardCharsets.UTF_8))))
     }
     val config = GeminiConfig(
-      apiKey = "test-key",
-      model = model,
-      baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+      apiKey = Secret("test-key"),
+      model = ModelName(model),
+      baseUrl = BaseUrl("https://generativelanguage.googleapis.com/v1beta"),
       contextWindow = 1048576,
       reserveCompletion = 8192
     )
@@ -63,24 +66,24 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
 
   private def vertexClient(model: String = "gemini-2.0-flash"): (LLMClient, Wire) = {
     val wire = new Wire
-    val http = stub[Llm4sHttpClient]
-    (http.post _).when(*, *, *, *).onCall { (url: String, _: Map[String, String], body: String, _: FiniteDuration) =>
+    val http = stub[StubbedHttpCalls]
+    (http.onPost _).when(*, *, *, *).onCall { (url: String, _: Map[String, String], body: String, _: FiniteDuration) =>
       if (url.contains("oauth2.googleapis.com")) Right(HttpResponse(200, tokenBody, Map.empty))
       else {
         wire.requests += ujson.read(body)
         Right(HttpResponse(200, wire.body, Map.empty))
       }
     }
-    (http.postStream _).when(*, *, *, *).onCall {
+    (http.onPostStream _).when(*, *, *, *).onCall {
       (_: String, _: Map[String, String], body: String, _: FiniteDuration) =>
         wire.requests += ujson.read(body)
         Right(StreamingHttpResponse(200, new ByteArrayInputStream(wire.sse.getBytes(StandardCharsets.UTF_8))))
     }
-    (http.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (http.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
     val config = VertexAIConfig(
       projectId = "my-gcp-project",
       location = "us-central1",
-      model = model,
+      model = ModelName(model),
       credentialFilePath = None,
       contextWindow = 1048576,
       reserveCompletion = 8192
@@ -108,8 +111,15 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
     s"""{"candidates":[${candidate(
         parts*
       )}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}"""
+
+  /** A stream of `chunks`, the last one finishing `STOP`. */
   private def sse(chunks: String*): String =
-    chunks.map(c => s"""data: {"candidates":[{"content":{"role":"model","parts":[$c]}}]}""").mkString("", "\n", "\n")
+    chunks.zipWithIndex
+      .map { (c, i) =>
+        val finish = if (i == chunks.size - 1) ""","finishReason":"STOP"""" else ""
+        s"""data: {"candidates":[{"content":{"role":"model","parts":[$c]}$finish}]}"""
+      }
+      .mkString("", "\n", "\n")
 
   private val city = ujson.Obj("city" -> "Paris")
 
@@ -138,7 +148,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
 
   private def blocksOf(message: AssistantMessage, provider: String): Seq[ujson.Obj] =
     message.thinking
-      .collect { case ThinkingBlock.Opaque(`provider`, data) => ujson.read(data).obj }
+      .collect { case ThinkingBlock.Opaque(p, data) if p == ProviderId(provider) => ujson.read(data).obj }
       .map(ujson.Obj.from(_))
 
   for ((label, provider, make) <- clients) {
@@ -158,7 +168,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
       message.thinkingBinding shouldBe defined
       val blocks = blocksOf(message, provider)
       blocks should have size 1
-      blocks.head("call").str shouldBe message.toolCalls.head.id
+      blocks.head("call").str shouldBe message.toolCalls.head.id.asString
       blocks.head("sig").str shouldBe "SIG-CALL"
     }
 
@@ -343,7 +353,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
 
       val first = client.complete(firstTurn, CompletionOptions()).value.message
       first.toolCalls.map(_.id) should not be Seq("")
-      first.toolCalls.map(_.id.nonEmpty) shouldBe Seq(true)
+      first.toolCalls.map(_.id.asString.nonEmpty) shouldBe Seq(true)
 
       wire.body = response(text("Sunny."))
       client.complete(continuation(first), CompletionOptions()).value
@@ -368,7 +378,8 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
     it should "not echo a replayed empty functionCall.id onto a tool result keyed by that empty id" in {
       // The signed part goes back with its `"id":""` verbatim, but an empty id is "no id" everywhere: a caller
       // that hand-builds the tool result with the id it sees on the wire must not get `"id":""` echoed on the
-      // functionResponse, as parse and matchesCall already read an empty id as absent (#1622).
+      // functionResponse, as parse and matchesCall already read an empty id as absent (#1622). The result answers
+      // the call by the id llm4s gave it; one under any other id answers no call and goes as text (#3124).
       val (client, wire) = make("gemini-2.0-flash")
       wire.body = s"""{"candidates":[{"content":{"role":"model","parts":[
         {"functionCall":{"id":"","name":"get_weather","args":{"city":"Paris"}},"thoughtSignature":"SIG-EMPTY-ID"}
@@ -377,7 +388,9 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
 
       wire.body = response(text("Sunny."))
       val handBuilt =
-        Conversation(Seq[Message](UserMessage("Weather in Paris and Rome?"), first, ToolMessage("sunny", "")))
+        Conversation(
+          Seq[Message](UserMessage("Weather in Paris and Rome?"), first, ToolMessage("sunny", first.toolCalls.head.id))
+        )
       client.complete(handBuilt, CompletionOptions()).value
 
       val sent = modelPartsOf(wire.lastRequest).filter(_.obj.contains("functionCall"))
@@ -415,7 +428,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
       val (client, wire) = make("gemini-2.0-flash")
       wire.body = response(call("get_weather", city, Some("SIG-CALL")))
       val first   = client.complete(firstTurn, CompletionOptions()).value.message
-      val changed = first.withToolCalls(first.toolCalls.map(tc => tc.copy(arguments = ujson.Obj("city" -> "Berlin"))))
+      val changed = first.withToolCalls(first.toolCalls.map(tc => tc.withArguments(ujson.Obj("city" -> "Berlin"))))
 
       wire.body = response(text("Sunny."))
       client.complete(continuation(changed), CompletionOptions()).value
@@ -455,8 +468,8 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
       val first = client.complete(firstTurn, CompletionOptions()).value.message
       val noisy = first.withThinking(
         first.thinking ++ Seq(
-          ThinkingBlock.Opaque("openrouter", """{"call":"x","sig":"WRONG"}"""),
-          ThinkingBlock.Opaque(provider, "not json")
+          ThinkingBlock.Opaque(ProviderId("openrouter"), """{"call":"x","sig":"WRONG"}"""),
+          ThinkingBlock.Opaque(ProviderId(provider), "not json")
         )
       )
 
@@ -473,7 +486,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
       val (client, wire) = make("gemini-2.0-flash")
       wire.sse = sse(text("Let me check. "), call("get_weather", city, Some("SIG-STREAM")))
       val chunks     = ListBuffer.empty[StreamedChunk]
-      val completion = client.streamComplete(firstTurn, CompletionOptions(), chunks += _).value
+      val completion = client.streamComplete(firstTurn, CompletionOptions())(chunks += _).value
       val message    = completion.message
 
       completion.toolCalls should have size 1
@@ -481,7 +494,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
       message.hasSealedThinking shouldBe true
       val blocks = blocksOf(message, provider)
       blocks should have size 1
-      blocks.head("call").str shouldBe completion.toolCalls.head.id
+      blocks.head("call").str shouldBe completion.toolCalls.head.id.asString
       blocks.head("sig").str shouldBe "SIG-STREAM"
 
       wire.body = response(text("Sunny."))
@@ -498,7 +511,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
     it should "record where a signature on a later empty text chunk sits, and send it back after the text" in {
       val (client, wire) = make("gemini-2.0-flash")
       wire.sse = sse(text("Hel"), text("lo."), text("", Some("SIG-LAST")))
-      val message = client.streamComplete(firstTurn, CompletionOptions(), _ => ()).value.message
+      val message = client.streamComplete(firstTurn, CompletionOptions())(_ => ()).value.message
 
       message.content shouldBe "Hello."
       blocksOf(message, provider).map(b => (b("at").num.toInt, b("text").str, b("sig").str)) shouldBe Seq(
@@ -521,10 +534,10 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
       val rome           = ujson.Obj("city" -> "Rome")
       wire.sse = sse(call("get_weather", city, Some("SIG-FIRST")) + "," + call("get_weather", rome))
       val chunks     = ListBuffer.empty[StreamedChunk]
-      val completion = client.streamComplete(firstTurn, CompletionOptions(), chunks += _).value
+      val completion = client.streamComplete(firstTurn, CompletionOptions())(chunks += _).value
 
       completion.toolCalls.map(_.arguments("city").str) shouldBe Seq("Paris", "Rome")
-      chunks.flatMap(_.toolCall).map(_.id).distinct should have size 2
+      chunks.flatMap(_.toolCallDelta).map(_.id).distinct should have size 2
 
       wire.body = response(text("Both sunny."))
       client.complete(continuation(completion.message), CompletionOptions()).value
@@ -546,7 +559,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
 
   "GeminiThoughtSignatures.parse" should "record the offset of each signed text part" in {
     val parsed = GeminiThoughtSignatures.parse(
-      "gemini",
+      ProviderId("gemini"),
       parseParts(text("ab"), text("cde", Some("S1")), text("", Some("S2"))).arr.toSeq,
       textOffset = 10,
       newId = newIds()
@@ -563,7 +576,7 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
       text("answer")
     ).arr.toSeq
 
-    val parsed = GeminiThoughtSignatures.parse("gemini", parts, 0, newIds())
+    val parsed = GeminiThoughtSignatures.parse(ProviderId("gemini"), parts, 0, newIds())
 
     parsed.signatures shouldBe empty
     parsed.text shouldBe "answer"
@@ -572,39 +585,43 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
 
   it should "accept a function call without args" in {
     val parts  = parseParts(part("functionCall" -> ujson.Obj("name" -> "ping"))).arr.toSeq
-    val parsed = GeminiThoughtSignatures.parse("gemini", parts, 0, newIds())
+    val parsed = GeminiThoughtSignatures.parse(ProviderId("gemini"), parts, 0, newIds())
 
     parsed.calls.map(c => (c.name, c.arguments)) shouldBe Seq(("ping", ujson.Obj()))
   }
 
   "GeminiThoughtSignatures.parts" should "send one unsigned part when the signed text no longer fits the content" in {
     val message = AssistantMessage(
-      contentOpt = Some("Something else entirely"),
-      thinking = Seq(ThinkingBlock.Opaque("gemini", ujson.Obj("at" -> 0, "text" -> "Hello", "sig" -> "S").render()))
+      text = Some("Something else entirely"),
+      thinking =
+        Seq(ThinkingBlock.Opaque(ProviderId("gemini"), ujson.Obj("at" -> 0, "text" -> "Hello", "sig" -> "S").render()))
     )
 
-    GeminiThoughtSignatures.parts("gemini", message) shouldBe Seq(ujson.Obj("text" -> "Something else entirely"))
+    GeminiThoughtSignatures.parts(ProviderId("gemini"), message) shouldBe Seq(
+      ujson.Obj("text" -> "Something else entirely")
+    )
   }
 
   it should "send one unsigned part when signed texts overlap" in {
     val message = AssistantMessage(
-      contentOpt = Some("abcdef"),
+      text = Some("abcdef"),
       thinking = Seq(
-        ThinkingBlock.Opaque("gemini", ujson.Obj("at" -> 0, "text" -> "abcd", "sig" -> "S1").render()),
-        ThinkingBlock.Opaque("gemini", ujson.Obj("at" -> 2, "text" -> "cdef", "sig" -> "S2").render())
+        ThinkingBlock.Opaque(ProviderId("gemini"), ujson.Obj("at" -> 0, "text" -> "abcd", "sig" -> "S1").render()),
+        ThinkingBlock.Opaque(ProviderId("gemini"), ujson.Obj("at" -> 2, "text" -> "cdef", "sig" -> "S2").render())
       )
     )
 
-    GeminiThoughtSignatures.parts("gemini", message) shouldBe Seq(ujson.Obj("text" -> "abcdef"))
+    GeminiThoughtSignatures.parts(ProviderId("gemini"), message) shouldBe Seq(ujson.Obj("text" -> "abcdef"))
   }
 
   it should "keep a signed part in the middle of the text, with plain parts either side" in {
     val message = AssistantMessage(
-      contentOpt = Some("one two three"),
-      thinking = Seq(ThinkingBlock.Opaque("gemini", ujson.Obj("at" -> 4, "text" -> "two ", "sig" -> "S").render()))
+      text = Some("one two three"),
+      thinking =
+        Seq(ThinkingBlock.Opaque(ProviderId("gemini"), ujson.Obj("at" -> 4, "text" -> "two ", "sig" -> "S").render()))
     )
 
-    GeminiThoughtSignatures.parts("gemini", message) shouldBe Seq(
+    GeminiThoughtSignatures.parts(ProviderId("gemini"), message) shouldBe Seq(
       ujson.Obj("text" -> "one "),
       ujson.Obj("text" -> "two ", "thoughtSignature" -> "S"),
       ujson.Obj("text" -> "three")
@@ -612,28 +629,30 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
   }
 
   it should "send a function call's signature but not the thought summary text kept beside it" in {
-    val call = ToolCall(id = "call-1", name = "f", arguments = ujson.Obj())
+    val call = ToolCall(id = ToolCallId("call-1"), name = "f", arguments = ujson.Obj())
     val message = AssistantMessage(
+      text = None,
       toolCalls = Seq(call),
       thinking = Seq(
         ThinkingBlock.Text("The model's own reasoning summary."),
-        ThinkingBlock.Opaque("gemini", ujson.Obj("call" -> "call-1", "sig" -> "S").render())
+        ThinkingBlock.Opaque(ProviderId("gemini"), ujson.Obj("call" -> "call-1", "sig" -> "S").render())
       )
     )
 
-    GeminiThoughtSignatures.parts("gemini", message) shouldBe Seq(
+    GeminiThoughtSignatures.parts(ProviderId("gemini"), message) shouldBe Seq(
       ujson.Obj("functionCall" -> ujson.Obj("name" -> "f", "args" -> ujson.Obj()), "thoughtSignature" -> "S")
     )
   }
 
   it should "not attach a signature to a call it does not belong to" in {
-    val call = ToolCall(id = "real-id", name = "f", arguments = ujson.Obj())
+    val call = ToolCall(id = ToolCallId("real-id"), name = "f", arguments = ujson.Obj())
     val message = AssistantMessage(
+      text = None,
       toolCalls = Seq(call),
-      thinking = Seq(ThinkingBlock.Opaque("gemini", ujson.Obj("call" -> "other-id", "sig" -> "S").render()))
+      thinking = Seq(ThinkingBlock.Opaque(ProviderId("gemini"), ujson.Obj("call" -> "other-id", "sig" -> "S").render()))
     )
 
-    GeminiThoughtSignatures.parts("gemini", message) shouldBe Seq(
+    GeminiThoughtSignatures.parts(ProviderId("gemini"), message) shouldBe Seq(
       ujson.Obj("functionCall" -> ujson.Obj("name" -> "f", "args" -> ujson.Obj()))
     )
   }
@@ -642,26 +661,26 @@ class GeminiThoughtSignatureSpec extends AnyFlatSpec with Matchers with MockFact
     val parsed = GeminiThoughtSignatures.Parsed(
       text = "hi",
       thought = "hmm",
-      calls = Seq(ToolCall("a", "f", ujson.Obj()), ToolCall("b", "g", ujson.Obj())),
+      calls = Seq(ToolCall(ToolCallId("a"), "f", ujson.Obj()), ToolCall(ToolCallId("b"), "g", ujson.Obj())),
       signatures = Seq.empty
     )
 
-    val chunks = GeminiThoughtSignatures.chunks(parsed, "m", Some("STOP"))
+    val chunks = GeminiThoughtSignatures.chunks(parsed, "m", Some(FinishReason.ToolCalls))
 
-    chunks.map(_.toolCall.map(_.id)) shouldBe Seq(Some("a"), Some("b"))
-    chunks.map(_.content) shouldBe Seq(Some("hi"), None)
+    chunks.map(_.toolCallDelta.map(_.id)) shouldBe Seq(Some("a"), Some("b"))
+    chunks.map(_.contentDelta) shouldBe Seq(Some("hi"), None)
     chunks.map(_.thinkingDelta) shouldBe Seq(Some("hmm"), None)
-    chunks.map(_.finishReason) shouldBe Seq(None, Some("STOP"))
+    chunks.map(_.finishReason) shouldBe Seq(None, Some(FinishReason.ToolCalls))
   }
 
   it should "make a single chunk when there is no function call, even for an empty part" in {
     val parsed = GeminiThoughtSignatures.Parsed("", "", Seq.empty, Seq.empty)
 
-    val chunks = GeminiThoughtSignatures.chunks(parsed, "m", Some("STOP"))
+    val chunks = GeminiThoughtSignatures.chunks(parsed, "m", Some(FinishReason.Stop))
 
     chunks should have size 1
-    chunks.head.content shouldBe None
-    chunks.head.finishReason shouldBe Some("STOP")
+    chunks.head.contentDelta shouldBe None
+    chunks.head.finishReason shouldBe Some(FinishReason.Stop)
   }
 
   // -------------------------------------------------------------------------

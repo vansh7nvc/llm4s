@@ -1,5 +1,6 @@
 package org.llm4s.zio
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import java.util.concurrent.TimeUnit
 
 import org.llm4s.agent.testkit.Fixtures
@@ -17,6 +18,7 @@ import org.llm4s.types.Result
 import zio.{ Chunk, Promise, Ref, ZIO, durationInt }
 import zio.stream.ZStream
 import zio.test.*
+import java.time.Instant
 
 /**
  * Real-concurrency behaviour of the streaming bridge. Every wait is a latch, a Promise or a spin on
@@ -40,7 +42,7 @@ object LLMClientZConcurrencySpec extends ZIOSpecDefault {
     suite("LLMClientZ concurrency")(
       // ---- backpressure ----------------------------------------------------------------------
       test("blocks the producer when the bounded queue is full and resumes when the consumer drains") {
-        val counting = new Counting(100000)
+        val counting = new Counting(10000)
         for {
           gate <- Promise.make[Nothing, Unit]
           fiber <- stream(counting.client)
@@ -54,9 +56,9 @@ object LLMClientZConcurrencySpec extends ZIOSpecDefault {
           out      <- fiber.join
         } yield assertTrue(!finished) &&
           // Capacity is 64; scheduling lets the producer run ahead occasionally, so the bound is
-          // generous. An unbounded buffer lets all 100000 through.
-          assertTrue(entered <= 10000) &&
-          assertTrue(out.map(_.id) == ids(100000)) &&
+          // generous. An unbounded buffer lets all 10000 through.
+          assertTrue(entered <= 5000) &&
+          assertTrue(out.map(_.id) == ids(10000)) &&
           assertTrue(counting.finished.get())
       },
       // ---- early termination -----------------------------------------------------------------
@@ -71,7 +73,7 @@ object LLMClientZConcurrencySpec extends ZIOSpecDefault {
           assertTrue(parks.client.streamCalls.get() == 1)
       },
       test("terminates and interrupts a producer blocked on a full queue when the consumer stops early") {
-        val counting = new Counting(100000)
+        val counting = new Counting(10000)
         for {
           gate  <- Promise.make[Nothing, Unit]
           fiber <- stream(counting.client).tap(_ => gate.await).take(1).runCollect.fork
@@ -115,7 +117,7 @@ object LLMClientZConcurrencySpec extends ZIOSpecDefault {
         } yield assertTrue(exit.isInterrupted) && assertTrue(ex) && assertTrue(parks.interruptions.get() == 1)
       },
       test("interrupts a producer blocked on a full queue when the consuming fiber is interrupted") {
-        val counting = new Counting(100000)
+        val counting = new Counting(10000)
         for {
           gate  <- Promise.make[Nothing, Unit]
           fiber <- stream(counting.client).tap(_ => gate.await).runDrain.fork
@@ -188,20 +190,23 @@ object LLMClientZConcurrencySpec extends ZIOSpecDefault {
           def complete(c: Conversation, o: CompletionOptions): Result[Completion] = {
             val key = c.messages.head.content
             Right(
-              Completion(id = "id", created = 0L, content = key, model = "m", message = AssistantMessage(Some(key)))
+              Completion(
+                id = "id",
+                created = Instant.EPOCH,
+                model = ModelName("m"),
+                message = AssistantMessage(Some(key))
+              )
             )
           }
-          def streamComplete(
-            c: Conversation,
-            o: CompletionOptions,
+          def streamComplete(c: Conversation, o: CompletionOptions)(
             onChunk: StreamedChunk => Unit
           ): Result[Completion] = {
             val key = c.messages.head.content
-            (0 until perStream).foreach(i => onChunk(StreamedChunk(id = s"$key-$i", content = Some(key))))
+            (0 until perStream).foreach(i => onChunk(StreamedChunk(id = s"$key-$i", contentDelta = Some(key))))
             Right(completion)
           }
-          def getContextWindow(): Int     = 4096
-          def getReserveCompletion(): Int = 256
+          def contextWindow: Int     = 4096
+          def reserveCompletion: Int = 256
         }
         val z = LLMClientZ(client)
         ZIO

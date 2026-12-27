@@ -1,10 +1,12 @@
 package org.llm4s.llmconnect
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.annotation.Stable
 import org.llm4s.error.{ CancelledError, ConfigurationError }
 import org.llm4s.llmconnect.model.Completion
 import org.llm4s.llmconnect.provider.MetricsRecording
 import org.llm4s.types.Result
+import org.llm4s.types.ProviderModelTypes.ProviderId
 
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -16,9 +18,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - `validateNotClosed` — a pre-check returning `Left(ConfigurationError)` once closed.
  *  - `close()` — an idempotent close that delegates to `releaseResources()` exactly once.
  *  - `completeWithMetrics` — combines lifecycle validation with metrics recording for
- *    [[Completion]] results, eliminating boilerplate in `complete` / `streamComplete`.
+ *    [[org.llm4s.llmconnect.model.Completion Completion]] results, eliminating boilerplate in `complete` / `streamComplete`.
  *
- * Concrete clients mix in this trait, supply `providerName` and `modelName`,
+ * Concrete clients mix in this trait, supply `provider` and `modelName`,
  * and optionally override `releaseResources()` to free provider-specific
  * resources (HTTP clients, SDK connections, etc.).
  */
@@ -28,17 +30,23 @@ trait BaseLifecycleLLMClient extends LLMClient with MetricsRecording {
   /** Human-readable label used in the "already closed" error message. */
   protected def clientDescription: String
 
-  /** Metrics label for this provider (e.g. `"openai"`, `"anthropic"`). */
-  protected def providerName: String
+  /**
+   * The provider this client calls (e.g. `ProviderId("openai")`): the provider id tracing reports, the metrics
+   * label, as its string, and the provider a cancellation names.
+   */
+  protected def provider: ProviderId
 
   /** The model identifier forwarded to the metrics collector. */
-  protected def modelName: String
+  protected def modelName: ModelName
 
   /**
    * Hook for releasing provider-specific resources.
    * Called at most once, inside `close()`. The default is a no-op.
    */
   protected def releaseResources(): Unit = ()
+
+  /** This client's [[provider]]. */
+  override def providerId: Option[ProviderId] = Some(provider)
 
   private val closed: AtomicBoolean = new AtomicBoolean(false)
 
@@ -68,12 +76,13 @@ trait BaseLifecycleLLMClient extends LLMClient with MetricsRecording {
    */
   protected def completeWithMetrics(operation: => Result[Completion]): Result[Completion] =
     withMetrics(
-      provider = providerName,
+      provider = provider,
       model = modelName,
       operation =
-        if (Thread.currentThread().isInterrupted) Left(CancelledError(s"$providerName.complete"))
-        else CancelledError.attempt(s"$providerName.complete")(validateNotClosed.flatMap(_ => operation)),
+        if (Thread.currentThread().isInterrupted) Left(CancelledError(s"${provider.asString}.complete"))
+        else CancelledError.attempt(s"${provider.asString}.complete")(validateNotClosed.flatMap(_ => operation)),
       extractUsage = (c: Completion) => c.usage,
-      extractCost = (c: Completion) => c.estimatedCost
+      // the metrics contract counts cost as a Double
+      extractCost = (c: Completion) => c.estimatedCost.map(_.toDouble)
     )
 }

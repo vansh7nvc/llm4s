@@ -26,10 +26,13 @@ object UUIDResult {
  *
  * @example
  * {{{
+ * import org.llm4s.toolapi.ToolRegistry
  * import org.llm4s.toolapi.builtin.core.UUIDTool
  *
- * val tools = new ToolRegistry(Seq(UUIDTool.tool))
- * agent.run("Generate a unique ID for this transaction", tools)
+ * for {
+ *   uuid     <- UUIDTool.toolSafe
+ *   registry <- ToolRegistry.of(Seq(uuid))
+ * } yield registry
  * }}}
  */
 object UUIDTool {
@@ -39,7 +42,8 @@ object UUIDTool {
     .withProperty(
       Schema.property(
         "count",
-        Schema.integer("Number of UUIDs to generate (default: 1, max: 10)")
+        Schema.integer("Number of UUIDs to generate (default: 1; values below 1 give 1, above 10 give 10)"),
+        required = false
       )
     )
     .withProperty(
@@ -47,7 +51,8 @@ object UUIDTool {
         "format",
         Schema
           .string("Output format: 'standard' with dashes, 'compact' without dashes")
-          .withEnum(Seq("standard", "compact"))
+          .withEnum(Seq("standard", "compact")),
+        required = false
       )
     )
 
@@ -61,39 +66,55 @@ object UUIDTool {
   }
 
   /**
+   * The number of UUIDs asked for: 1 when `count` is absent or `null`, which is how a strict schema leaves it out,
+   * otherwise `count` clamped to 1..10. A `count` that is not a whole number in the `Int` range (`3.5`, `"5"`) is an
+   * error, not the default, so a caller asking for several UUIDs is never silently given one.
+   */
+  private def requestedCount(extractor: SafeParameterExtractor): Either[ToolHandlerError, Int] =
+    extractor.getOptionalInt("count") match {
+      case Right(count) => Right(count.getOrElse(1).min(10).max(1))
+      case Left(error)  => Left(ToolHandlerError.failed(error.message))
+    }
+
+  /** The name of a `java.util.UUID#variant` value. */
+  private[builtin] def variantName(variant: Int): String = variant match {
+    case 0 => "NCS"
+    case 2 => "Leach-Salz (standard)"
+    case 6 => "Microsoft"
+    case 7 => "Future"
+    case _ => "Unknown"
+  }
+
+  /**
    * The UUID generator tool instance, returning a Result for safe error handling.
    */
-  val toolSafe: Result[ToolFunction[Map[String, Any], UUIDsResult]] =
-    ToolBuilder[Map[String, Any], UUIDsResult](
+  val toolSafe: Result[ToolFunction[UUIDsResult]] =
+    ToolBuilder[UUIDsResult](
       name = "generate_uuid",
       description = "Generate one or more universally unique identifiers (UUIDs). " +
         "Useful for creating unique IDs for transactions, records, or entities.",
       schema = schema
     ).withHandler { extractor =>
-      val count  = extractor.getInt("count").fold(_ => 1, identity).min(10).max(1)
       val format = extractor.getString("format").fold(_ => "standard", identity)
 
-      val uuids = (1 to count).map { _ =>
-        val uuid = UUID.randomUUID()
-        val uuidStr = format.toLowerCase match {
-          case "compact" => uuid.toString.replace("-", "")
-          case _         => uuid.toString
+      requestedCount(extractor).map { count =>
+        val uuids = (1 to count).map { _ =>
+          val uuid = UUID.randomUUID()
+          val uuidStr = format.toLowerCase(java.util.Locale.ROOT) match {
+            case "compact" => uuid.toString.replace("-", "")
+            case _         => uuid.toString
+          }
+
+          UUIDResult(
+            uuid = uuidStr,
+            version = uuid.version(),
+            variant = variantName(uuid.variant())
+          )
         }
 
-        UUIDResult(
-          uuid = uuidStr,
-          version = uuid.version(),
-          variant = uuid.variant() match {
-            case 0 => "NCS"
-            case 2 => "Leach-Salz (standard)"
-            case 6 => "Microsoft"
-            case 7 => "Future"
-            case _ => "Unknown"
-          }
-        )
+        UUIDsResult(uuids)
       }
-
-      Right(UUIDsResult(uuids))
-    }.buildSafe()
+    }.build()
+      .map(org.llm4s.toolapi.builtin.BuiltinToolHints.register(_, org.llm4s.toolapi.builtin.BuiltinToolHints.Pure))
 
 }

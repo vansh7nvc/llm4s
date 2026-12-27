@@ -43,10 +43,10 @@ class CalculatorToolEdgeCasesSpec extends AnyFlatSpec with Matchers {
   }
 
   private def calc(operation: String, a: Double, b: Option[Double] = None): Either[String, CalculatorResult] =
-    tool.handler(SafeParameterExtractor(params(operation, a, b)))
+    tool.handler(SafeParameterExtractor(params(operation, a, b))).left.map(_.message)
 
   private def raw(p: ujson.Value): Either[String, CalculatorResult] =
-    tool.handler(SafeParameterExtractor(p))
+    tool.handler(SafeParameterExtractor(p)).left.map(_.message)
 
   private def ok(operation: String, a: Double, b: Option[Double] = None): CalculatorResult =
     calc(operation, a, b).fold(err => fail(s"Expected Right for $operation($a, $b) but got Left: $err"), identity)
@@ -140,9 +140,23 @@ class CalculatorToolEdgeCasesSpec extends AnyFlatSpec with Matchers {
     ok("abs", -9.0).result shouldBe 9.0
   }
 
-  it should "not treat a second operand of the wrong type as a valid one" in {
-    raw(ujson.Obj("operation" -> "add", "a" -> 5.0, "b" -> "x")).isLeft shouldBe true
-    raw(ujson.Obj("operation" -> "add", "a" -> 5.0, "b" -> ujson.Null)).isLeft shouldBe true
+  it should "report a second operand of the wrong type by name, not as missing (#4074)" in {
+    Seq("add", "sqrt").foreach { operation =>
+      val message = failure(raw(ujson.Obj("operation" -> operation, "a" -> 5.0, "b" -> "3")))
+      withClue(s"$operation: ") {
+        message should include("'b'")
+        (message should not).include("requires two operands")
+      }
+    }
+    failure(raw(ujson.Obj("operation" -> "abs", "a" -> -5.0, "b" -> ujson.Arr(1)))) should include("'b'")
+  }
+
+  it should "treat a null second operand as absent (#4074)" in {
+    failure(raw(ujson.Obj("operation" -> "add", "a" -> 5.0, "b" -> ujson.Null))) should include(
+      "requires two operands"
+    )
+    val sqrt = raw(ujson.Obj("operation" -> "sqrt", "a" -> 9.0, "b" -> ujson.Null))
+    sqrt.fold(err => fail(s"Expected Right but got Left: $err"), identity).result shouldBe 3.0
   }
 
   // ---- the operation name
@@ -249,8 +263,9 @@ class CalculatorToolEdgeCasesSpec extends AnyFlatSpec with Matchers {
     ok("multiply", 1e11, Some(1e11)).formatted shouldBe "10000000000000000000000"
   }
 
-  it should "render a value below the rounding precision as zero and negative zero as zero" in {
-    ok("add", 1e-7, Some(0.0)).formatted shouldBe "0"
+  it should "keep six significant digits of a value below the rounding precision, and render negative zero as zero (#3065)" in {
+    ok("add", 1e-7, Some(0.0)).formatted shouldBe "0.0000001"
+    ok("divide", 1.0, Some(3e7)).formatted shouldBe "0.0000000333333"
     ok("multiply", -1.0, Some(0.0)).formatted shouldBe "0"
   }
 
@@ -341,7 +356,7 @@ class CalculatorToolEdgeCasesSpec extends AnyFlatSpec with Matchers {
   it should "report overflow through the tool's entry point as an error, not as the text Infinity" in {
     val reply = tool.execute(params("power", 10.0, Some(400.0)))
     reply.isLeft shouldBe true
-    reply.left.map(_.getMessage).left.getOrElse("") should include("finite")
+    reply.left.map(_.message).left.getOrElse("") should include("finite")
   }
 
   it should "still return the other errors unchanged" in {

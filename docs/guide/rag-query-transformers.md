@@ -1,8 +1,13 @@
 ---
 layout: page
 title: RAG Query Transformers
-parent: User Guide
-nav_order: 23
+description: "Rewrite a user's query before it is embedded in an LLM4S RAG pipeline to improve retrieval for vague or conversational questions."
+search_title: "RAG query transformers for better retrieval in Scala"
+parent: RAG and Data
+nav_order: 304
+grand_parent: User Guide
+type: guide
+module: llm4s-rag
 ---
 
 # RAG Query Transformers
@@ -18,7 +23,17 @@ Rewrite the user's query before it is embedded and sent to the vector store, imp
 
 ## Overview
 
-A RAG pipeline can rewrite the user's query before it is embedded: [`RAGConfig`](https://github.com/llm4s/llm4s/blob/main/modules/rag/src/main/scala/org/llm4s/rag/RAGConfig.scala) accepts a chain of `QueryTransformer`s, and `RAG` applies the chain before retrieval (`QueryTransformer.applyChain`).
+A RAG pipeline can rewrite the user's query before it is embedded: [`RAGConfig`](https://github.com/llm4s/llm4s/blob/main/modules/rag-core/src/main/scala/org/llm4s/rag/RAGConfig.scala) accepts a chain of `QueryTransformer`s, and `RAG` applies the chain before retrieval (`QueryTransformer.applyChain`).
+
+Query transformers are part of `llm4s-rag`:
+
+```sbt
+libraryDependencies += "org.llm4s" %% "llm4s-rag" % "{{ site.data.project.latest_release }}"
+```
+
+See the key-free, in-memory
+[`QueryTransformerExample`](https://github.com/llm4s/llm4s/blob/main/modules/samples/src/main/scala/org/llm4s/samples/rag/QueryTransformerExample.scala)
+for runnable abbreviation expansion, scripted LLM rewriting, chaining and error propagation.
 
 ```scala
 import org.llm4s.config.Llm4sConfig
@@ -30,11 +45,10 @@ import org.llm4s.types.Result
 
 def search(llmClient: LLMClient, question: String)(using ModelRegistryService): Result[Seq[RAGSearchResult]] =
   for {
-    embeddingPair <- Llm4sConfig.embeddings()
-    (provider, embeddingCfg) = embeddingPair
+    embeddingCfg <- Llm4sConfig.embeddings()
     config = RAG
       .builder()
-      .withEmbeddings(provider, embeddingCfg.model)
+      .withEmbeddings(embeddingCfg.providerId.asString, embeddingCfg.model.asString)
       .withQueryTransformer(LLMQueryRewriter(llmClient))
     rag     <- RAG.build(config, _ => Right(embeddingCfg))
     results <- rag.query(question) // the rewritten query is embedded and searched

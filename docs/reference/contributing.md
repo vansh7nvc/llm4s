@@ -1,8 +1,16 @@
 ---
 layout: page
 title: Contributing Guide
+description: "How to open your first pull request to LLM4S: picking an issue, the contribution ladder, PR requirements and what gets a PR closed."
 nav_order: 1
-parent: Reference
+parent: Contribute
+permalink: /contribute/contributing
+redirect_from:
+  - /reference/contributing
+  - /reference/contributing.html
+  - /reference/contribution-guidelines
+  - /reference/contribution-guidelines.html
+type: project
 ---
 
 # Contributing to LLM4S
@@ -71,6 +79,7 @@ Run **all** of these locally before pushing:
 ```bash
 sbt scalafmtAll         # Format code
 sbt test                # Tests pass on the current Scala 3.7.1 build
+scripts/check-docs.sh   # If you changed docs/: every documentation check CI's Quick Checks runs without sbt
 ```
 
 Also check:
@@ -103,6 +112,25 @@ Your PR description must explain:
 - **How** you tested it
 
 A PR with just "Add feature X" and no context will take longer to review and may be closed.
+
+### Changelog entry
+
+A PR that adds a feature, fixes a bug or makes a breaking change adds a changelog fragment instead of editing
+`CHANGELOG.md`: one file, `changelog.d/<area>/<issue>.md`, so two PRs in the same area never conflict. The area is
+the directory for its CHANGELOG heading (`core`, `providers`, `agent-runtime`, `tools`, `docs`, `build-tooling` and
+the others listed in
+[`changelog.d/README.md`](https://github.com/llm4s/llm4s/blob/main/changelog.d/README.md)), and the file holds the
+entry as it will read in the CHANGELOG:
+
+```markdown
+- **Fixed** what a user sees change, in 1-2 lines ([#N](https://github.com/llm4s/llm4s/issues/N); [Guide](docs/guide/foo.md#section)).
+```
+
+Each entry starts **Added**, **Changed**, **Removed** or **Fixed**, links its issue, and writes relative links from
+the repository root. A breaking change adds front matter, `breaking: <line>`, for the *Breaking changes* list, linking
+its migration note. A follow-up to a change not yet released edits that issue's fragment rather than adding one. The
+release folds the fragments into the CHANGELOG, and `scripts/check-docs.sh` fails a malformed one. The full format is in
+[`changelog.d/README.md`](https://github.com/llm4s/llm4s/blob/main/changelog.d/README.md).
 
 ### Commit Messages
 
@@ -175,15 +203,52 @@ def parseConfig(json: String): Config =
 ```scala
 // Good — in samples/CLI code
 val result = for {
-  config <- Llm4sConfig.provider()
-  client <- LLMConnect.getClient(config)
+  config   <- Llm4sConfig.defaultProvider()
+  registry <- Llm4sConfig.modelRegistryService()
+  given ModelRegistryService = registry
+  client   <- LLMConnect.getClient(config)
 } yield client
 
 // Bad — anywhere
 val apiKey = sys.env.getOrElse("OPENAI_API_KEY", "")
 ```
 
-See [Configuration Boundary](configuration-boundary) and [Scalafix Rules](scalafix) for details.
+See [Configuration Boundary](../reference/configuration-boundary) and [Scalafix Rules](../reference/scalafix) for details.
+
+### Follow the naming conventions
+
+**Factories.** The name says where the value comes from; the return type says whether building it can fail. A
+factory that can fail returns `Result[X]`, and none throws.
+
+| Name | Builds the value from | Examples |
+|---|---|---|
+| `apply` | the type's own fields | `CompletionOptions()`, `EmbeddingRequest(input, model)` |
+| `of` | values that are not simply its fields: the items it holds, the thing it wraps, a raw id | `ToolRegistry.of(tools)`, `ConversationTokenCounter.of(tokenizer)`, `AgentId.of("assistant")` |
+| `create` | something it has to look up, allocate or check first | `ConversationTokenCounter.create(tokenizerId)`, `ContextManager.create(counter)`, `HeadroomPercent.create(0.1)` |
+| `from`, `fromX` | another representation: configuration, JSON, a file, another type | `EmbeddingClient.from(cfg)`, `Llm4sConfig.from(config)`, `ArtifactKey.fromContent(text)` |
+| `forX` | a key that selects one of several | `OpenAITokenizers.counterFor(model)` |
+
+`new` is for a plain class with nothing to check. A type that validates its arguments, or that may gain a field,
+has a private constructor and is built through its companion.
+
+**Sum types.** A closed set of plain values is a Scala 3 `enum` (`Modality`, `ContextStage`). When a case carries
+fields it is a `sealed trait` with one `final case class X private` per case, each with its companion `apply` and
+`with*` setters: an `enum` case with fields has a public constructor and `copy`, which a new field would break.
+
+**Accessors.** A method that returns a value is named for the value (`usage`, `contextWindow`), not `getUsage`,
+and has no parameter list when it takes no argument (`client.contextWindow`, not `client.contextWindow()`). The one
+family of `get` names is a typed read by key, as `Map.get` and Typesafe Config's `getString` are:
+`SafeParameterExtractor.getString(path)`, `getInt`, `getOptionalString`. A `getX` left in an `@Experimental` type
+(`SemanticBlock.getBlockSummary`, `TokenWindow.getUsageInfo`) predates the rule and is renamed when that type is
+next changed.
+
+**Constants.** `PascalCase`, as the Scala style guide has it: `MaxDepth`, `DefaultTimeout`. The exception is a
+constant named after an external identifier, which keeps that spelling (`TokenizerId.CL100K_BASE`).
+
+**Newtypes.** An identifier or quantity with its own type is an `opaque type` with a companion: `apply` when every
+value is valid, `create` returning a `Result` when not, and an `as...` accessor to unwrap it (`asString`,
+`asRatio`). Use the newtype in a public signature where one exists (`ProviderId`, `ModelName`) instead of a
+`String`.
 
 ### Run scalafmt
 
@@ -230,7 +295,7 @@ git checkout -b fix/short-description    # Use a descriptive branch name
 sbt scalafmtAll           # Format
 sbt test                  # Test the current Scala 3.7.1 build
 git add <specific-files>  # Stage only your changes
-git commit -m "Fix: short description of what and why"
+git commit -s -m "Fix: short description of what and why"   # -s adds the DCO sign-off CI checks
 git push origin fix/short-description
 ```
 
@@ -263,8 +328,8 @@ git push origin fix/short-description
 
 - [Code Review Guidelines](review-guidelines) — Detailed coding standards with examples
 - [Testing Guide](testing-guide) — How to write tests
-- [Configuration Boundary](configuration-boundary) — Config architecture
-- [Scalafix Rules](scalafix) — Automated code quality enforcement
+- [Configuration Boundary](../reference/configuration-boundary) — Config architecture
+- [Scalafix Rules](../reference/scalafix) — Automated code quality enforcement
 
 ---
 

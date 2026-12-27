@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import org.llm4s.llmconnect.config.{ ContextWindowResolver, OpenAIConfig }
 import org.llm4s.llmconnect.model.{ Citation, CompletionOptions, Conversation, UserMessage }
 import org.llm4s.llmconnect.provider.OpenAISdkFixtures.{ chunk, completion => completionOf, stream, transport }
@@ -26,7 +29,12 @@ final class OpenAIClientCitationsSpec extends AnyFlatSpec with Matchers with Eit
   private val model = "gpt-5-search-api"
 
   private val config = OpenAIConfig
-    .fromValues(modelName = model, apiKey = "test-api-key", organization = None, baseUrl = "https://example.invalid/v1")
+    .fromValues(
+      modelName = ModelName(model),
+      apiKey = Secret("test-api-key"),
+      organization = None,
+      baseUrl = BaseUrl("https://example.invalid/v1")
+    )
     .value
 
   private def complete(annotations: String, content: String = "Scala 3 was released in 2021.") = {
@@ -127,7 +135,7 @@ final class OpenAIClientCitationsSpec extends AnyFlatSpec with Matchers with Eit
     )
     val client = OpenAIClient.forTest(model, transport(streaming = _ => stream(content, stop)), config)
 
-    val completion = client.streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions(), _ => ()).value
+    val completion = client.streamComplete(Conversation(Seq(UserMessage("hi"))), CompletionOptions())(_ => ()).value
 
     completion.content shouldBe "Hi"
     completion.citations shouldBe Nil

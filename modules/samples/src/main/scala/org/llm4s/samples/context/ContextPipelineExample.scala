@@ -1,10 +1,11 @@
 package org.llm4s.samples.context
 
 import org.llm4s.config.Llm4sConfig
+import org.llm4s.llmconnect.provider.OpenAITokenizers
 import org.llm4s.context.{ ContextManager, ContextConfig, ConversationTokenCounter }
 import org.llm4s.llmconnect.LLMConnect
 import org.llm4s.llmconnect.model._
-import org.llm4s.types.{ Result, TokenBudget }
+import org.llm4s.types.Result
 import org.slf4j.LoggerFactory
 
 /**
@@ -21,7 +22,7 @@ import org.slf4j.LoggerFactory
  *       – ToolDeterministicCompaction runs first (externalize big tool outputs).
  *       – If still over: HistoryCompression creates [HISTORY_SUMMARY] digest(s).
  *       – If enabled and needed: LLM squeeze lowers digest to summaryTokenTarget.
- *       – FinalTokenTrim removes oldest messages (digest is pinned) to fit the window.
+ *       – FinalTokenTrim removes the oldest turns (leading system and digest messages are pinned) to fit the window.
  *   • If conversation ≤ budget: no steps run (no-op).
  *   • Tool-heavy convo collapses mostly via ToolDeterministicCompaction alone.
  *
@@ -52,7 +53,7 @@ object ContextPipelineExample {
       given org.llm4s.model.ModelRegistryService = registryService
       modelName                                  = providerCfg.model
       client       <- LLMConnect.getClient(providerCfg)
-      tokenCounter <- ConversationTokenCounter.forModel(modelName)
+      tokenCounter <- OpenAITokenizers.counterFor(modelName.asString).orElse(ConversationTokenCounter.cl100k())
       contextMgr   <- createContextManager(tokenCounter, client)
       results      <- runPipelineDemo(contextMgr, tokenCounter)
     } yield results
@@ -83,20 +84,23 @@ object ContextPipelineExample {
     val budgets       = Seq(5000, 10000, 20000)
     logger.info(s"Using aggressive budgets to force compression: ${budgets.mkString(", ")} tokens")
 
-    val results = for {
+    val scenarios = for {
       conversation <- conversations
       budget       <- budgets
-      result       <- testPipelineWithScenario(contextManager, tokenCounter, conversation, budget).toOption
-    } yield result
+    } yield (conversation, budget)
 
-    Right(PipelineDemoResults(results))
+    Result
+      .traverse(scenarios) { case (conversation, budget) =>
+        testPipelineWithScenario(contextManager, tokenCounter, conversation, budget)
+      }
+      .map(PipelineDemoResults(_))
   }
 
   private def testPipelineWithScenario(
     contextManager: ContextManager,
     tokenCounter: ConversationTokenCounter,
     conversation: Conversation,
-    budget: TokenBudget
+    budget: Int
   ): Result[ScenarioResult] = {
     val originalTokens = tokenCounter.countConversation(conversation)
 
@@ -109,7 +113,7 @@ object ContextPipelineExample {
         originalTokens = originalTokens,
         budget = budget,
         finalTokens = managed.finalTokens,
-        stepsApplied = managed.stepsApplied.map(_.name),
+        stepsApplied = managed.stepsApplied.map(_.stage.toString),
         compressionRatio = managed.overallCompressionRatio,
         success = managed.finalTokens <= budget
       )
@@ -158,7 +162,7 @@ object ContextPipelineExample {
 
   case class ScenarioResult(
     originalTokens: Int,
-    budget: TokenBudget,
+    budget: Int,
     finalTokens: Int,
     stepsApplied: Seq[String],
     compressionRatio: Double,

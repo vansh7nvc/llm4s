@@ -1,24 +1,393 @@
 # Scala blocks of the documentation that cannot compile as written. One per line: page | block hash | action | detail
 #   skip | reason   : the block is left out
-#   with | imports  : the block is compiled after these imports (separate with `;`)
+#   with | preamble : the block is compiled after these statements (separate with `;`): imports, or a typed
+#                     stand-in for a value an earlier block defines, e.g. `val store: MemoryStore = ???`
 # The hash is printed by `sbt docSnippetsReport`; editing a skipped block makes its entry stale and fails the build.
 getting-started/configuration.md | a87b6dca4f | skip | sbt build definition, not Scala source
 getting-started/configuration.md | 710572c7c5 | skip | sbt build definition, not Scala source
-getting-started/ollama-quickstart.md | 7eb63d2dc1 | skip | sbt build definition, not Scala source
+getting-started/ollama-quickstart.md | 546e0e227c | skip | sbt build definition, not Scala source
 getting-started/ollama-quickstart.md | b523e171b9 | skip | sbt build definition, not Scala source
+getting-started/first-example.md | 9beb2bb95c | skip | sbt build definition, not Scala source
 getting-started/first-example.md | a984c0ef30 | skip | three lines of a for-comprehension shown on their own: they are the generators of the full example above
-getting-started/configuration.md | c54b304c14 | with | import org.llm4s.config.Llm4sConfig
-getting-started/configuration.md | 7b6f72222c | with | import org.llm4s.llmconnect.model._
-getting-started/configuration.md | 85fecd44b4 | with | import org.llm4s.llmconnect.model._
+getting-started/configuration.md | ca91a867d4 | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.types.ProviderModelTypes.ProviderName
+getting-started/configuration.md | ef67dde531 | with | import org.llm4s.llmconnect.model._
+getting-started/configuration.md | 04567a0cb2 | with | import org.llm4s.llmconnect.model._
+getting-started/configuration.md | dffedb6d3e | skip | needs llm4s-observability-otel, which llm4s-samples leaves off its classpath (UpgradeGuideSpec checks that); FileTracingSpec covers OpenTelemetryTracing.toFiles
 getting-started/first-example.md | 89f9b90d1e | with | import org.llm4s.types.Result
-getting-started/first-example.md | 6cfa524a1f | with | import org.llm4s.llmconnect.model._
+getting-started/first-example.md | 5845843420 | with | import org.llm4s.llmconnect.model._
 getting-started/first-example.md | f69eeea180 | with | import org.llm4s.llmconnect.model._
 getting-started/first-example.md | 755ae2a95f | with | import org.llm4s.llmconnect.model._
-getting-started/first-example.md | 943f967995 | with | import org.llm4s.agent.Agent; import org.llm4s.toolapi.ToolRegistry
-getting-started/first-example.md | 14b2aad038 | with | import org.llm4s.llmconnect.model._
+getting-started/first-example.md | 1e6757e734 | with | import org.llm4s.agent.Agent; import org.llm4s.toolapi.ToolRegistry
+getting-started/first-example.md | 846d9ce219 | with | import org.llm4s.llmconnect.model._
 getting-started/first-example.md | 3efbf67f4d | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.LLMConnect; import org.llm4s.llmconnect.model._; import org.llm4s.model.ModelRegistryService
 getting-started/first-example.md | 7cb679647e | with | import org.llm4s.llmconnect.model._
 getting-started/first-example.md | 5a602dab3e | with | import org.llm4s.llmconnect.model._
-getting-started/ollama-quickstart.md | 36e396831d | with | import org.llm4s.llmconnect.model.CompletionOptions
-getting-started/testing-guide.md | 982ea603dd | skip | conceptual pseudocode by its own comment: InMemoryVectorStore, embedder and RAGPipeline are stand-ins, not llm4s classes
+getting-started/ollama-quickstart.md | 4e9c8e6279 | with | import org.llm4s.llmconnect.model.CompletionOptions
 getting-started/first-example.md | dc23df3294 | with | import org.llm4s.llmconnect.model._
+getting-started/installation.md | 7e98f06e0a | skip | Mill build definition (build.mill), not Scala source
+getting-started/installation.md | 19c4eb54a5 | skip | Scala CLI directives (the version is a template variable), not Scala source
+reference/providers/openai.md | e116ab7e84 | skip | sbt build definition, not Scala source
+reference/providers/anthropic.md | 42d96ef6be | skip | sbt build definition, not Scala source
+reference/providers/gemini.md | eefc81026e | skip | sbt build definition, not Scala source
+reference/providers/watsonx.md | afa57b6d42 | skip | sbt build definition, not Scala source
+reference/providers/deepseek.md | 5b738f4a9e | skip | sbt build definition, not Scala source
+reference/providers/openai-compatible.md | 5b738f4a9e | skip | sbt build definition, not Scala source
+reference/providers/mistral.md | 5b738f4a9e | skip | sbt build definition, not Scala source
+reference/providers/cohere.md | 5b738f4a9e | skip | sbt build definition, not Scala source
+reference/providers/xai.md | 5b738f4a9e | skip | sbt build definition, not Scala source
+reference/providers/ollama.md | 7eb63d2dc1 | skip | sbt build definition, not Scala source
+reference/providers/azure.md | 212673b3ef | skip | sbt build definition, not Scala source
+reference/providers/perplexity.md | 21b6f45251 | skip | sbt build definition, not Scala source
+guide/basic-usage.md | 26fea8f0c8 | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.{ LLMClient, LLMConnect }; import org.llm4s.llmconnect.model._; import org.llm4s.model.ModelRegistryService; import org.llm4s.types.Result
+guide/basic-usage.md | 54302bfb43 | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.{ LLMClient, LLMConnect }; import org.llm4s.llmconnect.model._; import org.llm4s.model.ModelRegistryService; import org.llm4s.types.Result
+guide/basic-usage.md | ef5e8e7dfe | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.{ LLMClient, LLMConnect }; import org.llm4s.llmconnect.model._; import org.llm4s.model.ModelRegistryService; import org.llm4s.types.Result
+guide/basic-usage.md | 5db7871ebb | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.{ LLMClient, LLMConnect }; import org.llm4s.llmconnect.model._; import org.llm4s.model.ModelRegistryService; import org.llm4s.types.Result
+guide/basic-usage.md | 29d02e8f18 | with | import org.llm4s.llmconnect.model._; import org.llm4s.types.Result
+guide/basic-usage.md | 9eb86e6783 | with | import org.llm4s.llmconnect.model._; import org.llm4s.types.Result
+guide/basic-usage.md | deca383ea9 | with | import org.llm4s.llmconnect.model._; import org.llm4s.types.Result
+guide/basic-usage.md | ed6fda0f98 | with | import org.llm4s.llmconnect.model._; import org.llm4s.types.Result
+guide/basic-usage.md | 90dff515d7 | with | import org.llm4s.llmconnect.model._; import org.llm4s.types.Result
+guide/basic-usage.md | 3924ea54e4 | with | import org.llm4s.error.LLMError
+guide/error-handling.md | 3924ea54e4 | with | import org.llm4s.error.LLMError
+guide/evaluation.md | 309519c958 | with | val capitals: org.llm4s.eval.dataset.Dataset[String, String] = ???; val target: org.llm4s.eval.Target[String, String] = ???
+guide/evaluation.md | b78caabf4e | with | val capitals: org.llm4s.eval.dataset.Dataset[String, String] = ???; val target: org.llm4s.eval.Target[String, String] = ???
+guide/evaluation.md | 7bcb229062 | with | val capitals: org.llm4s.eval.dataset.Dataset[String, String] = ???
+guide/evaluation.md | 8faf7c86b1 | with | val agent: org.llm4s.agent.Agent = ???
+guide/evaluation.md | 46efc6c62d | with | val judgeClient: org.llm4s.llmconnect.LLMClient = ???; val rag: org.llm4s.rag.RAG = ???
+guide/vector-store-elasticsearch.md | 82d7940cc0 | skip | sbt build definition, not Scala source
+guide/vector-store-redis.md | 1ec60e6ed3 | skip | sbt build definition, not Scala source
+guide/vector-store-elasticsearch.md | 0c5a836dc4 | with | import org.llm4s.vectorstore.elasticsearch._
+guide/vector-store-opensearch.md | e77789c123 | with | import org.llm4s.vectorstore.opensearch._
+guide/vector-store-redis.md | c2d63ce84e | with | import org.llm4s.vectorstore.redis._
+guide/vector-store.md | 3444be8ce8 | with | import org.llm4s.vectorstore._
+guide/vector-store.md | a95d21c168 | with | import org.llm4s.vectorstore._
+guide/vector-store.md | 6d038549b2 | with | import org.llm4s.vectorstore._
+guide/vector-store.md | 81578bed66 | with | import org.llm4s.vectorstore._
+guide/vector-store.md | dd3f42e9a1 | with | import org.llm4s.vectorstore.MetadataFilter._
+guide/vector-store.md | 15dd88908d | with | import org.llm4s.vectorstore.MetadataFilter._
+guide/vector-store.md | 7cfa35e8f5 | with | import org.llm4s.vectorstore._
+guide/vector-store-practices.md | e3b73b6495 | with | import org.llm4s.vectorstore._; import org.llm4s.vectorstore.MetadataFilter._
+guide/vector-store.md | 50faf924a4 | with | import org.llm4s.types.Result; import org.llm4s.vectorstore._
+guide/vector-store-practices.md | fcf9891d96 | skip | needs llm4s-rag-testkit, which llm4s-samples does not depend on; the testkit's own SQLiteContractSpecs run the same suite
+guide/reliability.md | bf415fab7f | skip | the factory's signature, with parameter types in place of arguments; the call is in the next block
+guide/reliability.md | 920c90ecff | skip | API reference: the class's signature and members without their bodies
+guide/reliability.md | f4a41421d1 | with | import org.llm4s.reliability._
+guide/reliability.md | 390cc3e0e3 | with | import org.llm4s.reliability._
+guide/reliability.md | fd2c3a178c | with | import org.llm4s.reliability._
+guide/reliability.md | a48b40ce3c | with | import org.llm4s.reliability._; import scala.concurrent.duration._; import org.llm4s.error._
+guide/reliability.md | b30e8f450e | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | 3e8d9ad0b6 | with | import org.llm4s.reliability._
+guide/reliability.md | e74c980066 | with | import org.llm4s.reliability._
+guide/reliability.md | 37f427ee8d | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | 4b0a1df034 | with | import org.llm4s.reliability._
+guide/reliability.md | 3c08921f4e | with | import org.llm4s.reliability._
+guide/reliability.md | 2c0d6d235a | with | import org.llm4s.reliability._
+guide/reliability.md | 042b453ed9 | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | 73e2ef368d | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | 94a0e049b6 | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | f07b226a63 | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | fd7444ceaf | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | f80a144a85 | with | import org.llm4s.reliability._
+guide/reliability.md | 96df290f68 | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.LLMConnect; import org.llm4s.model.ModelRegistryService
+guide/reliability.md | 9747e5986b | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.LLMConnect; import org.llm4s.model.ModelRegistryService; import org.llm4s.reliability._
+guide/reliability.md | f2ecd432aa | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | 3693c9098a | with | import scala.concurrent.duration._
+guide/reliability.md | 04c0cd961c | with | import scala.concurrent.duration._
+guide/reliability.md | 708c0ce1fc | with | import org.llm4s.reliability._; import scala.concurrent.duration._
+guide/reliability.md | 60141646e3 | with | import org.llm4s.error.LLMError; import scala.concurrent.duration.FiniteDuration
+guide/agents/handoffs.md | a9aa90095d | skip | specialistBuilder stands for the reader's specialist AgentBuilder; the Quick Start above shows a full one
+guide/agents/handoffs.md | 8797be310f | with | import org.llm4s.agent.Agent; import org.llm4s.agent.Handoff
+guide/agents/handoffs.md | 66c968311e | skip | specialistBuilder stands for the reader's specialist AgentBuilder; the Quick Start above shows a full one
+guide/agents/handoffs.md | c2851c9c8a | skip | mathAgent, codeAgent, legalAgent and medicalAgent stand for specialist builders the page does not define
+guide/agents/handoffs.md | 11f44a1d8d | with | import org.llm4s.agent.Agent; import org.llm4s.agent.Handoff
+guide/agents/handoffs.md | 3d591c6823 | skip | queryDatabaseTool, generateChartTool, exportCSVTool and basicTools stand for the reader's own tools
+guide/agents/handoffs.md | a466d5b776 | with | import org.llm4s.agent.Agent; import org.llm4s.agent.Handoff
+guide/agents/handoffs.md | 9173bcb549 | skip | continues the customer support example above: billingAgent is the builder defined there
+guide/agents/handoffs.md | a7e216e203 | skip | mainAgent and query stand for an agent built as above and the user's question
+guide/agents/handoffs.md | 10d54e6bc1 | skip | specialist is the builder of the examples above; the comments sketch a conversation
+guide/agents/handoffs.md | 7fdebf1862 | with | import org.llm4s.agent.Handoff
+guide/agents/handoffs.md | 325a7ae427 | skip | agent stands for the specialist builder being described
+guide/agents/handoffs.md | 60975716bb | with | import org.llm4s.agent.Agent
+guide/agents/handoffs.md | 91dac2740e | skip | the withHandoffs calls shown on their own, without the builder they continue
+guide/agents/guardrails.md | 2155effbf1 | skip | the guardrail lists are elided as (...): the examples below fill them
+guide/agents/guardrails.md | 751bc216da | with | import org.llm4s.agent.Agent; import org.llm4s.agent.guardrails.builtin._
+guide/agents/guardrails.md | dade69a057 | with | import org.llm4s.agent.Agent; import org.llm4s.agent.guardrails.builtin._
+guide/agents/guardrails.md | ab0f6119e8 | with | import org.llm4s.agent.Agent
+guide/agents/guardrails.md | 44b8cf78bd | with | import org.llm4s.agent.Agent
+guide/agents/guardrails.md | df55ca4850 | with | import org.llm4s.agent.Agent
+guide/agents/guardrails.md | a7d554daf6 | with | import org.llm4s.agent.guardrails.builtin._
+guide/agents/guardrails.md | 77f3561d4b | with | import org.llm4s.agent.guardrails.CompositeGuardrail; import org.llm4s.agent.guardrails.builtin._
+guide/agents/guardrails.md | 591325d69b | with | import org.llm4s.agent.guardrails.CompositeGuardrail; import org.llm4s.agent.guardrails.builtin._
+guide/agents/guardrails.md | 910bf055fb | skip | continues the sequential composite above: sequentialValidation is defined there
+guide/agents/guardrails.md | 8b33e88afe | with | import org.llm4s.agent.Agent
+guide/agents/guardrails.md | 2bde24ac11 | with | import org.llm4s.agent.Agent
+guide/agents/guardrails.md | b3393df8fd | with | import org.llm4s.agent.Agent
+guide/agents/guardrails.md | 76b11bed33 | with | import org.llm4s.agent.AgentStatus
+guide/agents/guardrails.md | 8f11dfd07b | with | import org.llm4s.agent.Agent; import org.llm4s.agent.guardrails.builtin._
+guide/agents/guardrails.md | fcab15ce3f | with | import org.llm4s.agent.guardrails.builtin._
+guide/agents/human-review.md | 25590550c3 | skip | runtime, graph and input stand for the reader's own GraphRuntime, compiled graph and input
+guide/agents/human-review.md | 47bb680384 | with | import org.llm4s.agent.graph.*; val runtime: GraphRuntime = ???; val graph: CompiledGraph[Vector[String], String] = ???; val worker: NodeRef[String] = ???
+guide/agents/index.md | 32e48b77f6 | skip | sbt build definition, not Scala source
+guide/agents/middleware.md | 7316ca7315 | skip | sbt build definition, not Scala source
+guide/agents/index.md | 8f4ed128d4 | with | import org.llm4s.agent.Agent; import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.LLMConnect; import org.llm4s.model.ModelRegistryService
+guide/agents/agent-tools.md | 82582ede43 | skip | chargeSpec and payments stand for the reader's own tool spec and payment client
+guide/agents/agent-tools.md | f34868d54d | skip | chargeSchema and payments stand for the reader's own schema and payment client
+guide/agents/agent-tools.md | 6774605f9e | skip | appendSpec, read and writeIfUnchanged stand for the reader's own tool spec and file access
+guide/agents/agent-tools.md | 4e82ccb227 | skip | bookSpec, bookings, agent and thread stand for the reader's own tool spec, booking client, agent and thread
+guide/agents/harness.md | 3f06adc79e | skip | dir, image and port stand for the workspace directory, runner image and port the reader starts
+guide/agents/agent-tools.md | 15ca9efc01 | skip | baseSpec and workspaceId stand for the reader's own tool spec and workspace
+guide/agents/harness.md | f15f77a51f | with | import org.llm4s.agent.Agent
+guide/agents/harness.md | 7f0b64b8a6 | with | import org.llm4s.agent.Agent
+guide/agents/harness.md | 17c3af78c5 | with | import org.llm4s.agent.Agent
+guide/agents/harness.md | 4a8092bb7b | with | import org.llm4s.agent.Agent
+guide/agents/harness.md | c58e4d4ee0 | with | import org.llm4s.agent.Agent
+guide/agents/harness.md | d7fa46f052 | with | import org.llm4s.agent.Agent
+guide/agents/index.md | 9da16c5dd7 | with | import org.llm4s.agent.Agent
+guide/agents/index.md | 36fb50d046 | with | import org.llm4s.agent.Agent
+guide/agents/index.md | 4f67dff48d | with | import org.llm4s.agent.Agent
+guide/agents/context-and-history.md | b7deab0a7d | with | import org.llm4s.agent.Agent
+guide/agents/context-and-history.md | 3a0a1f8daa | with | import org.llm4s.agent.Agent
+guide/agents/context-and-history.md | b24cd6b180 | with | import org.llm4s.agent.Agent
+guide/agents/index.md | be4f20b575 | with | import org.llm4s.agent.Agent
+reference/doctor.md | ac763e3c9e | skip | sbt build definition, not Scala source
+guide/direct-style.md | 702ec90779 | skip | sbt build definition, not Scala source
+scala-ai/agents.md | 825dc005dd | skip | sbt build definition, not Scala source
+scala-ai/llm-framework.md | f41ac720c4 | skip | sbt build definition, not Scala source
+scala-ai/providers.md | 6bfa1a8590 | skip | sbt build definition, not Scala source
+scala-ai/rag.md | e66ecd7f53 | skip | sbt build definition, not Scala source
+guide/prompts.md | 2d79f3f834 | skip | sbt build definition, not Scala source
+guide/tapir-tools.md | eebc6138ab | skip | sbt build definition, not Scala source
+guide/http-transport.md | 0d09a75d93 | skip | sbt build definition, not Scala source
+getting-started/local-jlama.md | 8d860f48e1 | skip | sbt build definition, not Scala source
+tutorials/support-assistant/part-1-first-call.md | c0673f0690 | with | import org.llm4s.llmconnect.LLMClient; import org.llm4s.llmconnect.model.CompletionOptions; import org.llm4s.types.Result; import org.llm4s.samples.tutorial.supportassistant.Part1FirstCall.conversationFor
+tutorials/support-assistant/part-1-first-call.md | 243847ae3c | with | import org.llm4s.llmconnect.LLMClient; import org.llm4s.types.Result
+tutorials/support-assistant/part-2-typed-answers.md | 8e136f7a09 | with | import org.llm4s.schema.*; import org.llm4s.samples.tutorial.supportassistant.Part2TypedAnswers.Ticket
+tutorials/support-assistant/part-2-typed-answers.md | 5af41b0c73 | with | import org.llm4s.llmconnect.LLMClient; import org.llm4s.types.Result; import org.llm4s.samples.tutorial.supportassistant.Part2TypedAnswers.{ Ticket, classify }
+tutorials/support-assistant/part-3-tools.md | c74d0037c2 | with | import org.llm4s.schema.*; import org.llm4s.toolapi.ToolFunction; import org.llm4s.types.Result; import upickle.default.ReadWriter
+tutorials/support-assistant/part-3-tools.md | e9be0f0903 | with | import org.llm4s.types.Result; import org.llm4s.samples.tutorial.supportassistant.Part3Tools.{ orderTool, policyTool }
+guide/for-python-developers.md | 37ce026ffe | with | import org.llm4s.samples.guides.PythonDevelopersGuide.FirstCall.ask
+guide/rag-evaluation.md | 10931d5ebd | skip | API reference: the class's signature and members without their bodies
+guide/rag-evaluation.md | cbf7728d95 | skip | API reference: the object's members without their bodies
+guide/rag-evaluation.md | 9ab2d9bb42 | skip | API reference: the case class and its companion's members without their bodies
+guide/rag-evaluation.md | b191ff602e | skip | API reference: the case classes' fields and members without their bodies
+guide/rag-evaluation.md | bf46734ded | skip | API reference: the class's signature and members without their bodies
+guide/rag-evaluation.md | f2b322db11 | skip | API reference: the object's members without their bodies
+tutorials/support-assistant/part-4-help-centre.md | 256a3f8dde | with | import org.llm4s.samples.tutorial.supportassistant.Part4HelpCentre.articles
+tutorials/support-assistant/part-4-help-centre.md | ce8185ac81 | with | import org.llm4s.rag.RAG; import org.llm4s.types.Result
+tutorials/support-assistant/part-4-help-centre.md | 2c732129e1 | with | import org.llm4s.llmconnect.LLMClient; import org.llm4s.rag.RAG; import org.llm4s.types.Result; import org.llm4s.samples.tutorial.supportassistant.Part3Tools
+tutorials/support-assistant/part-5-safety-memory.md | 8eaffdfd48 | with | import org.llm4s.samples.tutorial.supportassistant.Part3Tools
+tutorials/support-assistant/part-5-safety-memory.md | 0a03fc5f05 | with | import org.llm4s.llmconnect.LLMClient; import org.llm4s.types.Result; import org.llm4s.samples.tutorial.supportassistant.Part5SafetyMemory.{ reply, safeAgent }
+tutorials/support-assistant/part-6-testing.md | fd17c84896 | with | import org.llm4s.samples.tutorial.supportassistant.Part5SafetyMemory
+tutorials/support-assistant/part-7-serving.md | 7ed3b72556 | with | import org.llm4s.samples.tutorial.supportassistant.Part5SafetyMemory
+tutorials/support-assistant/part-7-serving.md | f4db8156b8 | with | import org.llm4s.types.Result; import upickle.default.ReadWriter; import org.llm4s.samples.tutorial.supportassistant.Part7Serving.{ ChatRequest, ChatResponse }
+tutorials/support-assistant/part-7-serving.md | 6cbe6363a1 | with | import org.llm4s.agent.Agent; import org.llm4s.llmconnect.LLMClient; import org.llm4s.types.Result; import org.llm4s.samples.tutorial.supportassistant.{ Part3Tools, Part5SafetyMemory }
+tutorials/support-assistant/part-7-serving.md | ba2bc61006 | with | import org.llm4s.types.Result; import org.llm4s.samples.tutorial.supportassistant.Part7Serving.ChatResponse
+tutorials/support-assistant/part-7-serving.md | a6a1be9c13 | with | import com.sun.net.httpserver.HttpServer; import org.llm4s.llmconnect.LLMClient; import org.llm4s.trace.Tracing; import org.llm4s.types.Result; import org.llm4s.samples.tutorial.supportassistant.Part7Serving.{ counted, observedAgent, respond, serve }
+guide/agents/guardrails.md | 8ad9467374 | skip | continues the imports block above with `judge`, the reader's own client: RagGuardrailsGuideSpec runs this code
+guide/agents/guardrails.md | a492bbe7ca | skip | uses `judge` and the reader's own search_docs tool: RagGuardrailsGuideSpec runs this code
+guide/agents/guardrails.md | eb9f09daf4 | skip | uses `judge`, the reader's own client: RagGuardrailsGuideSpec runs this code
+guide/agents/guardrails.md | ed67fab4bd | skip | uses `judge`, the reader's own client: RagGuardrailsGuideSpec runs this code
+guide/speech.md | 03ac783315 | skip | stt, audioInput and options stand for the client, input and options of the examples above
+guide/multimodal.md | 7675739778 | skip | plotSpec and render stand for the tool's own spec and plotting code; the imports are the block above's
+guide/agents/streaming.md | 7292751e70 | skip | a sketch of the EventType API: context, value and listener stand for a task's context, its payload and an event listener
+guide/stt-domain-model.md | fc17aea067 | skip | Transcription(...) elides the fields; the blocks above show how a transcription is built
+guide/observability/enhanced-tracing-use-cases.md | af3385a2f9 | skip | an outline of a TraceStore implementation: the method bodies and the other members are elided with // ...
+guide/observability/enhanced-tracing-use-cases.md | 57c21cf8df | skip | one method of a ScalaTest suite mixing in BeforeAndAfterEach, shown on its own
+guide/zio.md | a98b1ebfe6 | skip | sbt build definition, not Scala source
+guide/zio.md | 1f7113dd23 | with | val existingClient: org.llm4s.llmconnect.LLMClient = client
+guide/zio.md | 554c04f10d | with | val client: org.llm4s.zio.LLMClientZ = ???
+guide/zio.md | 5e47087439 | with | import zio.ZIO; val client: org.llm4s.zio.LLMClientZ = ???
+guide/zio.md | f3f49461ef | with | val agentZ: org.llm4s.zio.AgentZ = ???
+guide/zio.md | 414efc1a84 | with | import zio.ZIO; val client: org.llm4s.zio.LLMClientZ = ???
+guide/cats-effect.md | 775e3038cc | skip | sbt build definition, not Scala source
+guide/cats-effect.md | eb8598eb20 | with | import cats.effect.IO; val existingClient: org.llm4s.llmconnect.LLMClient = client
+guide/cats-effect.md | bacb55bd8f | with | import cats.effect.IO; val client: org.llm4s.effect.cats.LLMClientIO[IO] = ???
+guide/concepts.md | 42f96d8a0d | with | import org.llm4s.llmconnect.LLMClient; import org.llm4s.types.Result; val clientResult: Result[LLMClient] = ???
+guide/cats-effect.md | 2a722fa69e | with | import cats.effect.IO; val client: org.llm4s.effect.cats.LLMClientIO[IO] = ???
+guide/cats-effect.md | 90dea943da | with | import cats.effect.IO; val agentIO: org.llm4s.effect.cats.AgentIO[IO] = ???
+guide/cats-effect.md | f822f63401 | with | import cats.effect.IO; val client: org.llm4s.effect.cats.LLMClientIO[IO] = ???
+guide/cost-controls.md | c88d5c3f89 | with | import org.llm4s.llmconnect.model._
+guide/cost-controls.md | 4d55f2c2eb | with | import org.llm4s.llmconnect.model._; val questions: Seq[String] = ???; def withDocument(question: String): Conversation = ???
+guide/cost-controls.md | 556273ebc2 | with | import org.llm4s.llmconnect.model._
+guide/builtin-tools.md | 9494a7596d | with | import org.llm4s.toolapi.{ ToolFunction, ToolRegistry }; import org.llm4s.toolapi.builtin.BuiltinTools; val myTool: ToolFunction[?] = ???
+guide/rag-query-transformers.md | 0976b6bdd7 | with | val llmClient: org.llm4s.llmconnect.LLMClient = client
+guide/rag-query-transformers.md | 5435420347 | with | import org.llm4s.types.Result
+guide/rag-query-transformers.md | 43a8822528 | skip | uses the AbbreviationExpander class of the block above, which is compiled there
+guide/rag-query-transformers.md | a005eab676 | with | import org.llm4s.rag.RAG; val expander: org.llm4s.rag.transform.QueryTransformer = ???
+guide/observability/provider-exchange-logging.md | cd9f4a77b3 | with | import org.llm4s.llmconnect.ProviderExchange
+guide/agents/multiple-machines.md | df8910b85c | with | val store: org.llm4s.agent.graph.spi.CheckpointStore = ???; val runtime: org.llm4s.agent.graph.GraphRuntime = ???; val queue: org.llm4s.agent.service.RunQueue = ???; val metrics: org.llm4s.metrics.MetricsCollector = ???; val tenant: org.llm4s.agent.graph.TenantId = ???; val submitter: org.llm4s.agent.service.RunSubmitter = ???
+guide/agents/multiple-machines.md | cd981b6c6e | with | val registry: io.prometheus.metrics.model.registry.PrometheusRegistry = ???; val store: org.llm4s.agent.graph.spi.CheckpointStore = ???
+guide/agents/multiple-machines.md | 44aa757fcc | with | val config: com.typesafe.config.Config = ???; val store: org.llm4s.agent.graph.spi.CheckpointStore = ???; val queue: org.llm4s.agent.service.RunQueue = ???; val queueSettings: org.llm4s.agent.service.RunQueueSettings = ???; val metrics: org.llm4s.metrics.MetricsCollector = ???; val worker: org.llm4s.agent.service.AgentWorker = ???; val submitter: org.llm4s.agent.service.RunSubmitter = ???; val agentId: org.llm4s.agent.AgentId = ???; val tenant: org.llm4s.agent.graph.TenantId = ???
+guide/agents/multiple-machines.md | 1c01be88b9 | with | val store: org.llm4s.agent.graph.spi.CheckpointStore = ???; val submitter: org.llm4s.agent.service.RunSubmitter = ???; val runtime: org.llm4s.agent.graph.GraphRuntime = ???; val metrics: org.llm4s.metrics.MetricsCollector = ???; val agentId: org.llm4s.agent.AgentId = ???; val tenant: org.llm4s.agent.graph.TenantId = ???
+guide/caching.md | 083446a869 | with | val base: org.llm4s.llmconnect.EmbeddingClient = embedder
+guide/caching.md | 5a5eacb3b7 | with | val base: org.llm4s.llmconnect.EmbeddingClient = embedder
+guide/caching.md | 51a461300f | with | val base: org.llm4s.llmconnect.EmbeddingClient = embedder; given org.llm4s.model.ModelRegistryService = ???
+guide/caching.md | 6d6ab2c726 | with | val base: org.llm4s.llmconnect.EmbeddingClient = embedder
+guide/caching.md | f5ee5e39c7 | with | val embeddingClient: org.llm4s.llmconnect.EmbeddingClient = embedder; val cacheConfig: org.llm4s.llmconnect.caching.CacheConfig = ???; val tracing: org.llm4s.trace.Tracing = ???
+guide/caching.md | 674e919be2 | with | val embeddingClient: org.llm4s.llmconnect.EmbeddingClient = embedder; val cacheConfig: org.llm4s.llmconnect.caching.CacheConfig = ???; val tracing: org.llm4s.trace.Tracing = ???; val clock: java.time.Clock = ???
+guide/jev.md | 975f60b158 | skip | sbt build definition, not Scala source
+guide/jev.md | f1e8f1ba15 | with | import org.llm4s.jev._; val config: JevConfig = ???
+guide/jev.md | 734f942306 | with | import org.llm4s.jev._
+guide/agents/delegation.md | 6f0e30e09c | with | val researchTools: org.llm4s.agent.graph.tool.ToolSet = ???
+guide/agents/delegation.md | d78c0ce418 | with | import org.llm4s.agent.graph.middleware.MiddlewareId; val researcher: org.llm4s.agent.delegation.TypedAgent[?, ?] = ???
+guide/agents/delegation.md | 9d73e8c490 | with | import org.llm4s.agent.delegation.DelegationConfig; import org.llm4s.llmconnect.model.CompletionOptions; val researcher: org.llm4s.agent.delegation.TypedAgent[?, ?] = ???; val critic: org.llm4s.agent.delegation.TypedAgent[?, ?] = ???; val smallClient: org.llm4s.llmconnect.LLMClient = client
+guide/agents/delegation.md | ba720f03e4 | with | import org.llm4s.agent.AgentStatus; import org.llm4s.agent.delegation.{ ChildInterrupt, DelegatedRequest }; final case class UnitChoice(unit: String) derives upickle.default.ReadWriter
+guide/agents/delegation.md | 755a79749e | with | import org.llm4s.agent.graph.middleware.{ PermissionMiddleware, PermissionRule }; import org.llm4s.agent.graph.tool.Operation
+guide/agents/delegation.md | 1be3d8ac64 | with | import org.llm4s.agent.graph.EventHandlers; import org.llm4s.agent.events.{ AgentEvents, SubagentEvents }
+guide/agents/streaming.md | 1c0436460d | with | import org.llm4s.agent.events.AgentEvents; import org.llm4s.agent.graph.ThreadId
+guide/agents/streaming.md | 9f6cf14716 | with | import org.llm4s.agent.events.AgentEvents; import org.llm4s.agent.graph.ThreadId
+guide/agents/streaming.md | 082eb76c98 | with | import org.llm4s.agent.graph.{ GraphRuntime, RunConfig, StreamEvent, TenantId }; val runtime: GraphRuntime = ???; val listener: StreamEvent => Unit = ???
+guide/agents/streaming.md | 1d6f4d33d7 | with | val store: org.llm4s.agent.graph.Checkpointer = ???
+guide/agents/streaming.md | 9438a59893 | skip | the ZIO and Pekko lines elide their cases as /* same cases */; the AgentStreamIOExample and AgentStreamZIOExample samples run the full forms
+guide/agents/streaming.md | e30bdc663e | with | import cats.effect.IO; import org.llm4s.agent.AgentRun; import org.llm4s.agent.events.AgentEvents; import org.llm4s.agent.graph.{ EventHandlers, EventType, StreamEvent }; final case class CheckedPath(path: String) derives upickle.default.ReadWriter; type Checked = CheckedPath; val Checked: EventType[CheckedPath] = ???; val run: AgentRun = ???; val agentIO: org.llm4s.effect.cats.AgentIO[IO] = ???; val agentZ: org.llm4s.zio.AgentZ = ???; val agentPekko: org.llm4s.pekko.AgentPekko = ???
+guide/agents/streaming.md | ef9d4210ac | with | import org.llm4s.agent.events.AgentEvents; import org.llm4s.agent.graph.{ EventHandlers, EventType, StreamEvent }; final case class CheckedPath(path: String) derives upickle.default.ReadWriter; type Checked = CheckedPath; val Checked: EventType[CheckedPath] = ???
+guide/agents/memory.md | 672aeff8d0 | skip | sbt build definition, not Scala source
+guide/agents/memory.md | 362b0b0114 | skip | sbt build definition, not Scala source
+guide/agents/memory.md | 8fecccb588 | with | import org.llm4s.agent.memory._
+guide/agents/memory.md | d665f6879c | with | import org.llm4s.agent.memory._
+guide/agents/memory.md | ec6f64418a | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | 347b34da57 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | a731324c06 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | e471e69f43 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | 88142f5eac | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | 3e8ea51963 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | 5938488922 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | 24bb971ca2 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | c10c2f0163 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | 8ac11db4f1 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | add87ac53f | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | cd19967538 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | 019e14c8b7 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???
+guide/agents/memory.md | 2f07b19da6 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result
+guide/agents/memory.md | e7b259fab4 | with | import org.llm4s.agent.memory._; import org.llm4s.types.Result; val manager: MemoryManager = ???; val store: MemoryStore = ???; def consolidate(manager: MemoryManager): Result[MemoryManager] = ???; val thirtyDaysAgo: java.time.Instant = ???
+guide/agents/memory.md | 1a2f74f2d2 | skip | needs llm4s-memory-testkit, which llm4s-samples does not depend on; the testkit's own MemoryStoreContractSpecs run the same suite
+guide/context-window-pruning.md | 6a11297f00 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | d9727a377f | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | 2d85af2441 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | c2431dc4a1 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | 1ecb40525f | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | de2b4ffe0e | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | a4ab876ab4 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | cae4159092 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | b74b2e03b4 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | 52b82f4fcd | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | 9ec8eb4e05 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | 41f70268ea | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | acf324b1c7 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | f4026860ea | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._
+guide/context-window-pruning.md | 07f32657ea | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._; def tokenCount: Int = ???; val limit: Int = ???
+guide/context-window-pruning.md | fabdf655b9 | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._; def adaptiveFor(registry: org.llm4s.model.ModelRegistryService, model: String): org.llm4s.types.Result[PruningStrategy] = ???; val registry: org.llm4s.model.ModelRegistryService = ???; val providerConfig: org.llm4s.llmconnect.config.ProviderConfig = ???
+guide/context-window-pruning.md | fcbb9d62ae | with | val logger: org.slf4j.Logger = ???; val result: org.llm4s.agent.AgentResult = ???
+guide/context-window-pruning.md | 117737ff5a | with | import org.llm4s.agent.{ ContextWindowConfig, PruningStrategy }; import org.llm4s.llmconnect.model._; import org.llm4s.agent.Agent; import org.llm4s.agent.graph.middleware.ContextWindowMiddleware; val config: ContextWindowConfig = ???
+guide/stt-domain-model.md | e17e5d574f | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/stt-domain-model.md | e5192ab2ba | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/stt-domain-model.md | 4fb333d9fb | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/stt-domain-model.md | f63a5fae02 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/stt-domain-model.md | 5f357d1a75 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/stt-domain-model.md | 684d68ed97 | with | import java.util.concurrent.TimeoutException; import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/stt-domain-model.md | c276106f81 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/stt-domain-model.md | e24beb51c1 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/stt-domain-model.md | 1bf307173b | with | import org.llm4s.speech.AudioMeta; import scala.concurrent.duration.FiniteDuration; import org.llm4s.speech.stt.WordTimestamp
+guide/stt-domain-model.md | e1a858020e | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result; val provider: SpeechToText = ???; val audio: AudioInput = ???
+guide/stt-domain-model.md | 40369771d6 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result; val provider: SpeechToText = ???; val audio: AudioInput = ???
+guide/stt-domain-model.md | 5ac096e277 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result; val provider: SpeechToText = ???; val audio: AudioInput = ???
+guide/stt-domain-model.md | 1b89124785 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result; val provider: SpeechToText = ???; val audio: AudioInput = ???; val options: STTOptions = ???
+guide/stt-domain-model.md | 6fe14e8067 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result; val provider: SpeechToText = ???; val audio: AudioInput = ???; val options: STTOptions = ???
+guide/stt-domain-model.md | e87c5699a0 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result; val provider: SpeechToText = ???; val audio: AudioInput = ???; val options: STTOptions = ???
+guide/stt-domain-model.md | 659e9acdf3 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result; val provider: SpeechToText = ???; val input: AudioInput = ???; val userThreshold: Double = ???
+guide/stt-domain-model.md | 526d329716 | with | import org.llm4s.speech._; import org.llm4s.speech.stt._; import org.llm4s.types.Result
+guide/observability/enhanced-tracing-use-cases.md | c463f6c21f | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant
+guide/observability/enhanced-tracing-use-cases.md | 13dbdf379a | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; import org.scalatest.Assertions.fail; import org.scalatest.matchers.should.Matchers._
+guide/observability/enhanced-tracing-use-cases.md | f02474eefd | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val store: InMemoryTraceStore = ???; val traceId: TraceId = ???
+guide/observability/enhanced-tracing-use-cases.md | ff7e599e1a | with | import org.llm4s.trace.model.{SpanStatus, TraceId}; import org.llm4s.trace.store.InMemoryTraceStore; val store: InMemoryTraceStore = ???; val traceId: TraceId = ???
+guide/observability/enhanced-tracing-use-cases.md | 31de8cd67d | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val store: InMemoryTraceStore = ???; val traceId: TraceId = ???
+guide/observability/enhanced-tracing-use-cases.md | 1ae527110c | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val store: InMemoryTraceStore = ???; val traceId: TraceId = ???
+guide/observability/enhanced-tracing-use-cases.md | 5438afdaf3 | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val store: InMemoryTraceStore = ???; val traceId: TraceId = ???
+guide/observability/enhanced-tracing-use-cases.md | 220ab95b53 | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val store: InMemoryTraceStore = ???; val traceId: TraceId = ???
+guide/observability/enhanced-tracing-use-cases.md | 98f8c6e1f8 | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val store: InMemoryTraceStore = ???; val traceId: TraceId = ???; val userId: String = ???
+guide/observability/enhanced-tracing-use-cases.md | f97feafcca | with | import org.llm4s.trace.model.TraceModelJson.SpanJson; import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val span: Span = ???
+guide/observability/enhanced-tracing-use-cases.md | 278d03aaa3 | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val span: Span = ???
+guide/observability/enhanced-tracing-use-cases.md | e152fbd359 | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.model._; import org.llm4s.trace.store._; import org.llm4s.types.Result; import java.time.Instant; val store: InMemoryTraceStore = ???; val traceId: TraceId = ???; final case class EvalRecord(model: String, completionId: String, promptTokens: Long)
+guide/permission-based-rag.md | 4d777fc0b9 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val searchIndex: SearchIndex = ???
+guide/permission-based-rag.md | 9abd241bdb | with | import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val searchIndex: SearchIndex = ???; val collections: CollectionStore = ???
+guide/permission-based-rag.md | 75730250b3 | with | import org.llm4s.rag.permissions._; val searchIndex: SearchIndex = ???; val collections: CollectionStore = ???; val userAuth: UserAuthorization = ???
+guide/permission-based-rag.md | 0cb2e058d3 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val searchIndex: SearchIndex = ???; val collections: CollectionStore = ???
+guide/permission-based-rag.md | 0091c8e45c | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val searchIndex: SearchIndex = ???
+guide/permission-based-rag.md | 560f857a0c | with | import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val collections: CollectionStore = ???
+guide/permission-based-rag.md | 32ca3679f6 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val collections: CollectionStore = ???
+guide/permission-based-rag.md | ce191da192 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val searchIndex: SearchIndex = ???; val userId: PrincipalId = ???; val employeesGroup: PrincipalId = ???
+guide/permission-based-rag.md | 659f4b33db | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val rag: RAG = ???
+guide/permission-based-rag.md | c74310c2b2 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val rag: RAG = ???
+guide/permission-based-rag.md | df34dcf535 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val rag: RAG = ???
+guide/permission-based-rag.md | 52c4d702a9 | with | import org.llm4s.rag.IndexedChunk; import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val rag: RAG = ???; val text: String = ???
+guide/permission-based-rag.md | 44a76f120d | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val rag: RAG = ???; val searchIndex: SearchIndex = ???
+guide/permission-based-rag.md | 04ef3b37c8 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; import org.llm4s.rag.RAG.RAGConfigOps; given org.llm4s.model.ModelRegistryService = ???; val searchIndex: SearchIndex = ???; val llmClient: org.llm4s.llmconnect.LLMClient = client; val userAuth: UserAuthorization = ???
+guide/permission-based-rag.md | 3b6bfc18f8 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val rag: RAG = ???; val auth: UserAuthorization = ???
+guide/permission-based-rag.md | 5d0effaf80 | with | import org.llm4s.rag.permissions.pg.PgSearchIndex
+guide/permission-based-rag.md | ed5fc69006 | with | val jdbcUrl: String = ???; val user: String = ???; val password: String = ???
+guide/permission-based-rag.md | cae018ef12 | skip | an outline of the SearchIndex trait's members, for reading; the trait itself is in llm4s-rag
+guide/permission-based-rag.md | 0124485bed | skip | an outline of RAG's permission methods, for reading: not a definition
+guide/permission-based-rag.md | 2f80e01217 | with | import org.llm4s.rag.RAG; import org.llm4s.rag.permissions._; import org.llm4s.types.Result; val collections: CollectionStore = ???; val userAuth: UserAuthorization = ???; val path: CollectionPath = ???
+guide/agents/checkpointer-claims.md | 5d6b33bae4 | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; val graph: CompiledGraph[String, String] = ???; val b: GraphRuntime = ???
+guide/agents/checkpointer-claims.md | a21e1ab1b2 | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; val graph: CompiledGraph[String, String] = ???; val b: GraphRuntime = ???
+guide/agents/checkpointer-claims.md | 595757bc2e | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; val store: Checkpointer = ???
+guide/agents/sqlite-checkpointer.md | 6ea01941b0 | skip | sbt build definition, not Scala source
+guide/agents/writing-a-checkpointer.md | 5c8e7dda9b | skip | sbt build definition, not Scala source
+guide/agents/sqlite-checkpointer.md | 8351e0e12e | with | val graph: org.llm4s.agent.graph.CompiledGraph[String, String] = ???; val input: String = ???
+guide/agents/sqlite-checkpointer.md | 27e08241fe | with | import org.llm4s.agent.graph.*; import org.llm4s.agent.graph.sqlite.SqliteCheckpointer; import java.nio.file.Path; val graph: CompiledGraph[String, String] = ???
+guide/agents/postgres-checkpointer.md | 7007030808 | with | val user: String = ???; val password: org.llm4s.security.Secret = ???
+guide/agents/postgres-checkpointer.md | 31402d0ca4 | with | val store: org.llm4s.agent.graph.postgres.PostgresCheckpointer = ???
+guide/agents/checkpoint-history.md | ed464a0264 | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; val graph: CompiledGraph[String, String] = ???; val runtime: GraphRuntime = ???; val id: String = ???
+guide/agents/checkpoint-history.md | 5e0d5a9a9b | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; val graph: CompiledGraph[String, String] = ???; val runtime: GraphRuntime = ???; val checkpointId: String = ???
+guide/agents/checkpoint-history.md | 65c6b702ec | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; import org.llm4s.error.ValidationError; val graph: CompiledGraph[String, String] = ???; val runtime: GraphRuntime = ???; val notes: StateKey[String, String] = ???; val writer: NodeRef[?] = ???; val answers: Map[InterruptId, ujson.Value] = ???
+guide/agents/checkpoint-history.md | ae25d26da9 | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; val runtime: GraphRuntime = ???
+guide/agents/checkpoint-history.md | 573db7f141 | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; import org.llm4s.types.Result; val checkpointer: Checkpointer = ???
+guide/agents/checkpoint-history.md | 27dadf49fb | with | import org.llm4s.agent.graph.*; import scala.concurrent.duration.*; val graph: CompiledGraph[String, String] = ???; val runtime: GraphRuntime = ???; val input: String = ???; val store: Checkpointer = ???
+guide/agents/checkpoint-encryption.md | aba1784b2e | with | import org.llm4s.agent.Agent; import org.llm4s.agent.graph.GraphRuntime; import org.llm4s.agent.metrics.MeteredCheckpointer; import org.llm4s.agent.service.{ AgentWorker, QueuedAgent }; import org.llm4s.config.CheckpointerConfigLoader; val keyFromYourSecretStore: String = ???; val metrics: org.llm4s.metrics.MetricsCollector = ???
+guide/agents/checkpoint-encryption.md | 29db10aa18 | with | import org.llm4s.agent.encryption.*; import org.llm4s.agent.graph.TenantId; val december: EncryptionKey = ???; val acmeKey: EncryptionKey = ???; val november: EncryptionKey = ???
+guide/agents/checkpoint-encryption.md | 2caffa6a80 | with | import org.llm4s.agent.encryption.*; import org.llm4s.agent.harness.{ CompositeBackend, StateFileBackend, StoreFileBackend, StoreLimits, VPath }; val store: org.llm4s.agent.graph.postgres.PostgresCheckpointer = ???; val keys: EncryptionKeySource = ???
+guide/agents/writing-a-checkpointer.md | 9e0a57f1f9 | with | object MyCheckpointer { def open(database: String, clock: java.time.Clock): org.llm4s.agent.graph.Checkpointer = ??? }; def freshDatabase(): String = ???
+guide/agents/writing-a-checkpointer.md | 1d660b1437 | skip | continues the spec above with MyCheckpointer, the reader's own store class, which the page does not define
+guide/agents/contract-suites.md | 9e0a57f1f9 | with | object MyCheckpointer { def open(database: String, clock: java.time.Clock): org.llm4s.agent.graph.Checkpointer = ??? }; def freshDatabase(): String = ???
+guide/agents/checkpoint-encryption.md | 170e687ddd | with | import org.llm4s.agent.encryption.*; import org.llm4s.agent.graph.*; import org.llm4s.types.Result; import scala.annotation.tailrec; import scala.concurrent.duration.*; val store: Checkpointer = ???; val december: EncryptionKey = ???; val november: EncryptionKey = ???
+guide/observability/tracing.md | 2f496b4ef9 | skip | sbt build definition, not Scala source
+guide/observability/tracing.md | 9392a9572b | skip | sbt build definition, not Scala source
+guide/observability/tracing.md | c61da354a3 | skip | sbt build definition, not Scala source
+guide/observability/tracing.md | cd763f0c65 | with | import org.llm4s.llmconnect.EmbeddingClient; given org.llm4s.model.ModelRegistryService = ???; given org.llm4s.llmconnect.spi.ProviderRegistry = ???; val tracing: org.llm4s.trace.Tracing = ???; val providerConfig: org.llm4s.llmconnect.config.ProviderConfig = ???; val embeddingConfig: org.llm4s.llmconnect.config.EmbeddingProviderConfig = ???
+guide/observability/tracing.md | 39eea0e77b | with | class DatadogTracing(apiKey: String, site: String) extends org.llm4s.trace.Tracing { def traceEvent(event: org.llm4s.trace.TraceEvent): org.llm4s.types.Result[Unit] = Right(()) }
+guide/observability/tracing.md | c4da15fb3a | with | val tracing: org.llm4s.trace.Tracing = ???; val threadId: String = ???; val runId: String = ???; val agent: String = ???; val status: org.llm4s.trace.TraceEvent.RunStatus = ???; val messages: Seq[org.llm4s.llmconnect.model.Message] = ???; val runUsage: org.llm4s.llmconnect.model.UsageSummary = ???
+guide/observability/tracing.md | 5ff5f6ca24 | with | import org.llm4s.trace.{ Tracing, TraceEvent }; import org.llm4s.types.Result; val events: java.util.concurrent.ConcurrentLinkedQueue[TraceEvent] = ???
+guide/observability/tracing.md | 7e06d9c567 | with | import org.llm4s.trace.{ Tracing, TraceEvent }; import org.llm4s.types.Result
+guide/observability/trace-collection.md | e3f77aef26 | with | import org.llm4s.agent.Agent
+guide/observability/trace-collection.md | b0dab31b6e | with | import org.llm4s.trace.store._; val store: InMemoryTraceStore = ???
+guide/observability/trace-collection.md | ff7e599e1a | with | import org.llm4s.trace.model._; val store: org.llm4s.trace.store.InMemoryTraceStore = ???; val traceId: TraceId = ???
+guide/observability/trace-collection.md | a01bd43999 | with | import org.llm4s.trace.model._; val store: org.llm4s.trace.store.InMemoryTraceStore = ???; val tracer: org.llm4s.trace.TraceCollectorTracing[?] = ???; val spans: org.llm4s.types.Result[List[org.llm4s.trace.model.Span]] = ???
+guide/observability/trace-collection.md | fc83619475 | with | import org.llm4s.agent.Agent; import org.llm4s.trace._; import org.llm4s.trace.store._
+guide/observability/trace-collection.md | 255c27757a | with | import org.llm4s.agent.Agent; import org.llm4s.config.LangfuseConfigLoader; import org.llm4s.trace._; import org.llm4s.trace.store._
+guide/observability/trace-collection.md | e88a4392f3 | with | import org.llm4s.trace.model._; val span: Span = ???
+guide/observability/metrics.md | f0a4d756ea | skip | sbt build definition, not Scala source
+guide/observability/metrics.md | 718d53c345 | with | val metrics: org.llm4s.metrics.MetricsCollector = ???; val myCollector: org.llm4s.metrics.MetricsCollector = ???
+guide/observability/metrics.md | ddaa84d0ae | with | val store: org.llm4s.agent.graph.spi.CheckpointStore = ???; val metrics: org.llm4s.metrics.MetricsCollector = ???
+guide/observability/health-and-cost.md | 919f78c108 | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.LLMConnect; import org.llm4s.model.ModelRegistryService; val logger: org.slf4j.Logger = ???
+guide/observability/health-and-cost.md | 642fe00b70 | with | import org.llm4s.error.ValidationUnsupportedError
+guide/observability/health-and-cost.md | b5551b4d47 | with | val logger: org.slf4j.Logger = ???
+guide/observability/health-and-cost.md | fde6e3f044 | with | val completion: org.llm4s.llmconnect.model.Completion = ???; val logger: org.slf4j.Logger = ???; val tracing: org.llm4s.trace.Tracing = ???; val model: org.llm4s.types.ProviderModelTypes.ModelName = ???
+guide/observability/health-and-cost.md | 200753080d | with | val tracing: org.llm4s.trace.Tracing = ???; val estimatedCost: Double = ???
+guide/production-deployment.md | adf023c8a5 | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.LLMConnect; val vaultToken: String = ???; given registry: org.llm4s.model.ModelRegistryService = ???
+guide/production-deployment.md | 9aa14f0775 | with | import org.llm4s.config.Llm4sConfig; import org.llm4s.llmconnect.LLMConnect; val accessKeyId: String = ???; val secretAccessKey: String = ???; given registry: org.llm4s.model.ModelRegistryService = ???
+guide/production-deployment.md | 67dbf47183 | with | import org.llm4s.llmconnect.LLMClient; import org.llm4s.llmconnect.model.{ Completion, Conversation }; import org.llm4s.types.Result
+guide/production-deployment.md | 4fe4f1250a | with | import org.llm4s.llmconnect.LLMConnect; val config: org.llm4s.llmconnect.config.ProviderConfig = ???; val logger: org.slf4j.Logger = ???; given registry: org.llm4s.model.ModelRegistryService = ???
+guide/production-deployment.md | d7b4ddd863 | with | import org.llm4s.llmconnect.LLMConnect; val config: org.llm4s.llmconnect.config.ProviderConfig = ???; given registry: org.llm4s.model.ModelRegistryService = ???
+guide/production-deployment.md | 2e2603444d | skip | needs Akka (CoordinatedShutdown, an ActorSystem), which is not on the samples' classpath
+guide/production-deployment.md | e586e42618 | skip | needs Play's dependency injection (ApplicationLifecycle, @Inject), which is not on the samples' classpath
+guide/production-deployment.md | 860eb3ba0b | with | import org.llm4s.error.LLMError; import org.llm4s.llmconnect.{ LLMClient, LLMConnect }; val config: org.llm4s.llmconnect.config.ProviderConfig = ???; given registry: org.llm4s.model.ModelRegistryService = ???
+guide/production-deployment.md | f716b8493d | with | import org.llm4s.error.ValidationUnsupportedError
+guide/production-deployment.md | 5f4f44c1c1 | with | import org.llm4s.types.HeadroomPercent
+guide/production-deployment.md | a4f1b048df | with | import org.llm4s.llmconnect.LLMClient; import org.llm4s.llmconnect.model.{ Completion, Conversation }; import org.llm4s.types.Result; type Cache[K, V] = scala.collection.mutable.Map[K, V]
+guide/production-deployment.md | 639a49f200 | with | val completion: org.llm4s.llmconnect.model.Completion = ???; val MODEL_INPUT_PRICE_PER_1K: Double = ???; val MODEL_OUTPUT_PRICE_PER_1K: Double = ???; val logger: org.slf4j.Logger = ???
+guide/agents/a2a.md | 34b90fe275 | skip | sbt build definition, not Scala source
+guide/agents/streaming.md | 22095d13da | with | val yourTransport: org.llm4s.agent.graph.LiveRelay = ???; val keys: org.llm4s.agent.encryption.EncryptionKeySource = ???
+guide/agents/streaming.md | 424e597f77 | with | val jdbcUrl: String = ???; val user: String = ???; val password: org.llm4s.security.Secret = ???; val keys: org.llm4s.agent.encryption.EncryptionKeySource = ???
+guide/agents/checkpoint-encryption.md | 70c04d9d05 | with | val transport: org.llm4s.agent.graph.LiveRelay = ???; val keys: org.llm4s.agent.encryption.EncryptionKeySource = ???; val store: org.llm4s.agent.graph.Checkpointer = ???
+guide/writing-a-connector.md | 88fe52f3bc | skip | sbt build definition, not Scala source
+guide/writing-a-connector.md | 299f613b84 | skip | needs llm4s-rag-loader-testkit, which llm4s-samples does not depend on, and the reader's own GitFixture

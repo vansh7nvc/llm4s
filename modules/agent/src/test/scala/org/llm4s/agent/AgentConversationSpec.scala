@@ -1,5 +1,7 @@
 package org.llm4s.agent
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.AgentFixture._
 import org.llm4s.agent.graph.{ GraphError, GraphRuntime, RunConfig, TenantId, ThreadId }
 import org.llm4s.agent.graph.middleware.{ ApprovalMiddleware, GuardrailMiddleware }
@@ -12,7 +14,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 /** Conversations as threads: continuing, multi-turn runs, imported history and the runtime's refusals. */
-class AgentConversationSpec extends AnyFlatSpec with Matchers {
+class AgentConversationSpec extends AnyFlatSpec with TestTimeLimit with Matchers {
 
   private def answers(texts: String*): ScriptedLLMClient = ScriptedLLMClient.of(texts.map(CompletionFixture.simple)*)
 
@@ -36,18 +38,18 @@ class AgentConversationSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "refuse a Suspended result with the runtime's PendingInterrupts, without a new turn" in {
-    val tool = ToolBuilder[Map[String, Any], ujson.Value](
+    val tool = ToolBuilder[ujson.Value](
       "deploy",
       "Deploys",
       Schema.`object`[Map[String, Any]]("Deploy parameters")
     ).withHandler(_ => Right(ujson.Str("deployed")))
-      .buildSafe()
+      .build()
       .fold(e => fail(e.formatted), identity)
     val client = ScriptedLLMClient.of(CompletionFixture.withToolCall("deploy", ujson.Obj()))
     val agent = built(
       Agent
         .builder("assistant", client)
-        .withTools(new ToolRegistry(Seq(tool)))
+        .withTools(ToolRegistry.of(Seq(tool)).toOption.get)
         .withMiddleware(new ApprovalMiddleware(_ => Some("review")))
     )
 
@@ -164,7 +166,7 @@ class AgentConversationSpec extends AnyFlatSpec with Matchers {
     val thread  = ThreadId("cut-mid-turn")
     val history = Seq(
       UserMessage("look it up"),
-      AssistantMessage(None, Seq(ToolCall("call-1", "lookup", ujson.Obj("q" -> "x"))))
+      AssistantMessage(None, Seq(ToolCall(ToolCallId("call-1"), "lookup", ujson.Obj("q" -> "x"))))
     )
 
     val error = agent.run(thread, "and?", RunConfig(), history).error
@@ -236,13 +238,14 @@ class AgentConversationSpec extends AnyFlatSpec with Matchers {
     val slow = SpecTools.tool("slow") { (_, _) =>
       started.countDown()
       release.await(10, java.util.concurrent.TimeUnit.SECONDS)
-      org.llm4s.agent.graph.tool.ToolOutcome.Success(ujson.Str("slow done"))
+      org.llm4s.agent.graph.tool.ToolOutcome
+        .success(org.llm4s.agent.graph.tool.ToolContent.Json(ujson.Str("slow done")))
     }
     val client = ScriptedLLMClient.of(
       SpecTools.calling(SpecTools.call("c1", "slow")),
       CompletionFixture.simple("finished")
     )
-    val agent  = built(Agent.builder("assistant", client).withTools(SpecTools.set(slow)))
+    val agent  = built(Agent.builder("assistant", client).withToolSet(SpecTools.set(slow)))
     val thread = ThreadId("busy-forget")
 
     val run = agent.start(thread, "go").fold(e => fail(e.message), identity)

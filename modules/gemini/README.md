@@ -34,7 +34,7 @@ are set):
 ```hocon
 llm4s.providers.gemini-main {
   provider = "gemini"          # "google" is accepted too
-  model    = "gemini-2.0-flash"
+  model    = "gemini-3.8-flash"
 }
 ```
 
@@ -45,14 +45,18 @@ Default Credentials are used:
 ```hocon
 llm4s.providers.vertexai-main {
   provider = "vertexai"        # "vertex" is accepted too
-  model    = "gemini-2.0-flash"
+  model    = "gemini-3.8-flash"
   project  = "my-gcp-project"
   location = "us-central1"
 }
 ```
 
-The earlier keys `endpoint` and `organization` are still read as deprecated aliases of `project` and
-`location`, with a warning; use the new names.
+The earlier keys `endpoint` and `organization` are no longer read: rename them to `project` and
+`location`.
+
+Either section accepts `googleSearch = true` to ground answers in Google Search; the sources then arrive on
+`Completion.citations` (see
+[Google Search grounding](../../docs/reference/providers/gemini.md#google-search-grounding)).
 
 Every section also accepts an optional `timeouts { request = 3m, stream = 15m }` block; both clients
 default to 2 minutes and 10 minutes for the wait for a response to begin (see
@@ -65,9 +69,10 @@ import org.llm4s.config.Llm4sConfig
 import org.llm4s.llmconnect.LLMConnect
 import org.llm4s.llmconnect.model._
 import org.llm4s.model.ModelRegistryService
+import org.llm4s.types.ProviderModelTypes.ProviderName
 
 val reply = for {
-  providerConfig  <- Llm4sConfig.provider("gemini-main")
+  providerConfig  <- Llm4sConfig.provider(ProviderName("gemini-main"))
   registryService <- Llm4sConfig.modelRegistryService()
   given ModelRegistryService = registryService
   client     <- LLMConnect.getClient(providerConfig)

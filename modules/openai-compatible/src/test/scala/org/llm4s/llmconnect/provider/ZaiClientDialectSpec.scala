@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import org.llm4s.llmconnect.config.ZaiConfig
 import org.llm4s.llmconnect.model.TokenUsage
 import org.llm4s.model.ModelRegistryService
@@ -20,7 +23,7 @@ class ZaiClientDialectSpec extends AnyFlatSpec with Matchers with EitherValues {
   private given ModelRegistryService = org.llm4s.model.ModelRegistryTestSupport.defaultService()
 
   private val client =
-    new ZaiClient(ZaiConfig("k", "GLM-4.7", "http://localhost:1/api/paas/v4", 128000, 4096))
+    new ZaiClient(ZaiConfig(Secret("k"), ModelName("GLM-4.7"), BaseUrl("http://localhost:1/api/paas/v4"), 128000, 4096))
 
   "ZaiClient.streamComplete" should "close the response body on an error status" in {
     var closed = false
@@ -39,17 +42,17 @@ class ZaiClientDialectSpec extends AnyFlatSpec with Matchers with EitherValues {
 
     val expected = Some(TokenUsage(1, 2, 3))
     client
-      .parseCompletion(reply("""{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}"""))
+      .parsedCompletion(reply("""{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}"""))
       .usage shouldBe expected
     client
-      .parseCompletion(reply("""[{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}]"""))
+      .parsedCompletion(reply("""[{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}]"""))
       .usage shouldBe expected
   }
 
   it should "read content given as a string or as an array of text parts" in {
     def content(value: String) =
       client
-        .parseCompletion(
+        .parsedCompletion(
           ujson.read(s"""{"id":"z","created":1,"model":"m","choices":[{"message":{"content":$value}}]}""")
         )
         .content

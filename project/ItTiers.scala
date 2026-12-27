@@ -16,17 +16,23 @@ import java.net.URLClassLoader
  */
 object ItTiers {
 
-  val Local     = "org.llm4s.it.tags.Local"
-  val Docker    = "org.llm4s.it.tags.Docker"
-  val Workspace = "org.llm4s.it.tags.Workspace"
-  val Ollama    = "org.llm4s.it.tags.Ollama"
-  val Cloud     = "org.llm4s.it.tags.Cloud"
+  val Local        = "org.llm4s.it.tags.Local"
+  val Docker       = "org.llm4s.it.tags.Docker"
+  val Workspace    = "org.llm4s.it.tags.Workspace"
+  val McpReference = "org.llm4s.it.tags.McpReference"
+  val Ollama       = "org.llm4s.it.tags.Ollama"
+  val Cloud        = "org.llm4s.it.tags.Cloud"
 
-  val all: Seq[String] = Seq(Local, Docker, Workspace, Ollama, Cloud)
+  val all: Seq[String] = Seq(Local, Docker, Workspace, McpReference, Ollama, Cloud)
 
-  /** The `sbt` command that runs one tier: select it by tag, replacing the Local-tier default. */
+  /**
+   * The `sbt` command that runs one tier: select it by tag in place of the Local-tier default.
+   *
+   * Only the it project's `-n Local` is removed; every other option stays, among them `-oD` (per-test durations)
+   * and the `PerformanceTest` exclusion from `commonSettings` (#3206).
+   */
   def alias(tag: String): String =
-    s""";set it / Test / test / testOptions := Seq(Tests.Argument(TestFrameworks.ScalaTest, "-n", "$tag")); it/test"""
+    s""";set it / Test / test / testOptions := (it / Test / test / testOptions).value.filterNot(_ == Tests.Argument(TestFrameworks.ScalaTest, "-n", "$Local")) :+ Tests.Argument(TestFrameworks.ScalaTest, "-n", "$tag"); it/test"""
 
   private def simpleName(tag: String): String = tag.split('.').last
 
@@ -77,11 +83,56 @@ object ItTiers {
            |  @Local      // needs nothing external; runs in the default `sbt test`
            |  @Docker     // needs Postgres/pgvector, Qdrant or Neo4j; `sbt testIntegration`
            |  @Workspace  // needs a built workspace-runner image; `sbt testWorkspace`
+           |  @McpReference // needs the MCP reference server at MCP_SERVER_URL; `sbt testMcpReference`
            |  @Ollama     // needs a local Ollama server;  `sbt testOllama`
            |  @Cloud      // needs live provider API keys;  `sbt testSmoke`
            |The tags live in modules/it/src/test/java/org/llm4s/it/tags/ and the tiers are
            |documented in docs/reference/testing-guide.md.""".stripMargin
       )
     }
+  }
+
+  private val SearchEnv = """ELASTICSEARCH_TEST_URL|OPENSEARCH_TEST_URL""".r
+  // A top-level class declaration, with the annotation lines above it: one chunk of a source file per class.
+  private val ClassStart = """(?m)^(?:@\w+[^\n]*\n)*(?:final |abstract |sealed )*class (\w+)""".r
+
+  /**
+   * Fails unless the `@SearchEngines` tag is complete: every `@Docker` suite class that reads `ELASTICSEARCH_TEST_URL`
+   * or `OPENSEARCH_TEST_URL` carries it, and only `@Docker` suites do. CI skips Elasticsearch and OpenSearch, and runs
+   * Integration Tests with `-l` this tag, when a change reaches neither store (#3188), so an untagged suite needing them
+   * would fail there for want of its service.
+   *
+   * Read off the sources, one chunk per top-level class (its annotations and body up to the next class): the service a
+   * suite uses is in its text, not its bytecode's annotations. A suite that reads the variable only through a helper
+   * defined elsewhere is not seen; read it in the suite.
+   */
+  def checkSearchTag(sources: Seq[File], log: Logger): Unit = {
+    val problems = sources.filter(_.getName.endsWith(".scala")).sortBy(_.getPath).flatMap { f =>
+      val text   = IO.read(f)
+      val starts = ClassStart.findAllMatchIn(text).toList
+      starts.zipWithIndex.flatMap { case (m, i) =>
+        // Comments dropped: the next class's Scaladoc (an `export ELASTICSEARCH_TEST_URL=...` line) ends this chunk.
+        val chunk = text
+          .substring(m.start, if (i + 1 < starts.size) starts(i + 1).start else text.length)
+          .replaceAll("(?s)/\\*.*?\\*/", "")
+          .replaceAll("(?m)^\\s*//.*$", "")
+        val header = chunk.substring(0, chunk.indexOf("class " + m.group(1)))
+        val docker = header.linesIterator.exists(_.trim == "@Docker")
+        val tagged = header.linesIterator.exists(_.trim == "@SearchEngines")
+        val needs  = SearchEnv.findFirstIn(chunk).isDefined
+        val name   = m.group(1)
+        if (docker && needs && !tagged)
+          Some(s"$name (${f.getName}) reads ${SearchEnv.findFirstIn(chunk).get} but is not tagged @SearchEngines")
+        else if (tagged && !docker) Some(s"$name (${f.getName}) is tagged @SearchEngines but is not a @Docker suite")
+        else None
+      }
+    }
+    if (problems.nonEmpty)
+      throw new MessageOnlyException(
+        s"""${problems.mkString("\n")}
+           |A @Docker suite that needs Elasticsearch or OpenSearch must carry @SearchEngines (org.llm4s.it.tags), and
+           |only such a suite may: CI skips those services, and the tagged suites, when a change reaches neither store.""".stripMargin
+      )
+    log.info("Every @Docker suite that needs Elasticsearch or OpenSearch is tagged @SearchEngines.")
   }
 }

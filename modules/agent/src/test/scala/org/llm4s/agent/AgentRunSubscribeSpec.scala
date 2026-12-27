@@ -1,5 +1,8 @@
 package org.llm4s.agent
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.graph.*
 import org.llm4s.agent.graph.middleware.ApprovalMiddleware
 import org.llm4s.error.NetworkError
@@ -22,9 +25,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.Using
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import java.time.Instant
 
 /** Run-scoped event delivery: `Agent.stream*` and a late `AgentRun.subscribe`. */
-class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
+class AgentRunSubscribeSpec extends AnyFlatSpec with TestTimeLimit with Matchers with Eventually:
 
   implicit override val patienceConfig: PatienceConfig =
     PatienceConfig(timeout = Span(5, Seconds), interval = Span(20, Millis))
@@ -37,13 +41,11 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
       val index = sent.size
       sent.add(conversation)
       responses(index)
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
 
   private def open: CountDownLatch = new CountDownLatch(0)
 
@@ -56,28 +58,29 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
       e match
         case StreamEvent.Durable(record) =>
           record.event match
-            case RunEvent.RunCompleted | RunEvent.RunFailed(_) | RunEvent.RunSuspended(_) | RunEvent.RunCancelled |
-                RunEvent.RunTimedOut =>
+            case RunEvent.RunCompleted | RunEvent.RunFailed(_) | RunEvent.RunSuspended(_) | RunEvent.RunCancelled(_) |
+                RunEvent.RunTimedOut(_) =>
               terminal.set(true)
             case _ => ()
         case _ => ()
     def all: Vector[StreamEvent] = events.asScala.toVector
 
-  private def answer(text: String): Completion = Completion("answer", 0L, text, "test-model", AssistantMessage(text))
+  private def answer(text: String): Completion =
+    Completion("answer", Instant.EPOCH, ModelName("test-model"), AssistantMessage(text))
 
-  private val toolCall = ToolCall("call-1", "echo", ujson.Obj("message" -> "hello"))
+  private val toolCall = ToolCall(ToolCallId("call-1"), "echo", ujson.Obj("message" -> "hello"))
   private def calling: Completion =
-    Completion("turn-1", 0L, "", "test-model", AssistantMessage(None, Seq(toolCall)), List(toolCall))
+    Completion("turn-1", Instant.EPOCH, ModelName("test-model"), AssistantMessage(None, Seq(toolCall)))
 
   private case class EchoResult(echo: String)
   private object EchoResult:
     given ReadWriter[EchoResult] = macroRW
 
-  private def echoTool = ToolBuilder[Map[String, Any], EchoResult](
+  private def echoTool = ToolBuilder[EchoResult](
     "echo",
     "Echoes the supplied message back",
     Schema.`object`[Map[String, Any]]("Echo parameters").withRequiredField("message", Schema.string("The message"))
-  ).withHandler(_.getString("message").map(EchoResult(_))).buildSafe().fold(e => fail(e.formatted), identity)
+  ).withHandler(_.getString("message").map(EchoResult(_))).build().fold(e => fail(e.formatted), identity)
 
   private def ok[A](result: Result[A]): A = result.fold(e => fail(e.message), identity)
 
@@ -97,7 +100,9 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     run.await().isRight shouldBe true
     c.terminalSeen shouldBe true // await drained the listener
     durableRuns(c).distinct shouldBe Vector(run.runId.value)
-    c.all.collectFirst { case StreamEvent.Durable(r) => r.event } shouldBe Some(RunEvent.RunStarted(None, None))
+    c.all.collectFirst { case StreamEvent.Durable(r) => r.event } shouldBe Some(
+      RunEvent.RunStarted(RunStartedDetails(None, None))
+    )
     lastIsTerminal(c, RunEvent.RunCompleted)
   }
 
@@ -150,7 +155,7 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     val appender = new ListAppender[ILoggingEvent]()
     appender.start()
     logger.addAppender(appender)
-    val took = Using.resource(new AutoCloseable { def close(): Unit = logger.detachAppender(appender): Unit }) { _ =>
+    Using.resource(new AutoCloseable { def close(): Unit = logger.detachAppender(appender): Unit }) { _ =>
       val gate  = new CountDownLatch(1)
       val agent = agentOf(Scripted(gate, Right(answer("hi"))))
       val run   = ok(agent.start(ThreadId("s1f"), "hello"))
@@ -158,12 +163,11 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
       val sub   = ok(run.subscribe()(c.listener))
       sub.cancel()
       gate.countDown()
-      val started = System.nanoTime()
       ok(run.await()).answer shouldBe Some("hi")
       c.terminalSeen shouldBe false
-      (System.nanoTime() - started).nanos
     }
-    took should be < 1.second
+    // a drain that waited for the cancelled listener would wait out `AgentRun.Drain` and then warn: the
+    // missing warning is the proof, with no wall-clock bound that a loaded machine could break
     appender.list.asScala.filter(_.getLevel == Level.WARN) shouldBe empty
   }
 
@@ -176,7 +180,9 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     gate.countDown()
     ok(run.await())
     c.terminalSeen shouldBe true // await drained the listener
-    c.all.collectFirst { case StreamEvent.Durable(r) => r.event } shouldBe Some(RunEvent.RunStarted(None, None))
+    c.all.collectFirst { case StreamEvent.Durable(r) => r.event } shouldBe Some(
+      RunEvent.RunStarted(RunStartedDetails(None, None))
+    )
     val seqs = c.all.collect { case StreamEvent.Durable(r) => r.seq }
     seqs shouldBe sorted
     seqs.distinct shouldBe seqs
@@ -201,21 +207,21 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     val agent = ok(
       Agent
         .builder("assistant", Scripted(open, Right(calling), Right(answer("fine"))))
-        .withTools(new ToolRegistry(Seq(echoTool)))
+        .withTools(ToolRegistry.of(Seq(echoTool)).toOption.get)
         .withMiddleware(ApprovalMiddleware.unlessReadOnly)
         .build()
     )
     val first = ok(agent.run(ThreadId("s4"), "go"))
     val id = first.status match
-      case AgentStatus.Suspended(approvals, _) => approvals.head._1
-      case other                               => fail(s"expected a suspension, got $other")
+      case AgentStatus.Suspended(suspension) => suspension.approvals.head._1
+      case other                             => fail(s"expected a suspension, got $other")
     val c       = Received()
     val resumed = ok(agent.streamResume(ThreadId("s4"), Map(first.approve(id)))(c.listener))
     ok(resumed.await()).answer shouldBe Some("fine")
     c.terminalSeen shouldBe true // await drained the listener
     durableRuns(c).distinct shouldBe Vector(resumed.runId.value)
     c.all.collectFirst { case StreamEvent.Durable(r) => r.event } should matchPattern {
-      case Some(RunEvent.RunResumed(_, _, _)) =>
+      case Some(RunEvent.RunResumed(_)) =>
     }
     lastIsTerminal(c, RunEvent.RunCompleted)
   }
@@ -229,7 +235,7 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     c.terminalSeen shouldBe true // await drained the listener
     durableRuns(c).distinct shouldBe Vector(recovered.runId.value)
     c.all.collectFirst { case StreamEvent.Durable(r) => r.event } should matchPattern {
-      case Some(RunEvent.RunRecovered(_, _, _)) =>
+      case Some(RunEvent.RunRecovered(_)) =>
     }
     lastIsTerminal(c, RunEvent.RunCompleted)
   }
@@ -258,8 +264,13 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     val cancels                 = new java.util.concurrent.atomic.AtomicInteger(0)
     override def cancel(): Unit = cancels.incrementAndGet(): Unit
 
-  private def record(run: String, seq: Long, event: RunEvent): StreamEvent =
-    StreamEvent.Durable(EventRecord("t", seq, run, None, None, None, java.time.Instant.EPOCH, event))
+  private def record(run: String, seq: Long, event: RunEvent, token: Long = 1L): StreamEvent =
+    StreamEvent.Durable(
+      EventRecord("t", seq, run, FencingToken(token), None, None, None, java.time.Instant.EPOCH, event)
+    )
+
+  private def live(run: String, name: String, token: Long = 1L): StreamEvent =
+    StreamEvent.Live(LiveEvent("t", run, FencingToken(token), "x", "n", name, 1, ujson.Null))
 
   "RunScope" should "cancel its subscription on the run's terminal event, once, and then pass on nothing" in {
     val c     = Received()
@@ -268,21 +279,46 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     val sub   = CountingSubscription()
     scope.attach(sub)
     scope(record("r0", 1, RunEvent.RunCompleted))
-    scope(record("r1", 2, RunEvent.RunStarted(None, None)))
-    scope(StreamEvent.Live("t", "r0", "x", "n", "other.run", 1, ujson.Null))
-    scope(StreamEvent.Live("t", "r1", "x", "n", "this.run", 1, ujson.Null))
+    scope(record("r1", 2, RunEvent.RunStarted(RunStartedDetails(None, None))))
+    scope(live("r0", "other.run"))
+    scope(live("r1", "this.run"))
     scope(StreamEvent.LiveGap(2))
     sub.cancels.get shouldBe 0
     scope(record("r1", 3, RunEvent.RunCompleted))
-    scope(record("r2", 4, RunEvent.RunStarted(None, None)))
+    scope(record("r2", 4, RunEvent.RunStarted(RunStartedDetails(None, None))))
     scope(StreamEvent.LiveGap(1))
     sub.cancels.get shouldBe 1
     ends.get shouldBe 1
     c.all.map {
-      case StreamEvent.Durable(r)                => r.seq.toString
-      case StreamEvent.Live(_, _, _, _, n, _, _) => n
-      case other                                 => other.toString
+      case StreamEvent.Durable(r) => r.seq.toString
+      case StreamEvent.Live(live) => live.name
+      case other                  => other.toString
     } shouldBe Vector("2", "this.run", "LiveGap(2)", "3")
+  }
+
+  it should "pass on only the incarnation of its run id whose claim it was given first, not a reused id's other run (#1918)" in {
+    val c     = Received()
+    val scope = RunScope(RunId("r1"), c.listener)
+    scope.attach(CountingSubscription())
+    // before the run's claim no node of the run has run: a live event of its id is another incarnation's
+    scope(live("r1", "before.claim", token = 2L))
+    // a subscription made for the run starts at its claim: the run's first event fixes its token
+    scope(record("r1", 2, RunEvent.RunRecovered(RunRecoveredDetails("c1", None, None, Some("r1"))), token = 3L))
+    // a write of the lost run it took over, under the same id: never this run's
+    scope(record("r1", 3, RunEvent.TaskCompleted, token = 2L))
+    // nor progress from a node of that lost run, still running after this run's claim
+    scope(live("r1", "lost.run", token = 2L))
+    scope(live("r1", "this.run", token = 3L))
+    scope(record("r1", 4, RunEvent.TaskCompleted, token = 3L))
+    // a later run under the same id - replayed to a scope whose run ended without a terminal event
+    scope(record("r1", 5, RunEvent.RunStarted(RunStartedDetails(None, None)), token = 4L))
+    scope(live("r1", "later.run", token = 4L))
+    scope(record("r1", 6, RunEvent.RunCompleted, token = 4L))
+    scope.isEnded shouldBe false
+    c.all.collect {
+      case StreamEvent.Durable(r) => r.seq.toString
+      case StreamEvent.Live(live) => live.name
+    } shouldBe Vector("2", "this.run", "4")
   }
 
   it should "cancel a subscription attached after the run's terminal event" in {
@@ -299,7 +335,7 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     val scope = RunScope(RunId("r1"), c.listener, () => ends.incrementAndGet(): Unit)
     val sub   = CountingSubscription()
     scope.attach(sub)
-    scope(record("r1", 1, RunEvent.RunStarted(None, None)))
+    scope(record("r1", 1, RunEvent.RunStarted(RunStartedDetails(None, None))))
     scope.cancel()
     scope.isEnded shouldBe true
     scope.awaitEnd(Duration.Zero) shouldBe Right(true)
@@ -309,7 +345,7 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     scope.cancel()
     scope.runEnded(RunId("r1"))
     ends.get shouldBe 1
-    c.all shouldBe Vector(record("r1", 1, RunEvent.RunStarted(None, None)))
+    c.all shouldBe Vector(record("r1", 1, RunEvent.RunStarted(RunStartedDetails(None, None))))
   }
 
   it should "end once when the caller cancels after the terminal event, still cancelling the subscription" in {
@@ -347,7 +383,7 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
         listenerDone.await(10, TimeUnit.SECONDS): Unit
     })
     val listening =
-      Thread.ofVirtual().start(() => scope(StreamEvent.Live("t", "r1", "x", "n", "this.run", 1, ujson.Null)))
+      Thread.ofVirtual().start(() => scope(record("r1", 1, RunEvent.RunStarted(RunStartedDetails(None, None)))))
     entered.await(5, TimeUnit.SECONDS) shouldBe true // the listener call is in progress
     val cancelling = Thread.ofVirtual().start(() => scope.cancel())
     cancelling.join(java.time.Duration.ofSeconds(2)) shouldBe true
@@ -382,14 +418,14 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     val scope = RunScope(RunId("r1"), c.listener, () => ends.incrementAndGet(): Unit)
     val sub   = CountingSubscription()
     scope.attach(sub)
-    scope(record("r1", 1, RunEvent.RunStarted(None, None)))
+    scope(record("r1", 1, RunEvent.RunStarted(RunStartedDetails(None, None))))
     scope(StreamEvent.Disconnected(1, DisconnectReason.Lagging))
     scope(StreamEvent.Disconnected(1, DisconnectReason.Lagging))
     scope(record("r1", 2, RunEvent.RunCompleted))
     ends.get shouldBe 1
     sub.cancels.get shouldBe 1
     c.all shouldBe Vector(
-      record("r1", 1, RunEvent.RunStarted(None, None)),
+      record("r1", 1, RunEvent.RunStarted(RunStartedDetails(None, None))),
       StreamEvent.Disconnected(1, DisconnectReason.Lagging)
     )
   }
@@ -407,7 +443,7 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     val order = new CopyOnWriteArrayList[String]()
     val scope = RunScope(RunId("r1"), c.listener, () => order.add("onEnd"): Unit)
     scope.attach(new Subscription { def cancel(): Unit = order.add("cancel"): Unit })
-    scope(record("r1", 1, RunEvent.RunStarted(None, None)))
+    scope(record("r1", 1, RunEvent.RunStarted(RunStartedDetails(None, None))))
     scope.runEnded(RunId("r1"))
     scope.isEnded shouldBe true
     scope.awaitEnd(Duration.Zero) shouldBe Right(true)
@@ -416,7 +452,7 @@ class AgentRunSubscribeSpec extends AnyFlatSpec with Matchers with Eventually:
     scope.runEnded(RunId("r1")) // already ended: ends nothing again
     scope(record("r1", 2, RunEvent.RunCompleted))
     order.asScala.toVector shouldBe Vector("onEnd", "cancel")
-    c.all shouldBe Vector(record("r1", 1, RunEvent.RunStarted(None, None)))
+    c.all shouldBe Vector(record("r1", 1, RunEvent.RunStarted(RunStartedDetails(None, None))))
   }
 
   it should "complete its end, cancelling its subscription, when onEnd throws at the barrier" in {

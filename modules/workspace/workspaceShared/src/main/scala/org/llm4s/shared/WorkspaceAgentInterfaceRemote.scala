@@ -98,17 +98,32 @@ class WorkspaceAgentInterfaceRemote(handler: WorkspaceAgentCommand => WorkspaceA
     path: String,
     content: String,
     mode: Option[String] = None,
-    createDirectories: Option[Boolean] = None
+    createDirectories: Option[Boolean] = None,
+    expectedHash: Option[String] = None
   ): WriteFileResponse = {
     val command = WriteFileCommand(
       commandId = generateCommandId(),
       path = path,
       content = content,
       mode = mode,
-      createDirectories = createDirectories
+      createDirectories = createDirectories,
+      expectedHash = expectedHash
     )
     handleCommand(command, classOf[WriteFileResponse])
   }
+
+  override def fileSnapshot(
+    path: String,
+    includeContent: Boolean = true,
+    followLinks: Boolean = true
+  ): FileSnapshotResponse =
+    handleCommand(
+      FileSnapshotCommand(generateCommandId(), path, includeContent, followLinks),
+      classOf[FileSnapshotResponse]
+    )
+
+  override def deleteFile(path: String, expectedHash: Option[String] = None): DeleteFileResponse =
+    handleCommand(DeleteFileCommand(generateCommandId(), path, expectedHash), classOf[DeleteFileResponse])
 
   /**
    * Perform targeted modifications to a file without rewriting the entire content.
@@ -175,14 +190,16 @@ class WorkspaceAgentInterfaceRemote(handler: WorkspaceAgentCommand => WorkspaceA
     command: String,
     workingDirectory: Option[String] = None,
     timeout: Option[FiniteDuration] = None,
-    environment: Option[Map[String, String]] = None
+    environment: Option[Map[String, String]] = None,
+    maxOutputBytes: Option[Long] = None
   ): ExecuteCommandResponse = {
     val cmd = ExecuteCommandCommand(
       commandId = generateCommandId(),
       command = command,
       workingDirectory = workingDirectory,
       timeout = timeout,
-      environment = environment
+      environment = environment,
+      maxOutputBytes = maxOutputBytes
     )
     handleCommand(cmd, classOf[ExecuteCommandResponse])
   }
@@ -231,7 +248,7 @@ object WorkspaceAgentInterfaceRemote {
               cmd.commandId,
               s"Error processing command: ${Option(e.getMessage).getOrElse(e.getClass.getSimpleName)}",
               "EXECUTION_FAILED",
-              Some(e.getStackTrace.mkString("\n"))
+              None // no stack trace: the response reaches the model (#3926)
             ),
           identity
         )

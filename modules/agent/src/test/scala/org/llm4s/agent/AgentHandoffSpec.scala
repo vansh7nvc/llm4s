@@ -2,6 +2,7 @@ package org.llm4s.agent
 
 import org.llm4s.agent.AgentFixture._
 import org.llm4s.agent.graph.tool.ToolOutcome
+import org.llm4s.agent.graph.tool.ToolContent
 import org.llm4s.error.ValidationError
 import org.llm4s.llmconnect.model._
 import org.scalatest.flatspec.AnyFlatSpec
@@ -123,7 +124,7 @@ class AgentHandoffSpec extends AnyFlatSpec with Matchers {
     CompletionFixture.withMessage(
       AssistantMessage(
         Some("I'll hand this off to the specialist"),
-        Seq(ToolCall("call_1", s"handoff_to_$target", ujson.Obj("reason" -> "Requires advanced math")))
+        Seq(ToolCall(ToolCallId("call_1"), s"handoff_to_$target", ujson.Obj("reason" -> "Requires advanced math")))
       )
     )
 
@@ -151,7 +152,10 @@ class AgentHandoffSpec extends AnyFlatSpec with Matchers {
     val triageClient = ScriptedLLMClient.of(handoffCall("physics"), CompletionFixture.simple("back with triage"))
     val physicsClient = ScriptedLLMClient.of(
       CompletionFixture.withMessage(
-        AssistantMessage(None, Seq(ToolCall("call_2", "handoff_to_triage", ujson.Obj("reason" -> "not physics"))))
+        AssistantMessage(
+          None,
+          Seq(ToolCall(ToolCallId("call_2"), "handoff_to_triage", ujson.Obj("reason" -> "not physics")))
+        )
       )
     )
     val physics = Agent.builder("physics", physicsClient).withHandoffs(Handoff.toId("triage", "Not a physics question"))
@@ -201,12 +205,12 @@ class AgentHandoffSpec extends AnyFlatSpec with Matchers {
       SpecTools.calling(SpecTools.call("p1", "gravity", "g")),
       CompletionFixture.simple("9.8")
     )
-    val gravity = SpecTools.tool("gravity")((_, _) => ToolOutcome.Success(ujson.Str("9.8 m/s2")))
+    val gravity = SpecTools.tool("gravity")((_, _) => ToolOutcome.success(ToolContent.Json(ujson.Str("9.8 m/s2"))))
     val physics =
       Agent
         .builder("physics", physicsClient)
         .withSystemPrompt("You are a physicist")
-        .withTools(SpecTools.set(gravity))
+        .withToolSet(SpecTools.set(gravity))
     val agent = built(
       Agent.builder("triage", root).withSystemPrompt("You are triage").withHandoffs(Handoff.to("physics", physics))
     )

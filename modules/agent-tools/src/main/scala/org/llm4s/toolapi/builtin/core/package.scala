@@ -21,10 +21,11 @@ package org.llm4s.toolapi.builtin
  *   calculator <- CalculatorTool.toolSafe
  *   uuid       <- UUIDTool.toolSafe
  *   json       <- JSONTool.toolSafe
- * } yield new ToolRegistry(Seq(dateTime, calculator, uuid, json))
+ *   registry <- ToolRegistry.of(Seq(dateTime, calculator, uuid, json))
+ * } yield registry
  *
  * // Or use the convenience val
- * allToolsSafe.map(tools => new ToolRegistry(tools))
+ * allToolsSafe.flatMap(ToolRegistry.of)
  * }}}
  */
 package object core {
@@ -32,7 +33,7 @@ package object core {
   /**
    * All core utility tools combined into a sequence, returning a Result for safe error handling.
    */
-  val allToolsSafe: org.llm4s.types.Result[Seq[org.llm4s.toolapi.ToolFunction[_, _]]] = for {
+  val allToolsSafe: org.llm4s.types.Result[Seq[org.llm4s.toolapi.ToolFunction[_]]] = for {
     dateTime   <- DateTimeTool.toolSafe
     calculator <- CalculatorTool.toolSafe
     uuid       <- UUIDTool.toolSafe

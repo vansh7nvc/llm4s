@@ -20,15 +20,31 @@ If you forget, sign off your most recent commit with:
 git commit --amend -s --no-edit
 ```
 
-Pull requests are checked for DCO sign-off automatically in CI.
+Pull requests are checked for DCO sign-off automatically in CI. The [Legal and IP FAQ](https://llm4s.org/1.1/reference/legal-faq/) explains what the sign-off certifies and what the project has not decided.
 
 ## Getting Started as a Contributor
 
 ### 1. Prerequisites checklist
 - [ ] JDK 21+ installed (`java -version`)
-- [ ] sbt 1.9+ installed (`sbt -version`)
+- [ ] An sbt runner that can launch sbt 2 (`sbt --script-version` 1.11 or newer); the build itself is sbt 2.1.2,
+      pinned in `project/build.properties` (the sbt version a project needs to *use* llm4s is in the getting-started guide)
 - [ ] Git configured with your name and email
 - [ ] Fork and clone the repo
+
+### Building on sbt 2
+
+The build moved to sbt 2 in #3191. What a contributor notices:
+- sbt 2's launcher runs its native client, which joins separate arguments into one command line, so `sbt clean test` <!-- sbt-invocations: allow -->
+  fails with "Expected whitespace character" and exit status 1. Run `sbt "clean; test"`, or `sbt --server clean test`
+  (one JVM, as sbt 1 ran them). CI adds `--server` to the machine sbtopts on Linux and macOS
+  (`.github/actions/setup-build`); `scripts/check-sbt-invocations.sh` (Quick Checks) fails a multi-argument call in
+  the repository's scripts, hooks and docs.
+- Outputs are under the root's `target/out/jvm/scala-<version>/<name>/`, not each module's `target/`: classes, test
+  reports and scoverage reports alike.
+- `sbt test` re-runs only the suites whose code changed; `sbt testFull` runs them all, as CI does (`project/CiTests.scala`).
+  A suite that reads `docs/` or another file at run time is not re-run by `test` when only that file changed.
+- Compiled output is cached by content in sbt's disk cache (`~/.cache/sbt` on Linux), so switching branches and
+  `sbt clean` recompile little.
 
 ### 2. First build
 ```bash
@@ -51,7 +67,7 @@ git checkout -b my-first-contribution
 # make the change
 sbt scalafmtAll   # format
 sbt core/test     # verify
-git commit -m "[TEST] Add tests for XYZ"
+git commit -s -m "[TEST] Add tests for XYZ"
 git push origin my-first-contribution
 # Open PR against main
 ```
@@ -80,7 +96,7 @@ samples' `application.conf`) and select it with `LLM4S_PROVIDER`, which the samp
 ```hocon
 llm4s.providers.openai-main {
   provider = "openai"
-  model    = "gpt-4o-mini"
+  model    = "gpt-5.6-luna"
 }
 ```
 ```bash
@@ -99,6 +115,19 @@ and [API keys](docs/getting-started/configuration.md#api-keys).
 - **Dev Hour:** We host a contributor dev hour on Discord every Sunday at 09:00 London time (10:00 in Italy and Germany, 13:30 or 14:30 in India, 16:00 or 17:00 in Singapore, 04:00 in New York, 01:00 in San Francisco; the [full schedule](docs/community/index.md#llm4s-dev-hours) shows summer and winter times).
 - **Support guide:** [SUPPORT.md](SUPPORT.md) lists where to ask questions, report bugs and report vulnerabilities.
 
+#### Workflow security
+
+[OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/llm4s/llm4s) (`scorecard.yml`) scores the workflows,
+and `scripts/check-workflow-security.sh` (Quick Checks) holds a pull request to two rules:
+
+- **Least-privilege permissions.** Every workflow declares a top-level `permissions:` block that grants no write
+  access (normally `contents: read`). A job that needs more (`pull-requests: write`, `id-token: write`, ...) declares
+  it on the job.
+- **Actions pinned by SHA.** Every third-party `uses:` names a full 40-character commit SHA with the version as a
+  comment, for example `uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`. Resolve the SHA
+  with `gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`. Dependabot keeps the pins and their comments current.
+  Local actions and reusable workflows (`./.github/...`) stay as they are.
+
 ## Pull Request Workflow
 
 1. **Read the docs:**
@@ -109,6 +138,8 @@ and [API keys](docs/getting-started/configuration.md#api-keys).
    - Search [existing issues](https://github.com/llm4s/llm4s/issues) to avoid duplicates
    - Use [issue templates](https://github.com/llm4s/llm4s/issues/new/choose) for bugs, features, or enhancements
    - Wait for maintainer feedback before coding
+   - Changing a Frozen module's public API, a module's tier, an SPI or a wire format? Propose it as an
+     [RFC](docs/rfcs/README.md) first
 
 3. **Make your changes:**
    - Follow code conventions in [CLAUDE.md](CLAUDE.md)
@@ -120,10 +151,11 @@ and [API keys](docs/getting-started/configuration.md#api-keys).
 
 4. **Test thoroughly:**
    ```bash
-   sbt scalafixAll        # Run scalafix checks (enforced in CI/compile)
+   sbt scalafixAll        # Run scalafix checks (enforced in CI by Quick Checks)
    sbt scalafmtAll        # Format code
-   sbt +compile           # Compile all versions
-   sbt +test              # Run all tests
+   sbt compile            # Compile (Scala 3 only)
+   sbt test               # Run the tests that changed (sbt 2 is incremental; CI runs every suite)
+   sbt testFull           # Run every suite
    sbt buildAll           # Full pipeline check
    ```
 
@@ -132,12 +164,27 @@ and [API keys](docs/getting-started/configuration.md#api-keys).
    - Describe what changed and why
    - Reference related issues: `Fixes #123`
    - Respond to reviewer feedback
+   - While you are still pushing, keep the PR a draft (`gh pr create --draft`, or `gh pr ready --undo`) and mark
+     it ready once (`gh pr ready`). CI tests nothing on a draft (its `All Tests Pass` fails) and runs when it is
+     marked ready; on a PR that is ready, each push cancels the run in progress and starts another, and those runs
+     share the project's 20-job concurrency limit with every other PR. Batch review fixes into one push for the same
+     reason.
+   - A run tests only the modules your change reaches over the project graph (the `Changes` job's log says why each
+     was selected); a build-file change tests everything. If a change reaches a module in a way the graph cannot see,
+     add the `ci:full` label and push again to test everything.
+
+6. **Landing on `main`:**
+   - Two pull requests can each be green and still break `main` together (merge skew), because a PR's CI tests the
+     merge with `main` as it was when that run started. CI also runs on GitHub's `merge_group` event, so `main` can be
+     protected by a merge queue that tests each PR on top of current `main` before it lands.
+   - When the queue bounces your PR, merge `origin/main` into your branch (`git merge --signoff origin/main`), fix the
+     clash and push. Maintainers: see [Protecting main](docs/reference/merge-queue.md) for enabling the queue.
 
 ## Code Conventions
 
 See [CLAUDE.md](CLAUDE.md) for detailed guidelines. Key points:
 
-- **Naming:** Types `PascalCase`, values `camelCase`, constants `SCREAMING_SNAKE_CASE`
+- **Naming:** Types `PascalCase`, values `camelCase`, constants `PascalCase` (an external identifier keeps its spelling, as in `TokenizerId.CL100K_BASE`)
 - **Error handling:** Use `Result[A]`, not exceptions
 - **Configuration:** Only at app edge (samples, CLIs, tests) - never in core code
 - **Type safety:** Use newtypes for domain values (`ApiKey`, `ModelName`)
@@ -172,10 +219,9 @@ def buildConfig(providerName: String, section: NamedProviderConfig)(using Contex
 ```
 
 Validation does the rest before `buildConfig` runs: a missing required key fails with its name,
-the section and your `description`; `default`s are filled in; `deprecatedAliases` let you rename a
-key without breaking configs, with a warning (an alias may be any former key, or `baseUrl` or
-`apiKey`, the built-in fields in `ProviderConfigSpec.BuiltinAliasKeys`); undeclared keys are
-dropped with a warning. Values are strings - parse and reject a malformed one in `buildConfig`.
+the section and your `description`; `default`s are filled in; undeclared keys are dropped with a
+warning. A documented key of a frozen module is not renamed within a major version without keeping its old name as an alias
+([compatibility policy](docs/reference/compatibility-policy.md#what-the-promise-covers)). Values are strings - parse and reject a malformed one in `buildConfig`.
 Set `env` (or `baseUrlEnv`) to the key's conventional environment variable, if it has one: a
 section's extra keys and `baseUrl` read no variable by themselves, so the missing-key error shows
 the `key = ${?VAR}` binding that would read it, never a bare "set VAR". The API key is different:
@@ -186,11 +232,57 @@ its `reference.conf`, and `apiKeyEnv` names that variable in the error.
 
 See [AGENTS.md](AGENTS.md#testing-guidelines) for details:
 
-- Place tests in `modules/core/src/test/scala/org/llm4s/`
+- Place tests in the module's own `src/test/scala/org/llm4s/`, mirroring the source package
 - Name tests with `Spec` suffix
 - Use ScalaTest's FlatSpec style
 - Test both happy path and error cases
 - Maintain 80%+ coverage
+
+### Performance tests
+
+A test that checks how an operation's cost grows with its input - linear, not quadratic - with
+`LinearTime.assertLinear` (or any other timing ratio) is tagged `taggedAs(PerformanceTest)`, from
+`org.llm4s.testutil`. `sbt test` and the coverage run leave the tag out, and `sbt
+testPerformance` runs only it, in the modules `performanceTestProjects` in `build.sbt` lists (core, agent and rag-core; a
+module whose tests start using the tag joins the list, or `scripts/check-performance-tests.sh` fails Quick Checks): CI runs it once, uninstrumented, in the ubuntu `Performance tests`
+job and nightly, not on Windows or under coverage, where it cost most of each job's time and
+measured nothing more. Keep one ordinary test per such spec that pushes a single ~1 MB worst-case
+input through the same operation under a generous hang guard (`LinearTime.timed(label, hangGuard =
+...)`), so `sbt test` still catches a catastrophic regression. Details in the
+[Testing Guide](docs/reference/testing-guide.md#performance-tests-sbt-testperformance).
+
+### Platform tests
+
+CI's Windows job runs only `sbt testPlatform`, the tests of behaviour that differs between
+platforms (file paths and separators, permissions, deleting open files, processes, SQLite files,
+line endings written to files, temp files), listed in `project/PlatformTests.scala`. If your change
+makes code platform-sensitive, make sure a test of it runs on Windows: put it in a module listed in
+`PlatformTests.wholeModules`, or add its suite to `PlatformTests.suites`, and list a main source
+outside those modules in `scripts/platform-sensitive-sources.txt`; `scripts/check-platform-tests.sh`
+fails in Quick Checks otherwise. Details in the
+[Testing Guide](docs/reference/testing-guide.md#platform-tests-sbt-testplatform).
+
+### CI time limits
+
+Every job in the workflows that run on pull requests (`ci.yml`, `dco.yml`, `secret-scan.yml`,
+`dependency-scan.yml`, `claude.yml`, `claude-external-pr-comment.yml`) sets `timeout-minutes` to
+about twice its usual duration on `main` - the `Test` jobs 40, the coverage legs 30, most others
+10-20 - so a hung job fails in minutes instead of holding a runner and the merge queue for GitHub's
+default six hours. If a job's healthy runs grow towards its limit, raise the number on that job in
+the same PR, and say in the PR body how long recent runs took.
+
+A hung test should fail before its job does, under its own name. Specs that wait on futures,
+actors or threads mix in `TestTimeLimit` (`org.llm4s.testutil` in core's tests; `llm4s-pekko` and
+`workspaceRunner` keep their own copy), a two-minute per-test limit that interrupts the test's
+thread and fails it with `TestFailedDueToTimeoutException`. ZIO specs use
+`@@ TestAspect.timeout(...)`. Mix it into a new spec of that kind; a spec that legitimately needs
+longer overrides `timeLimit`.
+
+### Re-running a failed CI job
+
+When a job fails on something transient (a Maven Central 429, a runner or Docker Hub hiccup), re-run only the failed
+jobs - **Re-run failed jobs** on the run's page, or `gh run rerun <run-id> --failed` - not the whole run: a full
+re-run repeats some 150 runner minutes, and the project shares a 20-job concurrency limit with every other PR.
 
 ### Tests that need a real service
 
@@ -204,6 +296,7 @@ if a suite declares none, so a new suite cannot end up being run by nothing:
 | `@Local` | nothing external | `sbt test` |
 | `@Docker` | Postgres/pgvector, Qdrant or Neo4j | `sbt testIntegration` |
 | `@Workspace` | Docker + a built `workspace-runner` image | `sbt testWorkspace` |
+| `@McpReference` | the MCP reference server at `MCP_SERVER_URL` | `sbt testMcpReference` |
 | `@Ollama` | a local Ollama server | `sbt testOllama` |
 | `@Cloud` | live provider API keys | `sbt testSmoke` |
 
@@ -231,7 +324,7 @@ Together, Fireworks, xAI, vLLM, LM Studio and others. If that works, a recipe in
 whole contribution.
 
 Write a dialect only when the provider needs something the generic path
-[does not do](docs/guide/providers.md#what-the-generic-path-does-and-does-not-do): reasoning
+[does not do](docs/reference/providers/openai-compatible.md#what-the-generic-path-does-and-does-not-do): reasoning
 parameters, reading its thinking or reasoning tokens, a different message or `response_format`
 encoding, a different system role, tool-call ids in its own format, or refusing a field the
 standard format sends.
@@ -319,10 +412,10 @@ All in `modules/openai-compatible`, keeping the `org.llm4s.*` packages:
   `ProviderDescriptor` with its `id`, a `configSpec`
   (`ProviderConfigSpec.apiKeyAndDefaultBaseUrl(DEFAULT_BASE_URL, Seq(<NAME>_API_KEY))` for the
   usual case - `apiKeyEnv` names the vendor's variable in the missing-key error),
-  `buildConfig` from the named section and `buildClient` through
+  `buildConfig` from the named section and `build` through
   `ProviderDescriptor.expectConfig`. Give it a `modelLister` if the provider has a `/models`
   endpoint (`OpenAICompatibleModelListers.scala`).
-- **Registration**: add the descriptor to `chatProviders` in `Llm4sOpenAICompatibleModule`. The
+- **Registration**: add the descriptor to `providers` in `Llm4sOpenAICompatibleModule`. The
   module is already declared in `META-INF/services`, so nothing else is needed - and nothing in
   `llm4s-core` changes.
 - **Shared key**: `llm4s.credentials.<id>.apiKey = ${?<NAME>_API_KEY}` in the module's
@@ -356,7 +449,7 @@ with `Tier.require(apiKey.isDefined, "<NAME>_API_KEY not set")` and run by `sbt 
 [#1213](https://github.com/llm4s/llm4s/issues/1213) tracks the providers that still lack one.
 
 Keep `openaiCompatible`'s coverage at or above its floor in `build.sbt`
-(`sbt coverage openaiCompatible/test openaiCompatible/coverageReport`).
+(`sbt "coverage; openaiCompatible/test; openaiCompatible/coverageReport"`).
 
 ### 6. Docs
 
@@ -365,7 +458,7 @@ Keep `openaiCompatible`'s coverage at or above its floor in `build.sbt`
   and in [the installation guide](docs/getting-started/installation.md).
 - The `Llm4sOpenAICompatibleModule` Scaladoc, which lists the module's providers, and the
   module's line in `CLAUDE.md`'s repository structure.
-- An entry under **Added** in [`CHANGELOG.md`](CHANGELOG.md).
+- An **Added** changelog fragment, `changelog.d/providers/<issue>.md` ([format](changelog.d/README.md)).
 - If `llm4s-config-policy`'s presets should allow it, their provider lists in `ConfigPolicy`.
 
 ## Build Commands
@@ -373,11 +466,10 @@ Keep `openaiCompatible`'s coverage at or above its floor in `build.sbt`
 See [AGENTS.md](AGENTS.md#build-test-and-development-commands) for complete list:
 
 ```bash
-sbt compile           # Compile active Scala version
-sbt +compile          # Compile all versions
-sbt test              # Run tests
-sbt +test             # Run tests all versions
-sbt buildAll          # Full pipeline (compile + test all versions)
+sbt compile           # Compile (the build is Scala 3 only)
+sbt test              # Run the tests that changed (incremental under sbt 2)
+sbt testFull          # Run every suite, as CI does
+sbt buildAll          # Full pipeline (clean, compile, test)
 sbt scalafixAll       # Run Scalafix rules
 sbt scalafmtAll       # Format code
 ```
@@ -392,8 +484,62 @@ sbt scalafmtAll       # Format code
   checked the way llm4s.org serves them: write `[x](../guide/foo)` or `[x](/guide/foo)`, not `foo.md` (the site
   404s a `.md` link to a rendered page), and give every page front matter or it is served as raw text. Known
   breakage is listed in `scripts/docs-link-baseline.txt`; when you fix a listed link the check asks you to delete
-  its line, and a new broken link is never added to that file. `scripts/check-docs-site-links.sh --print` shows what
-  is broken now.
+  its line, and a new broken link is never added to that file (a `.md` link fails even if it is listed there).
+  `scripts/check-docs-site-links.sh --print` shows what is broken now.
+- **Before pushing a docs change**, run `scripts/check-docs.sh`: it runs every documentation check of CI's Quick
+  Checks that needs no sbt (links, `llms.txt`, search titles and descriptions, `nav_order`, versions, the support
+  table, cited issues, ...) and lists the ones that failed. `--model FILE` adds the checks that read the build model
+  (`sbt "dumpBuildModel FILE"`), `--online` the state of each cited issue. The code blocks need sbt:
+  `sbt "samples/Test/compile; testDocs"`.
+- **Issue links:** a page that says something is not done yet links its issue and lists it in `cites_open_issues`.
+  The pull request that closes an issue updates every page that lists it; CI fails that pull request otherwise. Other
+  issue links need no declaration.
+- **Description:** every page has a `description` of 50 to 170 characters (`scripts/check-doc-seo.sh`).
+- **Type, module, since** (`scripts/check-doc-front-matter.sh`, #3779):
+  - `type:` on every page, by what the page does: `start` (nothing to a first call), `tutorial` (one app, one
+    storyline), `guide` (explains a feature or module), `recipe` (one task, under ~150 lines), `reference` (looked
+    up), `upgrade` (a breaking change or deprecation), `evaluate` (helps a team decide to adopt), `project` (for
+    people changing LLM4S) or `community` (people, events, news posts).
+  - `module:` names the published artifact(s) the page documents, `llm4s-rag` or `[llm4s-rag, llm4s-rag-testkit]`,
+    from `docs/_data/modules.yml`; every published module is some page's. A hub page that only mentions modules has none.
+  - `since: X.Y.Z` is the release that first shipped what the page documents; leave it out for anything 1.0.0 had.
+    A page about a new, unreleased module needs it. The new site labels a page "New in X.Y" while its `since` is newer
+    than the release the version documents.
+  - `nav_order` is an integer. A page has at most 800 lines, and a group of `site/ia/page-map.json` at most 12
+    pages: `scripts/doc-long-pages.txt` and `scripts/doc-nav-groups.txt` list today's exceptions, and only shrink. A
+    group's number there is a ceiling, not a count, and `*` marks a collection (Cookbook, Upgrading) with none, so
+    a new recipe or release page does not edit the list.
+
+### Checked code blocks
+
+The fenced ```` ```scala ```` blocks of the pages listed in `DocSnippets.pages` (`project/DocSnippets.scala`)
+compile as test sources of `samples`, so `sbt samples/Test/compile` (and `sbt test`) fails when a snippet no longer
+matches the code. Which pages are checked, and the order to convert the rest in, is on the
+[conversion plan](https://llm4s.org/1.1/contribute/doc-snippets-plan/) (`docs/contribute/doc-snippets-plan.md`).
+
+- **Add a page:** add its path, relative to `docs/`, to `DocSnippets.pages`, then run `sbt samples/Test/compile`
+  and fix what fails. A block that uses an API that no longer exists is a documentation bug: rewrite it to the
+  current API (check the source in `modules/`), never change the library to suit the page. A block that is not
+  Scala (a shell or env line, HOCON) gets the right fence language instead (` ```bash `, ` ```hocon `). A block
+  meant to be copied on its own gets its missing imports written into it.
+- **`modules/samples/src/test/docs-snippets/skip.txt`** lists the blocks that cannot compile as written, one per
+  line as `page | hash | action | detail`. `skip | reason` leaves the block out: an sbt build definition, Liquid
+  template lines, declared pseudocode, an outline with elided bodies. `with | import a.B; import c._` compiles it
+  after those imports, for a fragment that relies on imports shown earlier on the page. The same list can declare a
+  stand-in for a value an earlier block on the page defines or the prose names, typed and never evaluated:
+  `with | import org.llm4s.trace.store._; val store: InMemoryTraceStore = ???` (one statement per `;`, so a
+  stand-in cannot contain a `;` itself). An entry whose block was edited or removed fails the build, so every
+  listed block is looked at again when it changes.
+- **Values a page assumes** ("here `client` is any `LLMClient`") come from
+  `modules/samples/src/test/scala/org/llm4s/samples/docs/SnippetEnv.scala`. Add a member only when the page text
+  says the value is assumed; a name the page forgot to define or import is a bug to fix on the page.
+- **Find a block's hash** with `sbt samples/docSnippetsReport`: one line per block with its page, first line, hash,
+  status (`compiled`, `skip: ...`, `with: ...`) and first line of code. The hash covers the block's text with
+  whitespace collapsed, so reformatting it does not change it, but any other edit does.
+- **Read an error position:** each block becomes a file named after its page and first line, padded so its line
+  numbers are the page's. `Snippet_guide_basic_usage_L107.scala:112:20` is `docs/guide/basic-usage.md` line 112,
+  column 20, in the block that starts at line 107. The `with` imports are put on line 1, so they never shift a
+  position.
 
 ## Commit Messages
 

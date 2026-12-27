@@ -1,14 +1,17 @@
 package org.llm4s.samples.reliability
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.config.Llm4sConfig
 import org.llm4s.llmconnect.{ LLMClient, LLMConnect }
 import org.llm4s.llmconnect.model._
 import org.llm4s.reliability._
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 import org.llm4s.error._
 import org.slf4j.LoggerFactory
 import scala.concurrent.duration._
 import java.util.concurrent.atomic.AtomicInteger
+import java.time.Instant
 
 /**
  * Example demonstrating how to configure and use ReliableClient.
@@ -49,9 +52,8 @@ object ReliableClientExample {
   private val testConversation = Conversation(List(UserMessage("Hello")))
   private val dummyCompletion = Completion(
     id = "dummy-id",
-    created = System.currentTimeMillis(),
-    content = "Hello! I am a reliable assistant.",
-    model = "mock-model",
+    created = Instant.now(),
+    model = ModelName("mock-model"),
     message = AssistantMessage(content = "Hello! I am a reliable assistant.", toolCalls = List.empty)
   )
 
@@ -94,14 +96,14 @@ object ReliableClientExample {
       val attempt = attemptCounter.incrementAndGet()
       if (attempt < 3) {
         logger.info(s"Base Client attempt $attempt: Simulating RateLimitError (429)")
-        Left(RateLimitError("openai-demo"))
+        Left(RateLimitError(ProviderId("openai-demo")))
       } else {
         logger.info(s"Base Client attempt $attempt: Simulating success")
         Right(dummyCompletion)
       }
     })
 
-    val reliableClient = new ReliableClient(mockBaseClient, "openai-demo", retryConfig)
+    val reliableClient = ReliableClient(mockBaseClient, "openai-demo", retryConfig)
 
     logger.info("Executing completion request...")
     val result = reliableClient.complete(testConversation)
@@ -139,10 +141,10 @@ object ReliableClientExample {
     // Set up a mock client that always fails with a 503 Service Unavailable error
     val mockBaseClient = new MockClient(() => {
       logger.info("Base Client: Executing call (and returning 503)")
-      Left(ServiceError(httpStatus = 503, provider = "mock-provider", details = "Service is down"))
+      Left(ServiceError(status = 503, provider = ProviderId("mock-provider"), details = "Service is down"))
     })
 
-    val reliableClient = new ReliableClient(mockBaseClient, "broken-provider", circuitConfig)
+    val reliableClient = ReliableClient(mockBaseClient, "broken-provider", circuitConfig)
 
     // Call the client 4 times.
     // The first 3 calls should trigger the base client and fail.
@@ -153,7 +155,7 @@ object ReliableClientExample {
       result match {
         case Right(_) =>
           logger.info("Result: SUCCESS")
-        case Left(error: ServiceError) if error.provider == "circuit-breaker" =>
+        case Left(error: CircuitOpenError) =>
           logger.warn(s"Result: FAILED (Circuit Breaker Intercepted) - ${error.message}")
         case Left(error) =>
           logger.error(s"Result: FAILED (Base Error) - ${error.message}")
@@ -181,10 +183,10 @@ object ReliableClientExample {
     val mockBaseClient = new MockClient(() => {
       logger.info("Base Client: Starting operation (sleeping 200ms)...")
       Thread.sleep(200)
-      Left(ServiceError(500, "slow-provider", "Transient connection failure"))
+      Left(ServiceError(500, ProviderId("slow-provider"), "Transient connection failure"))
     })
 
-    val reliableClient = new ReliableClient(mockBaseClient, "slow-provider", deadlineConfig)
+    val reliableClient = ReliableClient(mockBaseClient, "slow-provider", deadlineConfig)
 
     logger.info("Executing completion request with a 1-second deadline and 600ms retry delay...")
     val result = reliableClient.complete(testConversation)
@@ -213,7 +215,7 @@ object ReliableClientExample {
       _ = logger.info(s"Loaded configured provider: ${providerCfg.providerId.asString}")
 
       // Wrap with ReliabilityConfig (default: exponential backoff + circuit breaker)
-      reliableClient = new ReliableClient(baseClient, providerCfg.providerId.asString, ReliabilityConfig.default)
+      reliableClient = ReliableClient(baseClient, providerCfg.providerId.asString, ReliabilityConfig.default)
 
       _ = logger.info("Sending request through ReliableClient wrapped real provider...")
       completion <- reliableClient.complete(
@@ -248,15 +250,13 @@ object ReliableClientExample {
       behavior()
     }
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
-    override def validate(): Result[Unit]    = Right(())
-    override def close(): Unit               = ()
+    override def contextWindow: Int       = 4096
+    override def reserveCompletion: Int   = 512
+    override def validate(): Result[Unit] = Right(())
+    override def close(): Unit            = ()
   }
 }

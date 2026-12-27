@@ -19,6 +19,8 @@ import scala.util.Using
  *
  * Start the MCPServer first: sbt "samples/runMain org.llm4s.samples.mcp.DemonstrationMCPServer"
  * Then run: sbt "samples/runMain org.llm4s.samples.agent.MCPAgentExample"
+ *
+ * @needs service `DemonstrationMCPServer` running first, and a configured provider
  */
 object MCPAgentExample {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -47,7 +49,7 @@ object MCPAgentExample {
           val allTools = mcpRegistry.getAllTools
           logger.info(s"📦 Available tools (${allTools.size} total):")
           allTools.zipWithIndex.foreach { case (tool, index) =>
-            val source = if (tool.description == "Retrieves current weather for the given location.") "local" else "MCP"
+            val source = if (tool.description == org.llm4s.toolapi.tools.WeatherTool.Description) "local" else "MCP"
             logger.info(s"   ${index + 1}. ${tool.name} ($source): ${tool.description}")
           }
           Agent

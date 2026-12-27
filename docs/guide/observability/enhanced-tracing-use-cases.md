@@ -1,23 +1,28 @@
-# Enhanced Tracing: New Use Cases
+---
+layout: page
+title: Enhanced Tracing Use Cases
+description: "Use cases for in-process tracing in LLM4S with TraceCollectorTracing and InMemoryTraceStore: trace lookup by id, deterministic agent tests and latency."
+search_title: "In-process LLM tracing use cases in Scala"
+parent: Monitoring
+grand_parent: Production
+nav_order: 6
+type: guide
+module: llm4s-observability
+---
 
-This document lists the concrete use cases unlocked by the `add-enhanced-tracing` implementation
-(`TraceCollectorTracing`, `InMemoryTraceStore`, `TraceStore`, `TraceModel`). All of these were
-impossible before — the previous tracing infrastructure (`ConsoleTracing`, `LangfuseTracing`,
-`NoOpTracing`) was write-only: events were emitted outward with no return path.
+# Enhanced Tracing: Use Cases
 
-## Background
+`TraceCollectorTracing` records trace events into a `TraceStore` that the application can read back: look a trace
+up, query spans, assert on them in a test, or export them. The other tracers (`ConsoleTracing`, `LangfuseTracing`,
+the OpenTelemetry backend, `NoOpTracing`) only send events out. `TraceCollectorTracing` is a `Tracing` like them, so
+it combines with any of them through `TracingComposer.combine()`.
 
-The existing `Tracing` trait and its implementations are pure fire-and-forget sinks. Once a
-`TraceEvent` is emitted, the data is gone from the process. There was no way to read back, query,
-or act on trace data within the JVM.
+`TraceCollectorTracing`, `InMemoryTraceStore`, `TraceStore` and the span model (`TraceModel`) are in
+`llm4s-observability`, with Langfuse; the `Tracing` contract, `ConsoleTracing` and `NoOpTracing` are in `llm4s-core`:
 
-The new `TraceCollectorTracing` + `TraceStore` layer adds structured, queryable, in-process
-trace storage as a standard `Tracing` implementation — composable with any existing backend via
-`TracingComposer.combine()`.
-
-These types ship in `llm4s-observability` (`"org.llm4s" %% "llm4s-observability"`), with
-Langfuse; the `Tracing` contract, `ConsoleTracing` and `NoOpTracing` stay in `llm4s-core`.
-Package names are unchanged. On `0.4.1` and earlier they are part of `llm4s-core`.
+```sbt
+libraryDependencies += "org.llm4s" %% "llm4s-observability" % "{{ site.data.project.latest_release }}"
+```
 
 ---
 
@@ -26,15 +31,21 @@ Package names are unchanged. On `0.4.1` and earlier they are part of `llm4s-core
 ### 1. In-Process Trace Retrieval by ID
 
 `InMemoryTraceStore.getTrace(traceId)` and `getSpans(traceId)` return structured data after
-agent execution completes.
+agent execution completes. An agent run's spans are stored under the run's own trace, not under `tracer.traceId`.
 
 ```scala
 val store = InMemoryTraceStore()
 val spans: Result[List[Span]] = for {
   tracer <- TraceCollectorTracing(store)
   agent  <- Agent.builder("assistant", client).withTools(tools).withTracing(tracer).build()
-  _      <- agent.run("query")
-} yield store.getSpans(tracer.traceId) // the run's `graph.*` events, as `custom:graph.*` spans
+  run    <- agent.run("query")
+// the run's `graph.*` events are its `custom:graph.*` spans
+} yield store
+  .queryTraces(TraceQuery.empty)
+  .traces
+  .map(t => store.getSpans(t.traceId))
+  .filter(_.exists(_.attributes.get("run_id").flatMap(_.asString).contains(run.runId.value)))
+  .flatten
 ```
 
 ### 2. Deterministic Agent Testing
@@ -50,7 +61,8 @@ val agent  = Agent.builder("assistant", client).withTools(tools).withTracing(tra
 agent.run("query") shouldBe a[Right[_, _]]
 
 // one completed `call-tool` task per tool call the model made
-val toolCalls = store.getSpans(tracer.traceId).filter { s =>
+val runSpans  = store.queryTraces(TraceQuery.empty).traces.flatMap(t => store.getSpans(t.traceId))
+val toolCalls = runSpans.filter { s =>
   s.name == "custom:graph.task_completed" &&
   s.attributes.get("nodeId").flatMap(_.asString).exists(_.endsWith("/call-tool"))
 }
@@ -68,12 +80,15 @@ val page  = store.queryTraces(query)
 
 ### 4. Status-Based Filtering
 
-Surface failed traces across all runs without touching external systems.
+Use the trace ID to find failed spans recorded by `TraceCollectorTracing`.
 
 ```scala
-val query  = TraceQuery.withStatus(SpanStatus.Error(""))
-val errors = store.queryTraces(query).traces
+val failedSpans = store.getSpans(traceId).filter(_.status.isInstanceOf[SpanStatus.Error])
 ```
+
+The collector leaves the trace status at `SpanStatus.Running`. An application can set a trace-level
+failure status with `trace.withStatus(...)` and save the returned trace. `TraceQuery.withStatus`
+matches that status exactly, including the error message.
 
 ### 5. Metadata-Based Trace Lookup (Experiment Grouping)
 
@@ -105,8 +120,11 @@ message, timing, and all typed attributes.
 ```scala
 store.getSpans(traceId)
   .collect { case s if s.status.isInstanceOf[SpanStatus.Error] => s }
-  .map(s => s.attributes("error_type").asString)
+  .flatMap(_.attributes.get("error_type").flatMap(_.asString))
 ```
+
+Only an `error_occurred` span has an `error_type`. An agent run that failed, was cancelled or timed out, and a
+tool call that errored, are failed spans too.
 
 ### 8. Cache Hit Rate Measurement
 
@@ -134,11 +152,12 @@ val totalPromptTokens = store.getSpans(traceId)
 
 ### 10. Pluggable Storage Backend
 
-`TraceStore` is a trait. Implement it backed by PostgreSQL, Redis, DynamoDB, or any store
+`TraceStore[F[_]]` is a trait over an effect type; `InMemoryTraceStore` is a `TraceStore[cats.Id]`, whose methods
+return plain values. Implement it backed by PostgreSQL, Redis, DynamoDB, or any store
 without modifying any tracing code. `InMemoryTraceStore` is the reference implementation.
 
 ```scala
-class PostgresTraceStore(ds: DataSource) extends TraceStore {
+class PostgresTraceStore(ds: DataSource) extends TraceStore[cats.Id] {
   override def saveTrace(trace: Trace): Unit = // ...
   override def queryTraces(query: TraceQuery): TracePage = // ...
   // ...
@@ -147,7 +166,7 @@ class PostgresTraceStore(ds: DataSource) extends TraceStore {
 
 ### 11. Span and Trace JSON Round-Trip
 
-`TraceModelJson` provides both serialization and deserialization for the first time. Enables
+`TraceModelJson` serialises and parses spans and traces, for
 writing spans to disk and reloading them, or forwarding structured span data to a custom HTTP
 backend.
 
@@ -158,7 +177,7 @@ val parsed = TraceModelJson.parseSpan(json)   // Result[Span]
 // Handle the result
 parsed match {
   case Right(s)    => println(s.name)
-  case Left(error) => println(s"Parse error: ${error.field} — ${error.reason}")
+  case Left(error) => println(s"Parse error: ${error.formatted}")
 }
 ```
 
@@ -174,8 +193,7 @@ override def afterEach(): Unit = store.clear()
 ### 13. Dataset Construction for LLM Evaluation
 
 Query `LlmCall` spans filtered by metadata tag to collect structured `(input, output, model,
-token count)` records. This is a direct prerequisite for the datasets and evaluators planned in
-later phases of the Observability & Evaluation initiative.
+token count)` records, for example to build an evaluation dataset.
 
 ```scala
 store.searchByMetadata("dataset", "eval-set-v1")

@@ -1,5 +1,8 @@
 package org.llm4s.effect.cats
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+
 import java.util.concurrent.{ CountDownLatch, TimeUnit }
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
 
@@ -17,6 +20,7 @@ import org.llm4s.llmconnect.model.{
   Conversation,
   StreamedChunk,
   ToolCall,
+  ToolCallId,
   ToolMessage
 }
 import org.llm4s.toolapi.{ Schema, ToolBuilder, ToolRegistry }
@@ -25,13 +29,14 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import scala.concurrent.duration.*
+import java.time.Instant
 
 /**
  * Core's contract is that cancellation is by interrupt: providers preserve the interrupt and return
  * `Left(CancelledError)`. The non-streaming bridges must therefore run the provider call on an
  * interruptible thread, otherwise cancelling the fiber (or `IO.timeout`) waits for the whole call.
  */
-class CancellationSpec extends AnyFlatSpec with Matchers {
+class CancellationSpec extends AnyFlatSpec with TestTimeLimit with Matchers {
   import Fixtures.*
 
   final private class Parked {
@@ -96,7 +101,7 @@ class CancellationSpec extends AnyFlatSpec with Matchers {
     val toolStarted  = new CountDownLatch(1)
     val sawInterrupt = new AtomicBoolean(false)
     val block        = new AtomicBoolean(true)
-    val blocking = ToolBuilder[Map[String, Any], String](
+    val blocking = ToolBuilder[String](
       "block",
       "blocks until interrupted",
       Schema.`object`[Map[String, Any]]("params")
@@ -106,30 +111,32 @@ class CancellationSpec extends AnyFlatSpec with Matchers {
         CancelledError.catchInterrupt(new CountDownLatch(1).await()) match {
           case Left(e) =>
             sawInterrupt.set(CancelledError.fromThrowable(e, "tool").isDefined)
-            Left("interrupted")
+            Left(org.llm4s.toolapi.ToolHandlerError.failed("interrupted"))
           case Right(_) => Right("unblocked")
         }
       } else Right("done")
-    }.buildSafe() match {
+    }.build() match {
       case Right(t) => t
       case Left(e)  => fail(s"could not build tool: $e")
     }
-    val call = ToolCall(id = "c1", name = "block", arguments = ujson.Obj())
+    val call = ToolCall(id = ToolCallId("c1"), name = "block", arguments = ujson.Obj())
     // Calls the tool until a tool result is in the conversation, then answers: a recovered run
     // does not repeat the model calls it already finished.
     val scripted: LLMClient = new LLMClient {
       def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
         if (c.messages.exists(_.isInstanceOf[ToolMessage]))
-          Right(Completion("t", 0L, "finished", "m", AssistantMessage(Some("finished"))))
-        else Right(Completion("t", 0L, "", "m", AssistantMessage("", Seq(call)), toolCalls = List(call)))
-      def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+          Right(Completion("t", Instant.EPOCH, ModelName("m"), AssistantMessage(Some("finished"))))
+        else Right(Completion("t", Instant.EPOCH, ModelName("m"), AssistantMessage("", Seq(call))))
+      def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
         complete(c, o)
-      def getContextWindow(): Int     = 4096
-      def getReserveCompletion(): Int = 256
+      def contextWindow: Int     = 4096
+      def reserveCompletion: Int = 256
     }
     val (capture, thread) = threadCapture()
-    val agent = AgentIO[IO](agentOf(scripted)(_.withTools(new ToolRegistry(Seq(blocking))).withMiddleware(capture)))
-    val fiber = agent.run("go").start.unsafeRunSync()
+    val agent =
+      AgentIO[IO](agentOf(scripted)(_.withTools(ToolRegistry.of(Seq(blocking)).toOption.get).withMiddleware(capture)))
+    // a named thread, left for recover: a one-shot run forgets a cancelled turn's (#3415)
+    val fiber = agent.stream(org.llm4s.agent.graph.ThreadId("cancelled"), "go").compile.drain.start.unsafeRunSync()
     toolStarted.await(DeadlineSeconds, TimeUnit.SECONDS) shouldBe true
     fiber.cancel.timeout(5.seconds).attempt.unsafeRunSync().isRight shouldBe true
     withClue("tool thread was never interrupted: ")(sawInterrupt.get() shouldBe true)

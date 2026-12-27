@@ -1,5 +1,8 @@
 package org.llm4s.effect.cats
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.llm4s.agent.testkit.Fixtures
@@ -16,14 +19,14 @@ import org.llm4s.llmconnect.model.{
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import java.time.Instant
 
-class LLMClientIOSpec extends AnyFlatSpec with Matchers {
+class LLMClientIOSpec extends AnyFlatSpec with TestTimeLimit with Matchers {
 
   private val testCompletion = Completion(
     id = "test-id",
-    created = 0L,
-    content = "hello",
-    model = "test-model",
+    created = Instant.EPOCH,
+    model = ModelName("test-model"),
     message = AssistantMessage(Some("hello"))
   )
 
@@ -32,21 +35,21 @@ class LLMClientIOSpec extends AnyFlatSpec with Matchers {
   private def mockClient(completion: Completion, chunks: Seq[StreamedChunk] = Seq.empty): LLMClient =
     new LLMClient {
       def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Right(completion)
-      def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] = {
+      def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] = {
         chunks.foreach(onChunk)
         Right(completion)
       }
-      def getContextWindow(): Int     = 4096
-      def getReserveCompletion(): Int = 256
+      def contextWindow: Int     = 4096
+      def reserveCompletion: Int = 256
     }
 
   private val failingClient: LLMClient = new LLMClient {
     def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
       Left(SimpleError("boom"))
-    def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] =
+    def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] =
       Left(SimpleError("boom"))
-    def getContextWindow(): Int     = 4096
-    def getReserveCompletion(): Int = 256
+    def contextWindow: Int     = 4096
+    def reserveCompletion: Int = 256
   }
 
   "LLMClientIO.complete" should "return the completion from the underlying client" in {
@@ -63,8 +66,8 @@ class LLMClientIOSpec extends AnyFlatSpec with Matchers {
 
   "LLMClientIO.streamComplete" should "emit all chunks from the underlying streaming call" in {
     val chunks = Seq(
-      StreamedChunk(id = "c1", content = Some("hi")),
-      StreamedChunk(id = "c2", content = Some(" world"))
+      StreamedChunk(id = "c1", contentDelta = Some("hi")),
+      StreamedChunk(id = "c2", contentDelta = Some(" world"))
     )
     val emitted = LLMClientIO[IO](mockClient(testCompletion, chunks))
       .streamComplete(testConversation)
@@ -89,16 +92,16 @@ class LLMClientIOSpec extends AnyFlatSpec with Matchers {
     val released = new java.util.concurrent.CountDownLatch(1)
     val client = new LLMClient {
       def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Right(testCompletion)
-      def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] = {
-        onChunk(StreamedChunk(id = "c1", content = Some("a")))
+      def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] = {
+        onChunk(StreamedChunk(id = "c1", contentDelta = Some("a")))
         // Only returns normally if the consumer observed c1 while this call is still running.
         if (released.await(Fixtures.DeadlineSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
-          onChunk(StreamedChunk(id = "c2", content = Some("b")))
+          onChunk(StreamedChunk(id = "c2", contentDelta = Some("b")))
           Right(testCompletion)
         } else Left(SimpleError("first chunk was not delivered incrementally"))
       }
-      def getContextWindow(): Int     = 4096
-      def getReserveCompletion(): Int = 256
+      def contextWindow: Int     = 4096
+      def reserveCompletion: Int = 256
     }
     val emitted = LLMClientIO[IO](client)
       .streamComplete(testConversation)
@@ -112,13 +115,13 @@ class LLMClientIOSpec extends AnyFlatSpec with Matchers {
   it should "emit chunks received before a mid-stream error, then fail" in {
     val client = new LLMClient {
       def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Right(testCompletion)
-      def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] = {
-        onChunk(StreamedChunk(id = "c1", content = Some("a")))
-        onChunk(StreamedChunk(id = "c2", content = Some("b")))
+      def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] = {
+        onChunk(StreamedChunk(id = "c1", contentDelta = Some("a")))
+        onChunk(StreamedChunk(id = "c2", contentDelta = Some("b")))
         Left(SimpleError("mid-stream"))
       }
-      def getContextWindow(): Int     = 4096
-      def getReserveCompletion(): Int = 256
+      def contextWindow: Int     = 4096
+      def reserveCompletion: Int = 256
     }
     val out = LLMClientIO[IO](client).streamComplete(testConversation).attempt.compile.toList.unsafeRunSync()
     out.map(_.map(_.id).left.map(_.getClass)) shouldBe List(
@@ -133,17 +136,17 @@ class LLMClientIOSpec extends AnyFlatSpec with Matchers {
     val sawInterrupt = new java.util.concurrent.atomic.AtomicBoolean(false)
     val client = new LLMClient {
       def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Right(testCompletion)
-      def streamComplete(c: Conversation, o: CompletionOptions, onChunk: StreamedChunk => Unit): Result[Completion] = {
+      def streamComplete(c: Conversation, o: CompletionOptions)(onChunk: StreamedChunk => Unit): Result[Completion] = {
         // A cancellation that lands while `onChunk` waits for the chunk to be taken is thrown from
         // it as InterruptedException; one that lands later sets the flag, ending the park.
-        val delivered = CancelledError.catchInterrupt(onChunk(StreamedChunk(id = "c1", content = Some("a"))))
+        val delivered = CancelledError.catchInterrupt(onChunk(StreamedChunk(id = "c1", contentDelta = Some("a"))))
         // The call may only end because it was interrupted, never because the park ran out.
         sawInterrupt.set(delivered.isLeft || Fixtures.parkUntilInterrupted())
         interrupted.countDown()
         Left(SimpleError("interrupted"))
       }
-      def getContextWindow(): Int     = 4096
-      def getReserveCompletion(): Int = 256
+      def contextWindow: Int     = 4096
+      def reserveCompletion: Int = 256
     }
     val taken = LLMClientIO[IO](client).streamComplete(testConversation).take(1).compile.toList.unsafeRunSync()
     taken.map(_.id) shouldBe List("c1")

@@ -1,8 +1,17 @@
 package org.llm4s.model
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.annotation.Stable
 import org.llm4s.error.ValidationError
-import org.llm4s.llmconnect.model.{ CompletionOptions, Message, ResponseFormat, SystemMessage, UserMessage }
+import org.llm4s.llmconnect.model.{
+  CompletionOptions,
+  Message,
+  RequestAdjustment,
+  RequestOption,
+  ResponseFormat,
+  SystemMessage,
+  UserMessage
+}
 import org.llm4s.types.Result
 import org.slf4j.LoggerFactory
 
@@ -12,6 +21,10 @@ import org.slf4j.LoggerFactory
  * Uses [[ModelCapabilities]] from [[ModelRegistryService]] to apply constraints based on
  * what each model supports, as LiteLLM does. Rules a vendor knows but the registry does not
  * record live in that vendor's provider module, layered on with [[RequestTransformer.adjusted]].
+ *
+ * The trait is sealed: build one with [[RequestTransformer.default]] or [[RequestTransformer.adjusted]]. A rule of
+ * your own is an `adjust` function over the registry's [[ModelCapabilities]], so the adjustments it causes are
+ * reported like the built-in ones.
  *
  * Example usage:
  * {{{
@@ -24,7 +37,7 @@ import org.slf4j.LoggerFactory
  * }}}
  */
 @Stable
-trait RequestTransformer {
+sealed trait RequestTransformer {
 
   /**
    * Validate and transform completion options for a specific model.
@@ -34,14 +47,26 @@ trait RequestTransformer {
    *
    * @param modelId The model identifier (e.g., "o1", "gpt-4o", "claude-3-7-sonnet")
    * @param options The completion options to transform
-   * @param dropUnsupported If true, silently drop/adjust unsupported params; if false, return error
+   * @param dropUnsupported If true, drop or adjust unsupported params; if false, return error.
+   *                        [[TransformationResult.transform]] also reports what it dropped.
    * @return Transformed options or validation error
    */
   def transformOptions(
-    modelId: String,
+    modelId: ModelName,
     options: CompletionOptions,
-    dropUnsupported: Boolean = false
+    dropUnsupported: Boolean
   ): Result[CompletionOptions]
+
+  /**
+   * The options with everything `modelId` cannot take dropped or adjusted, as
+   * `transformOptions(modelId, options, dropUnsupported = true)` returns them, and a
+   * [[org.llm4s.llmconnect.model.RequestAdjustment]] for each change. [[TransformationResult.transform]]
+   * calls it.
+   */
+  private[llm4s] def adjustOptions(
+    modelId: ModelName,
+    options: CompletionOptions
+  ): Result[(CompletionOptions, Seq[RequestAdjustment])]
 
   /**
    * Transform messages for model-specific requirements.
@@ -54,7 +79,7 @@ trait RequestTransformer {
    * @return Transformed messages
    */
   def transformMessages(
-    modelId: String,
+    modelId: ModelName,
     messages: Seq[Message]
   ): Seq[Message]
 
@@ -67,15 +92,7 @@ trait RequestTransformer {
    * @param modelId The model identifier
    * @return true if the model requires fake streaming
    */
-  def requiresFakeStreaming(modelId: String): Boolean
-
-  /**
-   * Get the set of parameters that are not supported by this model.
-   *
-   * @param modelId The model identifier
-   * @return Set of disallowed parameter names, empty if all are allowed
-   */
-  def disallowedParams(modelId: String): Set[String]
+  def requiresFakeStreaming(modelId: ModelName): Boolean
 }
 
 object RequestTransformer {
@@ -86,11 +103,11 @@ object RequestTransformer {
   def default(service: ModelRegistryService): RequestTransformer =
     new DefaultRequestTransformer(Map.empty, service, (_, capabilities) => capabilities)
 
-  /**
-   * Create a transformer with custom model overrides.
-   * Useful for testing or for models not yet in the registry.
-   */
-  def withOverrides(overrides: Map[String, ModelCapabilities], service: ModelRegistryService): RequestTransformer =
+  /** A transformer whose capabilities for the ids in `overrides` replace the registry's; llm4s's own tests use it. */
+  private[llm4s] def withOverrides(
+    overrides: Map[ModelName, ModelCapabilities],
+    service: ModelRegistryService
+  ): RequestTransformer =
     new DefaultRequestTransformer(overrides, service, (_, capabilities) => capabilities)
 
   /**
@@ -102,7 +119,7 @@ object RequestTransformer {
    * @param adjust given the model id and the registry's capabilities for it, the capabilities to use
    */
   def adjusted(service: ModelRegistryService)(
-    adjust: (String, ModelCapabilities) => ModelCapabilities
+    adjust: (ModelName, ModelCapabilities) => ModelCapabilities
   ): RequestTransformer =
     new DefaultRequestTransformer(Map.empty, service, adjust)
 }
@@ -114,78 +131,109 @@ object RequestTransformer {
  * @param adjust    applied to the capabilities found, whatever their source
  */
 final private[model] class DefaultRequestTransformer(
-  overrides: Map[String, ModelCapabilities],
+  overrides: Map[ModelName, ModelCapabilities],
   service: ModelRegistryService,
-  adjust: (String, ModelCapabilities) => ModelCapabilities
+  adjust: (ModelName, ModelCapabilities) => ModelCapabilities
 ) extends RequestTransformer {
 
   private val logger = LoggerFactory.getLogger(getClass)
 
   override def transformOptions(
-    modelId: String,
+    modelId: ModelName,
     options: CompletionOptions,
     dropUnsupported: Boolean
-  ): Result[CompletionOptions] = {
-    val found = violations(modelId, options, getCapabilities(modelId))
+  ): Result[CompletionOptions] =
     if (dropUnsupported)
-      Right(found.foldLeft(options) { (adjusted, violation) =>
-        logger.debug(s"Model $modelId: ${violation.dropping}")
-        violation.drop(adjusted)
-      })
-    else
-      found.flatMap(_.error) match {
-        case Nil    => Right(options)
-        case errors => Left(ValidationError(errors.mkString("; "), "options"))
+      adjustOptions(modelId, options).map { (adjusted, adjustments) =>
+        // a direct caller has no Completion to read them from; the clients report them and log through AdjustmentLog
+        adjustments.foreach(adjustment => logger.debug(s"Model $modelId: ${AdjustmentLog.describe(adjustment)}"))
+        adjusted
       }
+    else
+      violations(modelId, options, getCapabilities(modelId)).flatMap(_.error) match {
+        case Nil    => Right(options)
+        case errors => Left(ValidationError("options", errors))
+      }
+
+  // Pure: the client that sends the request logs what was adjusted (AdjustmentLog), once.
+  override private[llm4s] def adjustOptions(
+    modelId: ModelName,
+    options: CompletionOptions
+  ): Result[(CompletionOptions, Seq[RequestAdjustment])] = {
+    val found = violations(modelId, options, getCapabilities(modelId))
+    Right((found.foldLeft(options)((adjusted, violation) => violation.drop(adjusted)), found.map(_.adjustment)))
   }
 
   /**
    * An option the model does not support.
    *
-   * @param drop     removes or adjusts it, when unsupported options may be dropped
-   * @param dropping describes `drop`, for the debug log
-   * @param error    why the options are invalid when they may not be dropped; `None` when the
-   *                 option is sent anyway
+   * @param drop       removes or adjusts it, when unsupported options may be dropped
+   * @param adjustment what `drop` does, reported to the caller
+   * @param error      why the options are invalid when they may not be dropped; `None` when the
+   *                   option is sent anyway
    */
   final private case class Violation(
     drop: CompletionOptions => CompletionOptions,
-    dropping: String,
+    adjustment: RequestAdjustment,
     error: Option[String]
   )
 
   /** The options `capabilities` rule out, in the order their errors are reported. */
   private def violations(
-    modelId: String,
+    modelId: ModelName,
     options: CompletionOptions,
     capabilities: ModelCapabilities
   ): List[Violation] = {
     val disallowed = capabilities.disallowedParams.getOrElse(Set.empty)
 
-    val temperature = capabilities.temperatureConstraint.collect {
-      case (min, max) if options.temperature < min || options.temperature > max =>
-        Violation(
-          _.withTemperature(min),
-          s"adjusting temperature from ${options.temperature} to $min (allowed range: $min-$max)",
-          Some(s"Temperature ${options.temperature} not allowed for $modelId (must be between $min and $max)")
-        )
-    }
-
-    val topP = Option.when(disallowed.contains("top_p") && options.topP != 1.0)(
-      Violation(_.withTopP(1.0), "dropping top_p (not supported)", Some(s"top_p parameter not supported for $modelId"))
+    // a sampling option the caller left unset is not sent, so there is nothing to adjust or drop.
+    // A model that takes no temperature (`disallowed_params`, or `supports_sampling_params: false`) has it
+    // dropped whatever its value; one with a range has it moved into the range.
+    val noTemperature = Option.when(capabilities.rejectsParam("temperature") && options.temperature.isDefined)(
+      Violation(
+        _.withTemperature(None),
+        RequestAdjustment.Dropped(RequestOption.Temperature, s"temperature not supported for $modelId"),
+        Some(s"temperature parameter not supported for $modelId")
+      )
     )
 
-    val presencePenalty = Option.when(disallowed.contains("presence_penalty") && options.presencePenalty != 0.0)(
+    val temperature = noTemperature.orElse(
+      for {
+        (min, max) <- capabilities.temperatureConstraint
+        requested  <- options.temperature
+        if requested < min || requested > max
+      } yield Violation(
+        _.withTemperature(min),
+        RequestAdjustment.Adjusted(
+          RequestOption.Temperature,
+          requested.toString,
+          min.toString,
+          s"allowed range for $modelId is $min-$max"
+        ),
+        Some(s"Temperature $requested not allowed for $modelId (must be between $min and $max)")
+      )
+    )
+
+    val topP = Option.when(capabilities.rejectsParam("top_p") && options.topP.isDefined)(
       Violation(
-        _.withPresencePenalty(0.0),
-        "dropping presence_penalty (not supported)",
+        _.withTopP(None),
+        RequestAdjustment.Dropped(RequestOption.TopP, s"top_p not supported for $modelId"),
+        Some(s"top_p parameter not supported for $modelId")
+      )
+    )
+
+    val presencePenalty = Option.when(disallowed.contains("presence_penalty") && options.presencePenalty.isDefined)(
+      Violation(
+        _.withPresencePenalty(None),
+        RequestAdjustment.Dropped(RequestOption.PresencePenalty, s"presence_penalty not supported for $modelId"),
         Some(s"presence_penalty parameter not supported for $modelId")
       )
     )
 
-    val frequencyPenalty = Option.when(disallowed.contains("frequency_penalty") && options.frequencyPenalty != 0.0)(
+    val frequencyPenalty = Option.when(disallowed.contains("frequency_penalty") && options.frequencyPenalty.isDefined)(
       Violation(
-        _.withFrequencyPenalty(0.0),
-        "dropping frequency_penalty (not supported)",
+        _.withFrequencyPenalty(None),
+        RequestAdjustment.Dropped(RequestOption.FrequencyPenalty, s"frequency_penalty not supported for $modelId"),
         Some(s"frequency_penalty parameter not supported for $modelId")
       )
     )
@@ -193,7 +241,7 @@ final private[model] class DefaultRequestTransformer(
     val tools = Option.when(options.tools.nonEmpty && !capabilities.supportsFunctionCalling.getOrElse(true))(
       Violation(
         _.withTools(Seq.empty),
-        "dropping tools (function calling not supported)",
+        RequestAdjustment.Dropped(RequestOption.Tools, s"function calling not supported for $modelId"),
         Some(s"Function calling not supported for $modelId")
       )
     )
@@ -203,11 +251,16 @@ final private[model] class DefaultRequestTransformer(
     // told the constraint cannot be applied.
     val responseFormat = options.responseFormat.filter(_ => capabilities.supportsResponseSchema.contains(false)).map {
       case ResponseFormat.Json =>
-        Violation(_.withResponseFormat(None), "dropping responseFormat (structured output not supported)", None)
+        Violation(
+          _.withResponseFormat(None),
+          RequestAdjustment.Dropped(RequestOption.ResponseFormat, s"structured output not supported for $modelId"),
+          None
+        )
       case _: ResponseFormat.JsonSchema =>
         Violation(
           _.withResponseFormat(None),
-          "dropping JsonSchema responseFormat (not supported)",
+          RequestAdjustment
+            .Dropped(RequestOption.ResponseFormat, s"structured output (JSON schema) not supported for $modelId"),
           Some(s"Structured output (JSON schema) not supported for model $modelId")
         )
     }
@@ -216,7 +269,7 @@ final private[model] class DefaultRequestTransformer(
   }
 
   override def transformMessages(
-    modelId: String,
+    modelId: ModelName,
     messages: Seq[Message]
   ): Seq[Message] = {
     val capabilities = getCapabilities(modelId)
@@ -233,18 +286,13 @@ final private[model] class DefaultRequestTransformer(
     }
   }
 
-  override def requiresFakeStreaming(modelId: String): Boolean = {
+  override def requiresFakeStreaming(modelId: ModelName): Boolean = {
     val capabilities = getCapabilities(modelId)
     !capabilities.supportsNativeStreaming.getOrElse(true)
   }
 
-  override def disallowedParams(modelId: String): Set[String] = {
-    val capabilities = getCapabilities(modelId)
-    capabilities.disallowedParams.getOrElse(Set.empty)
-  }
-
   /** Capabilities for a model: overrides first, then the registry, then none; then `adjust`. */
-  private def getCapabilities(modelId: String): ModelCapabilities =
+  private def getCapabilities(modelId: ModelName): ModelCapabilities =
     adjust(
       modelId,
       overrides
@@ -256,31 +304,68 @@ final private[model] class DefaultRequestTransformer(
 
 /**
  * Transformed options and messages for one request, and whether the client must fake streaming.
+ *
+ * @param adjustments what the transformation dropped or changed from the requested options, in the
+ *                    order found; the client puts them on its [[org.llm4s.llmconnect.model.Completion]]
  */
 @Stable
-case class TransformationResult(
+final case class TransformationResult private (
   options: CompletionOptions,
   messages: Seq[Message],
-  requiresFakeStreaming: Boolean = false
-)
+  requiresFakeStreaming: Boolean,
+  adjustments: Seq[RequestAdjustment]
+) {
+
+  /** Sets the transformed completion options. */
+  def withOptions(options: CompletionOptions): TransformationResult = copy(options = options)
+
+  /** Sets the transformed messages. */
+  def withMessages(messages: Seq[Message]): TransformationResult = copy(messages = messages)
+
+  /** Sets whether the client must fake streaming. */
+  def withRequiresFakeStreaming(requiresFakeStreaming: Boolean): TransformationResult =
+    copy(requiresFakeStreaming = requiresFakeStreaming)
+
+  /** Sets what the transformation dropped or changed. */
+  def withAdjustments(adjustments: Seq[RequestAdjustment]): TransformationResult = copy(adjustments = adjustments)
+}
 
 object TransformationResult {
 
   /**
-   * Convenience method to transform both options and messages in one call.
+   * Creates a [[TransformationResult]]; streaming is real unless `requiresFakeStreaming` says
+   * otherwise, and nothing was adjusted unless `adjustments` says so.
+   */
+  def apply(
+    options: CompletionOptions,
+    messages: Seq[Message],
+    requiresFakeStreaming: Boolean = false,
+    adjustments: Seq[RequestAdjustment] = Seq.empty
+  ): TransformationResult =
+    new TransformationResult(options, messages, requiresFakeStreaming, adjustments)
+
+  /**
+   * Transforms both options and messages in one call. With `dropUnsupported`, what was dropped or
+   * changed is in [[TransformationResult.adjustments]]; without it, an unsupported option fails.
    */
   def transform(
-    modelId: String,
+    modelId: ModelName,
     options: CompletionOptions,
     messages: Seq[Message],
     transformer: RequestTransformer,
     dropUnsupported: Boolean = true
-  ): Result[TransformationResult] =
-    transformer.transformOptions(modelId, options, dropUnsupported).map { transformedOptions =>
+  ): Result[TransformationResult] = {
+    val transformedOptions =
+      if (dropUnsupported) transformer.adjustOptions(modelId, options)
+      else
+        transformer.transformOptions(modelId, options, dropUnsupported = false).map(_ -> Seq.empty[RequestAdjustment])
+    transformedOptions.map { (transformed, adjustments) =>
       TransformationResult(
-        options = transformedOptions,
+        options = transformed,
         messages = transformer.transformMessages(modelId, messages),
-        requiresFakeStreaming = transformer.requiresFakeStreaming(modelId)
+        requiresFakeStreaming = transformer.requiresFakeStreaming(modelId),
+        adjustments = adjustments
       )
     }
+  }
 }

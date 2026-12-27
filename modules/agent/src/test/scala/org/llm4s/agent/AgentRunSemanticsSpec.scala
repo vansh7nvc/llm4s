@@ -1,9 +1,12 @@
 package org.llm4s.agent
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.events.{ AgentEvents, GuardrailBlock, GuardrailPhase }
 import org.llm4s.agent.graph.*
 import org.llm4s.agent.graph.middleware.GuardrailMiddleware
-import org.llm4s.agent.guardrails.{ CompositeGuardrail, Guardrail, InputGuardrail, OutputGuardrail }
+import org.llm4s.agent.guardrails.{ CompositeGuardrail, InputGuardrail, OutputGuardrail }
 import org.llm4s.error.{ NetworkError, ValidationError }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model.*
@@ -14,6 +17,7 @@ import org.scalatest.matchers.should.Matchers
 import java.util.concurrent.{ CopyOnWriteArrayList, CountDownLatch }
 import java.util.concurrent.atomic.AtomicInteger
 import scala.jdk.CollectionConverters.*
+import java.time.Instant
 
 /**
  * How a run behaves at its edges, as the graph runtime has it: guardrail events and evaluation, the
@@ -23,34 +27,32 @@ import scala.jdk.CollectionConverters.*
  * These are the behaviours issue #1315 described for the loop the runtime replaced; each test says
  * which finding it answers.
  */
-class AgentRunSemanticsSpec extends AnyFlatSpec with Matchers:
+class AgentRunSemanticsSpec extends AnyFlatSpec with TestTimeLimit with Matchers:
 
   /** Answers call N with `respond(N)`, counting calls. */
   final private class ByIndex(respond: Int => Result[Completion]) extends LLMClient:
     val calls = new AtomicInteger(0)
     override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
       respond(calls.getAndIncrement())
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 1024
 
   private def usage = Some(TokenUsage(promptTokens = 20, completionTokens = 10, totalTokens = 30))
 
   private def answer(text: String): Completion =
-    Completion("answer", 0L, text, "test-model", AssistantMessage(text), usage = usage)
+    Completion("answer", Instant.EPOCH, ModelName("test-model"), AssistantMessage(text), usage = usage)
 
   /** A model turn that calls a tool no agent has, so the loop goes round again. */
   private def callsMissingTool(n: Int): Result[Completion] =
-    val call = ToolCall(s"call-$n", "missing_tool", ujson.Obj())
-    Right(Completion(s"turn-$n", 0L, "", "test-model", AssistantMessage(None, Seq(call)), List(call), usage))
+    val call = ToolCall(ToolCallId(s"call-$n"), "missing_tool", ujson.Obj())
+    Right(Completion(s"turn-$n", Instant.EPOCH, ModelName("test-model"), AssistantMessage(None, Seq(call)), usage))
 
   private def calling(name: String, id: String): Completion =
-    val call = ToolCall(id, name, ujson.Obj("reason" -> "needs the specialist"))
-    Completion(s"turn-$id", 0L, "", "test-model", AssistantMessage(None, Seq(call)), List(call), usage)
+    val call = ToolCall(ToolCallId(id), name, ujson.Obj("reason" -> "needs the specialist"))
+    Completion(s"turn-$id", Instant.EPOCH, ModelName("test-model"), AssistantMessage(None, Seq(call)), usage)
 
   /** An input guardrail that fails (or passes) and records that it ran. */
   final private class Recording(val name: String, passes: Boolean, ran: CopyOnWriteArrayList[String])
@@ -74,8 +76,8 @@ class AgentRunSemanticsSpec extends AnyFlatSpec with Matchers:
       e match
         case StreamEvent.Durable(record) =>
           record.event match
-            case RunEvent.RunCompleted | RunEvent.RunFailed(_) | RunEvent.RunSuspended(_) | RunEvent.RunCancelled |
-                RunEvent.RunTimedOut =>
+            case RunEvent.RunCompleted | RunEvent.RunFailed(_) | RunEvent.RunSuspended(_) | RunEvent.RunCancelled(_) |
+                RunEvent.RunTimedOut(_) =>
               ended.countDown()
             case _ => ()
         case _ => ()
@@ -129,7 +131,7 @@ class AgentRunSemanticsSpec extends AnyFlatSpec with Matchers:
 
     ran.asScala.toVector shouldBe Vector("RuleA", "RuleB", "Passes")
     status match
-      case AgentStatus.Blocked(first, reason) =>
+      case AgentStatus.Blocked(first, Some(reason)) =>
         first shouldBe "RuleA"
         reason should (include("RuleA refused").and(include("RuleB refused")))
       case other => fail(s"expected Blocked, got $other")
@@ -148,11 +150,8 @@ class AgentRunSemanticsSpec extends AnyFlatSpec with Matchers:
     val ran = new CopyOnWriteArrayList[String]()
     val composite =
       CompositeGuardrail.sequential[String](Seq(new Recording("RuleA", false, ran), new Recording("RuleB", false, ran)))
-    // the wrapper of docs/guide/agents/guardrails.md: a composite is a Guardrail[String], not an InputGuardrail
-    def asInput(guardrail: Guardrail[String]): InputGuardrail = new InputGuardrail:
-      val name: String                            = guardrail.name
-      def validate(value: String): Result[String] = guardrail.validate(value)
-    val wrapped = asInput(composite)
+    // as docs/guide/agents/guardrails.md shows: a composite is a Guardrail[String], adapted with InputGuardrail.from
+    val wrapped = InputGuardrail.from(composite)
 
     val status = built(
       Agent
@@ -162,7 +161,7 @@ class AgentRunSemanticsSpec extends AnyFlatSpec with Matchers:
 
     ran.asScala.toVector shouldBe Vector("RuleA")
     status match
-      case AgentStatus.Blocked(guardrail, reason) =>
+      case AgentStatus.Blocked(guardrail, Some(reason)) =>
         guardrail shouldBe composite.name
         reason should include("RuleA refused")
         (reason should not).include("RuleB")
@@ -190,8 +189,8 @@ class AgentRunSemanticsSpec extends AnyFlatSpec with Matchers:
     val (_, c)     = collect(Agent.builder("assistant", client).withMiddleware(middleware), "hello")
     val events     = c.durable.map(_.record.event)
 
-    events.head should matchPattern { case RunEvent.RunStarted(_, _) => }
-    events.last should matchPattern { case RunEvent.RunFailed(message) if message.contains("RuleA") => }
+    events.head should matchPattern { case RunEvent.RunStarted(_) => }
+    events.last should matchPattern { case RunEvent.RunFailed(details) if details.message.contains("RuleA") => }
     events should not contain RunEvent.RunCompleted
     blockIndex(events) should ((be > 0).and(be < events.size - 1))
     modelCallIndex(events) shouldBe -1 // the model was never called
@@ -209,7 +208,7 @@ class AgentRunSemanticsSpec extends AnyFlatSpec with Matchers:
     val events = c.durable.map(_.record.event)
 
     events should not contain RunEvent.RunCompleted
-    events.last should matchPattern { case RunEvent.RunFailed(message) if message.contains("RuleA") => }
+    events.last should matchPattern { case RunEvent.RunFailed(details) if details.message.contains("RuleA") => }
     modelCallIndex(events) should be >= 0
     blockIndex(events) should be > modelCallIndex(events)
     blockIndex(events) should be < events.size - 1
@@ -252,9 +251,9 @@ class AgentRunSemanticsSpec extends AnyFlatSpec with Matchers:
     val events      = c.durable.map(_.record.event)
 
     result.isLeft shouldBe true
-    events.head should matchPattern { case RunEvent.RunStarted(_, _) => }
+    events.head should matchPattern { case RunEvent.RunStarted(_) => }
     events should contain(RunEvent.TaskFailed("Node 'assistant/model' (task 1.0) failed: provider down"))
-    events.last should matchPattern { case RunEvent.RunFailed(message) if message.contains("provider down") => }
+    events.last should matchPattern { case RunEvent.RunFailed(details) if details.message.contains("provider down") => }
   }
 
   // ---- finding 7: events after a handoff

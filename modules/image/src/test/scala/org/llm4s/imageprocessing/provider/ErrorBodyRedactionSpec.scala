@@ -1,5 +1,6 @@
 package org.llm4s.imageprocessing.provider
 
+import org.llm4s.security.Secret
 import ch.qos.logback.classic.{ Logger => LogbackLogger }
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
@@ -29,6 +30,7 @@ import scala.util.{ Success, Try }
  * An error body that echoes the request's credentials back must not reach the caller's error or the log in the clear
  * (#1674): every image client redacts the body before it truncates it.
  */
+@scala.annotation.nowarn("cat=deprecation") // the bespoke vision clients are deprecated (#3155)
 class ErrorBodyRedactionSpec extends AnyFlatSpec with Matchers {
 
   private val BearerToken = "ya29.bearer-secret-token-value"
@@ -86,13 +88,22 @@ class ErrorBodyRedactionSpec extends AnyFlatSpec with Matchers {
   }
 
   private def openAI(baseUrl: String) =
-    new OpenAIVisionClient(OpenAIVisionConfig(apiKey = "x", baseUrl = baseUrl, requestTimeout = 10.seconds))
+    new OpenAIVisionClient(
+      OpenAIVisionConfig(model = "gpt-4o", apiKey = Secret("x"), baseUrl = baseUrl, requestTimeout = 10.seconds)
+    )
 
   private def anthropic(baseUrl: String) =
-    new AnthropicVisionClient(AnthropicVisionConfig(apiKey = "x", baseUrl = baseUrl, requestTimeout = 10.seconds))
+    new AnthropicVisionClient(
+      AnthropicVisionConfig(
+        model = "claude-sonnet-4-5",
+        apiKey = Secret("x"),
+        baseUrl = baseUrl,
+        requestTimeout = 10.seconds
+      )
+    )
 
   private def gemini(baseUrl: String) =
-    new GeminiVisionClient(GeminiVisionConfig(apiKey = "x", baseUrl = baseUrl, requestTimeoutSeconds = 10))
+    new GeminiVisionClient(GeminiVisionConfig(apiKey = Secret("x"), baseUrl = baseUrl, requestTimeout = 10.seconds))
 
   private val visionClients: Seq[(String, String => ImageProcessingClient)] =
     Seq("openai" -> openAI, "anthropic" -> anthropic, "gemini" -> gemini)
@@ -153,7 +164,7 @@ class ErrorBodyRedactionSpec extends AnyFlatSpec with Matchers {
     val http = new Answering(500, EchoedText)
     Seq(
       "stable-diffusion" -> new StableDiffusionClient(StableDiffusionConfig(baseUrl = "http://localhost:1"), http),
-      "huggingface"      -> new HuggingFaceClient(HuggingFaceConfig(apiKey = "k"), http)
+      "huggingface"      -> new HuggingFaceClient(HuggingFaceConfig(apiKey = Secret("k")), http)
     ).foreach { case (name, client) =>
       withClue(s"$name: ") {
         val error = client.generateImage("a cat").left.getOrElse(fail("expected a failure")).message
@@ -168,7 +179,7 @@ class ErrorBodyRedactionSpec extends AnyFlatSpec with Matchers {
       status <- Seq(400, 500)
       body   <- Seq(EchoedText, EchoedJsonError)
     } withClue(s"$status, ${body.take(20)}: ") {
-      val client = new OpenAIImageClient(OpenAIConfig(apiKey = "k"), new Answering(status, body))
+      val client = new OpenAIImageClient(OpenAIConfig(apiKey = Secret("k")), new Answering(status, body))
       val error  = client.generateImage("a cat").left.getOrElse(fail("expected a failure")).message
       error should include("[REDACTED]")
       assertNoSecret(error)

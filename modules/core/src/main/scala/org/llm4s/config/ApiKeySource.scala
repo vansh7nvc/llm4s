@@ -15,9 +15,9 @@ import org.llm4s.annotation.Stable
 enum ApiKeySource:
 
   /**
-   * The section sets its own `apiKey`.
+   * The section sets its own `apiKey`, or an `apiKeyFile` holding it.
    *
-   * @param path where, e.g. `llm4s.providers.openai-main.apiKey`
+   * @param path where, e.g. `llm4s.providers.openai-main.apiKey` or `llm4s.providers.openai-main.apiKeyFile`
    */
   case Section(path: String)
 
@@ -28,6 +28,16 @@ enum ApiKeySource:
    * @param path the shared key's path, e.g. `llm4s.credentials.openai.apiKey`
    */
   case Credentials(path: String)
+
+  /**
+   * The section authenticates with workload identity - an `auth` block, or a keyless authentication
+   * its provider declares (`ProviderConfigSpec.keylessWhen`, such as Azure OpenAI's
+   * `authentication = "entra-id"`) - so it uses no API key, its own or shared.
+   *
+   * @param path the block's or the setting's path, e.g. `llm4s.providers.databricks-main.auth` or
+   *             `llm4s.providers.azure-prod.authentication`
+   */
+  case WorkloadIdentity(path: String)
 
   /** The config path the key is, or would be, read from. */
   def path: String

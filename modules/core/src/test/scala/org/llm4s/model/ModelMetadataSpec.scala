@@ -1,9 +1,13 @@
 package org.llm4s.model
 
+import org.llm4s.error.ValidationError
+import org.llm4s.types.ProviderModelTypes.ProviderId
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.scalatest.EitherValues
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-class ModelMetadataSpec extends AnyFlatSpec with Matchers {
+class ModelMetadataSpec extends AnyFlatSpec with Matchers with EitherValues {
 
   "ModelMetadata" should "parse from JSON correctly" in {
     val json = ujson.Obj(
@@ -17,18 +21,18 @@ class ModelMetadataSpec extends AnyFlatSpec with Matchers {
       "supports_vision"           -> true
     )
 
-    val result = ModelMetadata.fromJson("gpt-4o", json)
+    val result = ModelMetadata.fromJson(ModelName("gpt-4o"), json)
 
     result.isRight shouldBe true
     val metadata = result.getOrElse(fail("Failed to parse metadata"))
 
-    metadata.modelId shouldBe "gpt-4o"
-    metadata.provider shouldBe "openai"
+    metadata.modelId shouldBe ModelName("gpt-4o")
+    metadata.provider shouldBe ProviderId("openai")
     metadata.mode shouldBe ModelMode.Chat
     metadata.maxInputTokens shouldBe Some(128000)
     metadata.maxOutputTokens shouldBe Some(16384)
-    metadata.inputCostPerToken shouldBe Some(2.5e-6)
-    metadata.outputCostPerToken shouldBe Some(1e-5)
+    metadata.pricing.inputCostPerToken shouldBe Some(2.5e-6)
+    metadata.pricing.outputCostPerToken shouldBe Some(1e-5)
   }
 
   it should "handle missing optional fields" in {
@@ -37,26 +41,24 @@ class ModelMetadataSpec extends AnyFlatSpec with Matchers {
       "mode"             -> "chat"
     )
 
-    val result = ModelMetadata.fromJson("custom-model", json)
+    val result = ModelMetadata.fromJson(ModelName("custom-model"), json)
 
     result.isRight shouldBe true
     val metadata = result.getOrElse(fail("Failed to parse metadata"))
 
-    metadata.modelId shouldBe "custom-model"
-    metadata.provider shouldBe "custom"
+    metadata.modelId shouldBe ModelName("custom-model")
+    metadata.provider shouldBe ProviderId("custom")
     metadata.maxInputTokens shouldBe None
     metadata.maxOutputTokens shouldBe None
   }
 
   it should "correctly identify context window" in {
     val metadata = ModelMetadata(
-      modelId = "test-model",
-      provider = "test",
+      modelId = ModelName("test-model"),
+      provider = ProviderId("test"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(100000),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = None,
-      outputCostPerToken = None,
       capabilities = ModelCapabilities(),
       pricing = ModelPricing(),
       deprecationDate = None
@@ -67,13 +69,11 @@ class ModelMetadataSpec extends AnyFlatSpec with Matchers {
 
   it should "fall back to maxOutputTokens for context window" in {
     val metadata = ModelMetadata(
-      modelId = "test-model",
-      provider = "test",
+      modelId = ModelName("test-model"),
+      provider = ProviderId("test"),
       mode = ModelMode.Chat,
       maxInputTokens = None,
       maxOutputTokens = Some(4096),
-      inputCostPerToken = None,
-      outputCostPerToken = None,
       capabilities = ModelCapabilities(),
       pricing = ModelPricing(),
       deprecationDate = None
@@ -90,13 +90,11 @@ class ModelMetadataSpec extends AnyFlatSpec with Matchers {
     )
 
     val metadata = ModelMetadata(
-      modelId = "test-model",
-      provider = "test",
+      modelId = ModelName("test-model"),
+      provider = ProviderId("test"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(100000),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = None,
-      outputCostPerToken = None,
       capabilities = capabilities,
       pricing = ModelPricing(),
       deprecationDate = None
@@ -111,30 +109,26 @@ class ModelMetadataSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "detect deprecated models" in {
-    val pastDate   = java.time.LocalDate.now().minusDays(1).toString
-    val futureDate = java.time.LocalDate.now().plusDays(1).toString
+    val pastDate   = java.time.LocalDate.now().minusDays(1)
+    val futureDate = java.time.LocalDate.now().plusDays(1)
 
     val deprecatedModel = ModelMetadata(
-      modelId = "deprecated-model",
-      provider = "test",
+      modelId = ModelName("deprecated-model"),
+      provider = ProviderId("test"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = None,
-      outputCostPerToken = None,
       capabilities = ModelCapabilities(),
       pricing = ModelPricing(),
       deprecationDate = Some(pastDate)
     )
 
     val currentModel = ModelMetadata(
-      modelId = "current-model",
-      provider = "test",
+      modelId = ModelName("current-model"),
+      provider = ProviderId("test"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(4096),
       maxOutputTokens = Some(4096),
-      inputCostPerToken = None,
-      outputCostPerToken = None,
       capabilities = ModelCapabilities(),
       pricing = ModelPricing(),
       deprecationDate = Some(futureDate)
@@ -146,13 +140,11 @@ class ModelMetadataSpec extends AnyFlatSpec with Matchers {
 
   it should "generate a readable description" in {
     val metadata = ModelMetadata(
-      modelId = "gpt-4o",
-      provider = "openai",
+      modelId = ModelName("gpt-4o"),
+      provider = ProviderId("openai"),
       mode = ModelMode.Chat,
       maxInputTokens = Some(128000),
       maxOutputTokens = Some(16384),
-      inputCostPerToken = Some(2.5e-6),
-      outputCostPerToken = Some(1e-5),
       capabilities = ModelCapabilities(
         supportsFunctionCalling = Some(true),
         supportsVision = Some(true)
@@ -189,5 +181,99 @@ class ModelMetadataSpec extends AnyFlatSpec with Matchers {
     val pricing = ModelPricing()
 
     pricing.estimateCost(1000, 500) shouldBe None
+  }
+
+  "ModelMode.fromString" should "read responses" in {
+    ModelMode.fromString("responses") shouldBe ModelMode.Responses
+    ModelMode.fromString("RESPONSES") shouldBe ModelMode.Responses
+    ModelMode.Responses.name shouldBe "responses"
+    upickle.default.read[ModelMode](upickle.default.write[ModelMode](ModelMode.Responses)) shouldBe ModelMode.Responses
+  }
+
+  private def fromJson(json: String): ModelMetadata =
+    ModelMetadata.fromJson(ModelName("m"), ujson.read(json)).fold(e => fail(e.message), identity)
+
+  "ModelMetadata.fromJson" should "read supported_endpoints, and none when the entry lists none" in {
+    fromJson(
+      """{"litellm_provider":"openai","mode":"chat","supported_endpoints":["/v1/chat/completions","/v1/responses"]}"""
+    ).supportedEndpoints shouldBe Seq("/v1/chat/completions", "/v1/responses")
+    fromJson("""{"litellm_provider":"openai","mode":"chat"}""").supportedEndpoints shouldBe Seq.empty
+    fromJson("""{"litellm_provider":"openai","supported_endpoints":null}""").supportedEndpoints shouldBe Seq.empty
+    fromJson(
+      """{"litellm_provider":"openai","supported_endpoints":"/v1/responses"}"""
+    ).supportedEndpoints shouldBe Seq.empty
+  }
+
+  it should "read a responses-only entry" in {
+    val meta = fromJson(
+      """{"litellm_provider":"openai","mode":"responses","supported_endpoints":["/v1/responses"]}"""
+    )
+    meta.mode shouldBe ModelMode.Responses
+    meta.supportedEndpoints shouldBe Seq("/v1/responses")
+  }
+
+  it should "reject an entry whose list-shaped capability has the wrong shape" in {
+    val malformed = Seq(
+      """"disallowed_params":"temperature"""",
+      """"disallowed_params":["temperature",1]""",
+      """"supported_regions":["us",3]""",
+      """"temperature_constraint":[1.0]""",
+      """"temperature_constraint":[0.0,1.0,5.0]""",
+      """"temperature_constraint":["0","1"]""",
+      """"temperature_constraint":"0-1""""
+    )
+    malformed.foreach { field =>
+      withClue(field) {
+        ModelMetadata
+          .fromJson(ModelName("m"), ujson.read(s"""{"litellm_provider":"openai",$field}"""))
+          .left
+          .value shouldBe a[ValidationError]
+      }
+    }
+  }
+
+  it should "still read well-formed list-shaped capabilities" in {
+    val caps = fromJson(
+      """{"litellm_provider":"openai","disallowed_params":["temperature"],"supported_regions":["us"],"temperature_constraint":[0.0,1.0]}"""
+    ).capabilities
+    caps.disallowedParams shouldBe Some(Set("temperature"))
+    caps.supportedRegions shouldBe Some(List("us"))
+    caps.temperatureConstraint shouldBe Some((0.0, 1.0))
+  }
+
+  "The bundled registry" should "mark the responses-only OpenAI models and know which endpoints serve the current ones" in {
+    val service = ModelRegistryTestSupport.defaultServiceResult().fold(e => fail(e.message), identity)
+    def lookup(id: String): ModelMetadata = service.lookup(ModelName(id)).fold(e => fail(e.message), identity)
+    lookup("o1-pro").mode shouldBe ModelMode.Responses
+    lookup("gpt-6.1-terra").mode shouldBe ModelMode.Chat
+    lookup("gpt-6.1-terra").supportedEndpoints should contain("/v1/responses")
+    lookup("gpt-audio-1.5").supportedEndpoints should not contain "/v1/responses"
+  }
+
+  "ModelMetadata's stored form" should "read an entry written before supportedEndpoints existed" in {
+    // as 1.0.0's writer produced it
+    val literal = """{"modelId":"gpt-4o","provider":"openai","maxInputTokens":128000,"maxOutputTokens":16384}"""
+    val read    = upickle.default.read[ModelMetadata](literal)
+    read.supportedEndpoints shouldBe Seq.empty
+    read.maxInputTokens shouldBe Some(128000)
+  }
+
+  it should "still be built by the 8-argument apply" in {
+    ModelMetadata(
+      ModelName("m"),
+      ProviderId("openai"),
+      ModelMode.Chat,
+      None,
+      None,
+      ModelCapabilities(),
+      ModelPricing(),
+      None
+    ).supportedEndpoints shouldBe Seq.empty
+  }
+
+  it should "set supportedEndpoints" in {
+    ModelMetadata(ModelName("m"), ProviderId("openai"))
+      .withSupportedEndpoints(Seq("/v1/responses"))
+      .supportedEndpoints shouldBe Seq("/v1/responses")
   }
 }

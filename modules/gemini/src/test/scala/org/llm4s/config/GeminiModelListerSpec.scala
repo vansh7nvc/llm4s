@@ -1,6 +1,6 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.*
+import org.llm4s.types.ProviderModelTypes.*
 import org.llm4s.http.{ HttpResponse, Llm4sHttpClient, MockHttpClient }
 import org.llm4s.llmconnect.spi.ProviderRegistry
 import org.llm4s.types.ProviderModelTypes.ModelName
@@ -87,6 +87,26 @@ class GeminiModelListerSpec extends AnyFunSuite with Matchers:
     mockHttp.lastUrl shouldBe Some("https://gemini-proxy.example/v1beta/models")
   }
 
+  test("Gemini lister normalises a configured baseUrl as the chat client does (#4087)") {
+    List(
+      "https://generativelanguage.googleapis.com/v1beta/" -> "https://generativelanguage.googleapis.com/v1beta/models",
+      "https://generativelanguage.googleapis.com"         -> "https://generativelanguage.googleapis.com/v1beta/models",
+      "https://generativelanguage.googleapis.com/"        -> "https://generativelanguage.googleapis.com/v1beta/models",
+      "https://gemini-proxy.example/v1beta/"              -> "https://gemini-proxy.example/v1beta/models"
+    ).foreach { case (baseUrl, expected) =>
+      val config = namedConfig(
+        ProviderId("gemini"),
+        "gemini-2.0-flash",
+        baseUrl = Some(baseUrl),
+        apiKey = Some("google-key")
+      )
+      val mockHttp = MockHttpClient(HttpResponse(200, """{ "models": [] }""", Map.empty))
+
+      GeminiModelLister.listModels(config, mockHttp) shouldBe Right(Nil)
+      mockHttp.lastUrl shouldBe Some(expected)
+    }
+  }
+
   test("Gemini lister skips entries without a name and rejects a payload without models") {
     val config = namedConfig(ProviderId("gemini"), "gemini-2.0-flash", apiKey = Some("google-key"))
 
@@ -113,7 +133,22 @@ class GeminiModelListerSpec extends AnyFunSuite with Matchers:
   }
 
   test("the registered Gemini provider exposes its model lister") {
-    ProviderRegistry.default.get(ProviderId("gemini")) match
+    ProviderRegistry.default.resolve(ProviderId("gemini")) match
       case Right(descriptor) => descriptor.modelLister shouldBe Some(GeminiModelLister)
       case Left(err)         => fail(s"Expected the Gemini provider to be registered, got error: ${err.message}")
+  }
+
+  test("Gemini lister keeps a failed listing's request id and Retry-After on its ServiceError (#2266)") {
+    val config = namedConfig(ProviderId("gemini"), "gemini-2.0-flash", apiKey = Some("google-key"))
+    val response = HttpResponse(
+      503,
+      """{"error":"overloaded"}""",
+      Map("x-request-id" -> Seq("req-2266"), "retry-after" -> Seq("12"))
+    )
+    GeminiModelLister.listModels(config, MockHttpClient(response)) match
+      case Left(err: org.llm4s.error.ServiceError) =>
+        err.status shouldBe 503
+        err.requestId shouldBe Some("req-2266")
+        err.retryAfter shouldBe Some(scala.concurrent.duration.DurationInt(12).seconds)
+      case other => fail(s"Expected a ServiceError, got $other")
   }

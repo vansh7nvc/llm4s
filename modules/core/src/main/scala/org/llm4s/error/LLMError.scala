@@ -2,23 +2,30 @@ package org.llm4s.error
 
 import org.llm4s.annotation.Stable
 
-import org.slf4j.MDC
+import scala.concurrent.duration.FiniteDuration
 
 /**
- * Enhanced comprehensive error hierarchy for LLM operations using ADTs.
+ * The base of every error llm4s returns in a `Left`.
  *
- * This replaces the simple org.llm4s.llmconnect.model.LLMError with a
- * much more comprehensive error system.
+ * Each of the library's errors is a final case class with a private constructor, built through its companion, and
+ * follows these conventions:
  *
- * Key improvements over legacy version:
- * - Structured context information
- * - Recovery guidance built-in - Trait-based recoverability
- * - Provider-agnostic design
- * - Rich error formatting
- * - Type-safe error handling
- * - Private case class constructors with smart constructors
+ *  - '''`apply`.''' An error that generates its message takes its structured fields, then the free text as
+ *    `details` or `reason`: `ServiceError(httpStatus, provider, details)`, `ProcessingError(operation, details)`,
+ *    `ValidationError(field, reason)`. An error with nothing to generate a message from takes `message` first:
+ *    `ConfigurationError(message)`, `NetworkError(message, cause, endpoint)`.
+ *  - '''Extractor.''' Every error has an explicit `unapply`: `message`, then its fields in constructor order. Its
+ *    arity is fixed, so a field added after the extractor was written is read by name, not bound by position:
+ *    `RateLimitError.origin`, `ContentFilteredError.usage`.
+ *  - '''Cause.''' An exception behind an error is `cause: Option[Throwable]`. [[UnknownError]] alone holds a
+ *    `Throwable`: it exists only to carry an exception nothing else classified.
+ *  - '''Retrying.''' [[isRetryable]] is the one answer to "is the same request worth sending again": `false`
+ *    unless the error says otherwise. There are no marker traits; an error of your own overrides the member.
+ *  - '''Transport facts.''' [[httpStatus]], [[retryAfter]] and [[requestId]] are what the server's response said,
+ *    on every error, `None` when the error is not an HTTP response or the response did not say.
+ *  - '''Context.''' `context` is derived from the error's fields. [[ExecutionError]] and [[TimeoutError]], raised
+ *    from many unrelated call sites, also take the caller's entries (`withContext`).
  */
-
 @Stable
 trait LLMError extends Product with Serializable {
 
@@ -31,49 +38,48 @@ trait LLMError extends Product with Serializable {
   /** Additional context information */
   def context: Map[String, String] = Map.empty
 
-  /** Error correlation IDs for debugging */
-  def correlationId: Option[String] = Option(MDC.get("correlationId"))
+  /**
+   * Whether sending the identical request again may succeed, with nobody in the loop: the library's one rule for
+   * retrying, which [[org.llm4s.reliability.RetryPolicy]], [[org.llm4s.reliability.ReliableClient]] and the agent
+   * graph's node retries all apply.
+   *
+   * It is `true` for a [[org.llm4s.error.RateLimitError RateLimitError]], a
+   * [[org.llm4s.error.TimeoutError TimeoutError]], a [[org.llm4s.error.NetworkError NetworkError]], an
+   * [[org.llm4s.error.ExecutionError ExecutionError]] and a [[org.llm4s.error.ServiceError ServiceError]] whose
+   * status is 408, 429 or 5xx, and `false` for everything else: a request the provider refused as wrong (any other
+   * 4xx, a [[org.llm4s.error.ValidationError ValidationError]], a
+   * [[org.llm4s.error.ContextLengthError ContextLengthError]], a
+   * [[org.llm4s.error.ModelNotFoundError ModelNotFoundError]]), a rejected credential, a cancellation, and the two
+   * errors that need something to happen first - an [[org.llm4s.error.OptimisticLockFailure OptimisticLockFailure]]
+   * (re-read the record) and a [[org.llm4s.error.CircuitOpenError CircuitOpenError]] (wait for the circuit).
+   *
+   * An error type of your own is not retried unless it overrides this member.
+   */
+  def isRetryable: Boolean = false
+
+  /** The HTTP status of the response this error was mapped from; `None` when it is not a response's error. */
+  def httpStatus: Option[Int] = None
+
+  /**
+   * The delay the server asked for before the request is sent again (an HTTP `Retry-After` header), and only
+   * that: `None` when the server gave none. A delay the library chooses when the server is silent is the retry
+   * policy's, never reported here, so "the server said" and "we guessed" stay distinguishable.
+   */
+  def retryAfter: Option[FiniteDuration] = None
+
+  /** The provider's id for the failed request, from the response's headers or body, for a support ticket. */
+  def requestId: Option[String] = None
 
   /** Formatted error message with context */
   def formatted: String = {
     val contextStr = context.toList.map { case (k, v) => s"$k=$v" }.mkString("[", ",", "]")
-    val corrStr    = correlationId.map(id => s" [correlationId=$id]").getOrElse("")
     val codeStr    = code.map(c => s" [$c]").getOrElse("")
 
-    s"${getClass.getSimpleName}: $message$codeStr$contextStr$corrStr"
+    s"${getClass.getSimpleName}: $message$codeStr$contextStr"
   }
 }
 
 object LLMError {
-
-  /**
-   * Whether the error may succeed if tried again, perhaps after the caller does something first: `true` for a
-   * [[RecoverableError]], `false` for anything else.
-   *
-   * It is total. An error that carries neither marker - a library error whose recoverability depends on more than
-   * its type, such as `EmbeddingError`, or a custom `LLMError` that does not say - is not recoverable, as
-   * [[org.llm4s.reliability.RetryPolicy.isRetryable]] and [[ErrorRecovery]] already treat it: nothing says it can
-   * succeed on a retry. Mix in [[RecoverableError]] or [[NonRecoverableError]] to say which an error is.
-   *
-   * This is wider than what the library retries by itself. [[org.llm4s.reliability.RetryPolicy.isRetryable]] is the
-   * rule for automatic retry of the identical request; it is derived from this check and excludes a client-error
-   * response and an [[OptimisticLockFailure]], which need the caller first.
-   *
-   * @param error LLMError
-   * @return whether the error is recoverable
-   */
-  def isRecoverable(error: LLMError): Boolean = error match {
-    case _: RecoverableError => true
-    case _                   => false
-  }
-
-  /** The errors that are [[isRecoverable]]. */
-  def recoverableErrors(errors: List[LLMError]): List[LLMError] =
-    errors.filter(isRecoverable)
-
-  /** The errors that are not [[isRecoverable]]: every [[NonRecoverableError]], and every error with no marker. */
-  def nonRecoverableErrors(errors: List[LLMError]): List[LLMError] =
-    errors.filterNot(isRecoverable)
 
   /**
    * The text that names a cause in an error's message or `context`: the exception's message, or its class
@@ -83,26 +89,4 @@ object LLMError {
    */
   private[llm4s] def describeCause(cause: Throwable): String =
     Option(cause.getMessage).filter(_.nonEmpty).getOrElse(cause.getClass.getName)
-
-  /**
-   * Cats integration
-   */
-
-  /** Static show method - always works */
-  def show(error: LLMError): String = error.formatted
-
-  // Smart constructors for backward compatibility
-  def processingFailed(operation: String, message: String, cause: Option[Throwable] = None): ProcessingError =
-    ProcessingError(operation, message, cause)
-
-  def invalidImageInput(field: String, value: String, reason: String): InvalidInputError =
-    InvalidInputError(field, value, reason)
-
-  def apiCallFailed(
-    provider: String,
-    message: String,
-    statusCode: Option[Int] = None,
-    responseBody: Option[String] = None
-  ): APIError =
-    APIError(provider, message, statusCode, responseBody)
 }

@@ -1,11 +1,17 @@
 package org.llm4s.llmconnect.provider
 
 import org.llm4s.annotation.Stable
-import org.llm4s.config.ProvidersConfigModel.NamedProviderConfig
+import org.llm4s.config.NamedProviderConfig
 import org.llm4s.config.{ GeminiConfigKeys, GeminiModelLister, ProviderModelLister }
 import org.llm4s.llmconnect.config.{ ContextWindowResolver, GeminiConfig, ProviderConfig }
-import org.llm4s.llmconnect.spi.{ ProviderConfigSpec, ProviderDescriptor }
-import org.llm4s.llmconnect.{ LLMClient, LlmClientOptions }
+import org.llm4s.llmconnect.spi.{
+  ProviderBuildContext,
+  ProviderConfigContext,
+  ProviderConfigSpec,
+  ProviderDescriptor,
+  ProviderFeatures
+}
+import org.llm4s.llmconnect.LLMClient
 import org.llm4s.model.ModelRegistryService
 import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
@@ -13,6 +19,10 @@ import org.llm4s.types.Result
 /** Registration for the Google Gemini API. */
 @Stable
 object GeminiProvider extends ProviderDescriptor:
+
+  /** Sends its requests through `LlmClientOptions.httpClient` when one is supplied (#2341). */
+  override def features: ProviderFeatures = ProviderFeatures.default.withCustomHttpClient(true)
+
   val id: ProviderId = ProviderId("gemini")
 
   /** `provider = "google"` has always been accepted for Gemini. */
@@ -23,25 +33,26 @@ object GeminiProvider extends ProviderDescriptor:
    * which is this provider under an alias - bound to `GOOGLE_API_KEY`, else `GEMINI_API_KEY`.
    */
   val configSpec: ProviderConfigSpec =
-    ProviderConfigSpec.apiKeyAndDefaultBaseUrl(
-      GeminiConfig.DEFAULT_BASE_URL,
-      Seq(GeminiConfigKeys.GOOGLE_API_KEY, GeminiConfigKeys.GEMINI_API_KEY)
-    )
+    ProviderConfigSpec
+      .apiKeyAndDefaultBaseUrl(
+        GeminiConfig.DEFAULT_BASE_URL,
+        Seq(GeminiConfigKeys.GOOGLE_API_KEY, GeminiConfigKeys.GEMINI_API_KEY)
+      )
+      .withExtras(Seq(GeminiGrounding.GoogleSearchConfigKey))
 
   override val modelLister: Option[ProviderModelLister] = Some(GeminiModelLister)
 
-  def buildConfig(providerName: String, section: NamedProviderConfig)(using
-    ContextWindowResolver
-  ): Result[ProviderConfig] =
+  def buildConfig(section: NamedProviderConfig, context: ProviderConfigContext): Result[ProviderConfig] =
+    given ContextWindowResolver = context.contextWindows
     for
-      apiKey  <- ProviderDescriptor.requireApiKey(providerName, section)
-      baseUrl <- ProviderDescriptor.resolveBaseUrl(providerName, section, configSpec)
-      config  <- GeminiConfig.fromValues(section.model.asString, apiKey, baseUrl)
-    yield config
+      apiKey  <- ProviderDescriptor.requireApiKey(context.providerName, section)
+      baseUrl <- ProviderDescriptor.resolveBaseUrl(context.providerName, section, configSpec)
+      search  <- GeminiGrounding.googleSearch(context.providerName, section)
+      config  <- GeminiConfig.fromValues(section.model, apiKey, baseUrl)
+    yield config.withGoogleSearch(search)
 
-  def buildClient(config: ProviderConfig, options: LlmClientOptions)(using
-    ModelRegistryService
-  ): Result[LLMClient] =
+  def build(config: ProviderConfig, context: ProviderBuildContext): Result[LLMClient] =
+    given ModelRegistryService = context.modelRegistry
     ProviderDescriptor
       .expectConfig[GeminiConfig](id, config)
-      .flatMap(GeminiClient(_, options.metrics, options.exchangeLogging))
+      .flatMap(GeminiClient(_, context.options))

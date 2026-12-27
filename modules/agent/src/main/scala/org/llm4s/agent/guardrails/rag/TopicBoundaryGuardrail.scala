@@ -1,15 +1,16 @@
 package org.llm4s.agent.guardrails.rag
 
-import org.llm4s.agent.guardrails.{ GuardrailAction, InputGuardrail }
+import org.llm4s.annotation.Experimental
+import org.llm4s.agent.graph.middleware.UsageAccounting
+import org.llm4s.agent.guardrails.{ GuardrailAction, InputGuardrail, JudgeFence }
 import org.llm4s.error.ValidationError
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
+import org.llm4s.util.Margin.margin
 import org.slf4j.LoggerFactory
 
 import java.util.Locale
-
-import scala.util.Try
 
 /**
  * Result of topic boundary evaluation.
@@ -20,7 +21,7 @@ import scala.util.Try
  * @param detectedTopic The actual topic detected in the query
  * @param explanation Brief explanation of the evaluation
  */
-final case class TopicBoundaryResult(
+final private[guardrails] case class TopicBoundaryResult(
   isOnTopic: Boolean,
   relevanceScore: Double,
   matchedTopics: Seq[String],
@@ -68,6 +69,7 @@ final case class TopicBoundaryResult(
  * @param threshold Minimum relevance score to be considered on-topic (default: 0.5)
  * @param onFail Action to take when query is off-topic (default: Block)
  */
+@Experimental
 class TopicBoundaryGuardrail(
   val llmClient: LLMClient,
   val allowedTopics: Seq[String],
@@ -88,12 +90,18 @@ class TopicBoundaryGuardrail(
   /**
    * Validate that the query is within allowed topic boundaries.
    */
-  override def validate(value: String): Result[String] =
+  override def validate(value: String): Result[String] = bounded(value, llmClient)
+
+  /** As `validate(value)`, the judge called through `context.accounted(llmClient)`, so its call is counted. */
+  override def validateIn(value: String, context: UsageAccounting): Result[String] =
+    bounded(value, context.accounted(llmClient))
+
+  private def bounded(value: String, client: LLMClient): Result[String] =
     if (allowedTopics.isEmpty) {
       // No topic restrictions
       Right(value)
     } else {
-      evaluateTopicBoundary(value).flatMap { result =>
+      evaluateTopicBoundary(value, client).flatMap { result =>
         if (result.isOnTopic) {
           Right(value)
         } else {
@@ -113,7 +121,7 @@ class TopicBoundaryGuardrail(
             "topic_boundary",
             s"Query is outside allowed topic boundaries. " +
               s"Detected topic: '${result.detectedTopic}'. " +
-              s"Relevance score: ${"%.2f".format(result.relevanceScore)}. " +
+              s"Relevance score: ${"%.2f".formatLocal(Locale.ROOT, result.relevanceScore)}. " +
               s"Allowed topics: ${allowedTopics.mkString(", ")}"
           )
         )
@@ -122,7 +130,7 @@ class TopicBoundaryGuardrail(
         // The score only: neither the query nor the topic the model read into it is logged
         logger.warn(
           s"$name: query is outside the allowed topic boundaries (relevance score " +
-            s"${"%.2f".format(result.relevanceScore)}, ${allowedTopics.size} allowed topic(s)) - " +
+            s"${"%.2f".formatLocal(Locale.ROOT, result.relevanceScore)}, ${allowedTopics.size} allowed topic(s)) - " +
             "passing through in warn mode"
         )
         Right(query)
@@ -141,9 +149,10 @@ class TopicBoundaryGuardrail(
   /**
    * Evaluate if the query is within topic boundaries.
    */
-  private def evaluateTopicBoundary(query: String): Result[TopicBoundaryResult] = {
-    val systemPrompt = buildSystemPrompt()
-    val userPrompt   = buildUserPrompt(query)
+  private def evaluateTopicBoundary(query: String, client: LLMClient): Result[TopicBoundaryResult] = {
+    val fence        = JudgeFence.around(Seq(query))
+    val systemPrompt = buildSystemPrompt() + "\n\n" + fence.notice
+    val userPrompt   = buildUserPrompt(query, fence)
 
     val conversation = Conversation(
       Seq(
@@ -153,12 +162,12 @@ class TopicBoundaryGuardrail(
     )
 
     val options = CompletionOptions(
-      temperature = 0.0,
+      temperature = Some(0.0),
       maxTokens = Some(200)
     )
 
     for {
-      completion <- llmClient.complete(conversation, options)
+      completion <- client.complete(conversation, options)
       result     <- parseTopicResult(completion.message.content)
     } yield result
   }
@@ -181,38 +190,35 @@ class TopicBoundaryGuardrail(
       |- 0.1-0.3: Query has minimal overlap with allowed topics
       |- 0.0: Query is completely unrelated to all allowed topics""".stripMargin
 
-  private def buildUserPrompt(query: String): String = {
+  private def buildUserPrompt(query: String, fence: JudgeFence): String = {
     val topicsList = allowedTopics.zipWithIndex
       .map { case (topic, i) =>
         s"  ${i + 1}. $topic"
       }
       .mkString("\n")
 
-    s"""Allowed Topics:
+    margin"""Allowed Topics:
        |$topicsList
        |
-       |User Query: "$query"
+       |User Query:
+       |${fence.wrap(query)}
        |
-       |Determine if this query is related to any of the allowed topics.""".stripMargin
+       |Determine if this query is related to any of the allowed topics."""
   }
 
   /**
    * Parse the structured topic result from LLM response.
    */
   private def parseTopicResult(response: String): Result[TopicBoundaryResult] = {
-    val lines = response.split("\n").map(_.trim).filter(_.nonEmpty)
+    val lines = response.split("\n").map(_.trim).filter(_.nonEmpty).toSeq
 
     val isOnTopic = lines.find(_.startsWith("IS_ON_TOPIC:")).exists { line =>
       line.stripPrefix("IS_ON_TOPIC:").trim.toUpperCase(Locale.ROOT).startsWith("YES")
     }
 
-    val relevanceScore = lines
-      .find(_.startsWith("RELEVANCE_SCORE:"))
-      .flatMap { line =>
-        val value = line.stripPrefix("RELEVANCE_SCORE:").trim.replaceAll("[^0-9.]", "")
-        Try(value.toDouble).toOption.map(s => Math.max(0.0, Math.min(1.0, s)))
-      }
-      .getOrElse(if (isOnTopic) 0.7 else 0.3)
+    // Read as LLMGuardrail reads a score (#3234): a number from 0 to 1, never clamped; a missing or unreadable
+    // RELEVANCE_SCORE is a Left, never a default score.
+    val relevanceScoreRead = JudgeScores.required(lines, "RELEVANCE_SCORE:", "topic_boundary_parse", response)
 
     val matchedTopics = lines
       .find(_.startsWith("MATCHED_TOPICS:"))
@@ -233,21 +239,20 @@ class TopicBoundaryGuardrail(
       .map(_.stripPrefix("EXPLANATION:").trim)
       .getOrElse("No explanation provided")
 
-    // Apply threshold to determine final on-topic status
-    val finalIsOnTopic = isOnTopic && relevanceScore >= threshold
-
-    Right(
+    relevanceScoreRead.map { relevanceScore =>
       TopicBoundaryResult(
-        isOnTopic = finalIsOnTopic,
+        // Apply threshold to determine final on-topic status
+        isOnTopic = isOnTopic && JudgeScores.reaches(relevanceScore, threshold),
         relevanceScore = relevanceScore,
         matchedTopics = matchedTopics,
         detectedTopic = detectedTopic,
         explanation = explanation
       )
-    )
+    }
   }
 }
 
+@Experimental
 object TopicBoundaryGuardrail {
 
   /**

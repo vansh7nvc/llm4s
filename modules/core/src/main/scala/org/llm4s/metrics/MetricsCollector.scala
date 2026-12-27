@@ -1,16 +1,25 @@
 package org.llm4s.metrics
 
-import org.llm4s.annotation.Stable
+import org.llm4s.annotation.{ Experimental, Stable }
 
 import scala.concurrent.duration.FiniteDuration
 
 /**
  * Minimal algebra for collecting metrics about LLM operations.
  *
- * The core metrics model tracks request latency, request outcome, token usage,
- * estimated cost, retry attempts, circuit-breaker transitions, generic errors,
- * and image generation usage. Concrete implementations decide where these
+ * The core metrics model tracks request latency, request outcome, token usage
+ * and estimated cost. Everything else is a [[Metric]] its
+ * owner declares and records through the generic [[increment]], [[observe]] and
+ * [[set]]: `ReliableClient`'s retries, circuit-breaker transitions and errors
+ * (`org.llm4s.reliability.ReliabilityMetrics`), and the metrics of modules above
+ * core - image generation's are `ImageMetrics` in `llm4s-image` - so core names none
+ * of their concepts. A backend that implements the three
+ * generic methods exports them all. Concrete implementations decide where these
  * observations are stored or exported.
+ *
+ * `provider` is a metrics label, which is why it is a `String` and not a `ProviderId`: often a
+ * provider's id, but equally a caller's own name for a client, such as the `providerName` a
+ * `ReliableClient` is built with (`"openai-main"`, `"kafka-ticket-pipeline"`).
  *
  * Implementations should be safe: failures must not propagate to callers.
  * All methods should catch and log errors internally without throwing.
@@ -23,7 +32,7 @@ import scala.concurrent.duration.FiniteDuration
  *     val duration = FiniteDuration(System.nanoTime() - startNanos, NANOSECONDS)
  *     metrics.observeRequest(provider, model, Outcome.Success, duration)
  *     completion.usage.foreach { u =>
- *       metrics.addTokens(provider, model, u.promptTokens, u.completionTokens)
+ *       metrics.addTokens(provider, model, u.promptTokens, u.totalOutputTokens) // thinking included
  *     }
  *   case Left(error) =>
  *     val duration = FiniteDuration(System.nanoTime() - startNanos, NANOSECONDS)
@@ -91,99 +100,62 @@ trait MetricsCollector {
   ): Unit
 
   /**
-   * Record a retry attempt for reliability tracking.
+   * Add `amount` to counter `metric`, with `labelValues` for its label names, in order.
    *
-   * The first retry after the original request fails should use
-   * `attemptNumber = 1`.
-   *
-   * @param provider Provider name
-   * @param attemptNumber Which retry attempt (1 = first retry, 2 = second, etc.)
+   * The generic entry point for declared metrics (see [[Metric]]): `ReliableClient`'s retry, circuit-breaker and
+   * error counters and the agent runtime's run, claim, queue and child-task metrics come through here, so a backend
+   * exports them with no method of its own and no dependency on the module that declares them. A
+   * backend drops a recording whose number of values is not the metric's number of labels, or whose `amount` is
+   * negative or not finite, logging it, and records a null or blank value as `unknown` and values past
+   * [[MetricsCollector.MaxLabelValues]] distinct ones per label as `other`.
    */
-  def recordRetryAttempt(
-    provider: String,
-    attemptNumber: Int
-  ): Unit = () // Default no-op
+  @Experimental
+  def increment(metric: Metric.Counter, labelValues: Seq[String], amount: Double = 1.0): Unit = () // Default no-op
+
+  /** Record one `duration` in timer `metric`, with `labelValues` for its label names; see [[increment]]. */
+  @Experimental
+  def observe(metric: Metric.Timer, labelValues: Seq[String], duration: FiniteDuration): Unit = () // Default no-op
 
   /**
-   * Record circuit breaker state transition.
-   *
-   * Expected states are stable labels such as "open", "closed", and
-   * "half-open".
-   *
-   * @param provider Provider name
-   * @param newState New circuit breaker state ("open", "closed", "half-open")
+   * Set gauge `metric`, with `labelValues` for its label names, to `value`, its latest reading; see [[increment]]. A
+   * non-finite value is dropped.
    */
-  def recordCircuitBreakerTransition(
-    provider: String,
-    newState: String
-  ): Unit = () // Default no-op
-
-  /**
-   * Record a generic error for metrics (when full request tracking not applicable).
-   *
-   * Use this for failures that occur outside a complete request timing scope,
-   * such as configuration, validation, or setup failures.
-   *
-   * @param errorKind Type of error
-   * @param provider Provider name
-   */
-  def recordError(
-    errorKind: ErrorKind,
-    provider: String
-  ): Unit = () // Default no-op
-
-  /**
-   * Record an image generation operation.
-   *
-   * The `outcome` dimension has the same meaning as in [[observeRequest]].
-   * `imageCount` records the number of generated images only for successful
-   * operations.
-   *
-   * @param provider Provider name (e.g., "openai", "stability-ai")
-   * @param model Model name (e.g., "gpt-image-1", "dall-e-3")
-   * @param operation Operation type: "generate" or "edit"
-   * @param outcome Success or Error with stable error kind
-   * @param duration Request duration
-   * @param imageCount Number of images generated
-   */
-  def observeImageGeneration(
-    provider: String,
-    model: String,
-    operation: String,
-    outcome: Outcome,
-    duration: FiniteDuration,
-    imageCount: Int
-  ): Unit = () // Default no-op
-
-  /**
-   * Record estimated image generation cost in USD.
-   *
-   * @param provider Provider name
-   * @param model Model name
-   * @param costUsd Estimated cost in USD
-   * @param imageCount Number of images
-   */
-  def recordImageGenerationCost(
-    provider: String,
-    model: String,
-    costUsd: Double,
-    imageCount: Int
-  ): Unit = () // Default no-op
+  @Experimental
+  def set(metric: Metric.Gauge, labelValues: Seq[String], value: Double): Unit = () // Default no-op
 }
 
 object MetricsCollector {
 
   /**
+   * The most distinct values a backend records for one label of one [[Metric]]; further values are recorded as
+   * `other`, so a label fed an unbounded value by mistake cannot grow the registry without limit.
+   */
+  val MaxLabelValues: Int = 256
+
+  /**
+   * The count of failed operations: the series a backend adds a failed request to in [[MetricsCollector.observeRequest]]
+   * (`llm4s_errors_total` in Prometheus). It is declared so that a module above core can add its own failed
+   * operations to that same series through [[MetricsCollector.increment]], as `llm4s-image` does for a failed image
+   * generation. Labels: `provider`, `error_type` (an [[ErrorKind]] in snake case, as
+   * `org.llm4s.reliability.ReliabilityMetrics.errorTypeLabel` gives it).
+   *
+   * A backend that keeps this count in a meter of its own must record this metric into that meter, not register
+   * a second one under the name: `PrometheusMetrics` and `MicrometerMetrics` do.
+   */
+  @Experimental
+  val Errors: Metric.Counter = Metric.counter("llm4s.errors", "Total number of errors", "provider", "error_type")
+
+  /**
    * Combine multiple collectors into one that fans out every call to all of them.
    *
-   * Every method of the trait is forwarded, the image-generation ones included; a
+   * Every method of the trait is forwarded; a
    * collector that throws does not stop the others. A method added to the trait must
    * be forwarded here too - `MetricsCollectorComposeSpec` fails otherwise.
    *
    * Useful for running a `CostTracker` (in `llm4s-observability`) alongside `PrometheusMetrics` (in `llm4s-observability-prometheus`):
    * {{{
    * val combined = MetricsCollector.compose(prometheusMetrics, costTracker)
-   * val client = LLMConnect.getClient(config, combined)
+   * val client = LLMConnect.getClient(config, LlmClientOptions(metrics = combined))
    * }}}
    */
   def compose(collectors: MetricsCollector*): MetricsCollector = new MetricsCollector {
@@ -210,36 +182,14 @@ object MetricsCollector {
       costUsd: Double
     ): Unit = safeForEach(_.recordCost(provider, model, costUsd))
 
-    override def recordRetryAttempt(
-      provider: String,
-      attemptNumber: Int
-    ): Unit = safeForEach(_.recordRetryAttempt(provider, attemptNumber))
+    override def increment(metric: Metric.Counter, labelValues: Seq[String], amount: Double): Unit =
+      safeForEach(_.increment(metric, labelValues, amount))
 
-    override def recordCircuitBreakerTransition(
-      provider: String,
-      newState: String
-    ): Unit = safeForEach(_.recordCircuitBreakerTransition(provider, newState))
+    override def observe(metric: Metric.Timer, labelValues: Seq[String], duration: FiniteDuration): Unit =
+      safeForEach(_.observe(metric, labelValues, duration))
 
-    override def recordError(
-      errorKind: ErrorKind,
-      provider: String
-    ): Unit = safeForEach(_.recordError(errorKind, provider))
-
-    override def observeImageGeneration(
-      provider: String,
-      model: String,
-      operation: String,
-      outcome: Outcome,
-      duration: FiniteDuration,
-      imageCount: Int
-    ): Unit = safeForEach(_.observeImageGeneration(provider, model, operation, outcome, duration, imageCount))
-
-    override def recordImageGenerationCost(
-      provider: String,
-      model: String,
-      costUsd: Double,
-      imageCount: Int
-    ): Unit = safeForEach(_.recordImageGenerationCost(provider, model, costUsd, imageCount))
+    override def set(metric: Metric.Gauge, labelValues: Seq[String], value: Double): Unit =
+      safeForEach(_.set(metric, labelValues, value))
   }
 
   /**
@@ -338,16 +288,21 @@ object ErrorKind {
    */
   def fromLLMError(error: org.llm4s.error.LLMError): ErrorKind =
     error match {
-      case _: org.llm4s.error.RateLimitError      => RateLimit
-      case _: org.llm4s.error.TimeoutError        => Timeout
-      case _: org.llm4s.error.AuthenticationError => Authentication
-      case _: org.llm4s.error.NetworkError        => Network
-      case _: org.llm4s.error.ValidationError     => Validation
-      case _: org.llm4s.error.InvalidInputError   => Validation
-      case _: org.llm4s.error.ServiceError        => ServiceError
-      case _: org.llm4s.error.ExecutionError      => ExecutionError
-      case _: org.llm4s.error.ConfigurationError  => Validation
-      case _: org.llm4s.error.CancelledError      => Cancelled
-      case _                                      => Unknown
+      case _: org.llm4s.error.RateLimitError       => RateLimit
+      case _: org.llm4s.error.TimeoutError         => Timeout
+      case _: org.llm4s.error.AuthenticationError  => Authentication
+      case _: org.llm4s.error.NetworkError         => Network
+      case _: org.llm4s.error.ValidationError      => Validation
+      case _: org.llm4s.error.InvalidInputError    => Validation
+      case _: org.llm4s.error.ServiceError         => ServiceError
+      case _: org.llm4s.error.CircuitOpenError     => ServiceError
+      case _: org.llm4s.error.ExecutionError       => ExecutionError
+      case _: org.llm4s.error.ConfigurationError   => Validation
+      case _: org.llm4s.error.CancelledError       => Cancelled
+      case _: org.llm4s.error.ContentFilteredError => Validation
+      // the labels these had before they were types of their own: a refused request, and a 404 from the service
+      case _: org.llm4s.error.ContextLengthError => Validation
+      case _: org.llm4s.error.ModelNotFoundError => ServiceError
+      case _                                     => Unknown
     }
 }

@@ -1,9 +1,12 @@
 ---
 layout: page
 title: Cookbook
+description: "The LLM4S cookbook: complete Scala programs for classification, extraction, summarising, RAG, tool calling, streaming and agents, each runnable without a key."
+search_title: "LLM4S cookbook: Scala recipes for LLM apps"
 parent: Examples
 nav_order: 1
 has_children: true
+type: recipe
 ---
 
 # Cookbook
@@ -17,10 +20,18 @@ Every recipe is a small Scala program in
 [`modules/samples`](https://github.com/llm4s/llm4s/tree/main/modules/samples/src/main/scala/org/llm4s/samples/cookbook),
 and every one runs with **no API key**: by default a scripted client stands in for the model, so you can see the whole
 flow work in seconds. Add `--live` to run the same code against the provider your configuration names
-(`llm4s.providers.provider`, see [running the samples](../getting-started/configuration#running-the-samples)).
+(`llm4s.defaultProvider`, see [running the samples](../getting-started/configuration#running-the-samples)).
+
+To run the recipes with no local setup at all, open a GitHub Codespace from the
+[playground](../getting-started/playground): it has sbt and a small local model, so `--live` works there too.
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/llm4s/llm4s?quickstart=1)
 
 CI runs every recipe against its scripted client on every pull request, and checks that the program on each page is
 the source file, so what you read compiles and works.
+
+A recipe solves one problem on one page. For one application built a part at a time, with exercises, follow the
+[support-assistant tutorial](../tutorials/support-assistant/).
 
 ## The recipes
 
@@ -30,7 +41,7 @@ the source file, so what you read compiles and works.
 | [Extract structured data from an email](cookbook/email-extraction) | a nested schema with a list of line items, checked against the email |
 | [Summarise a long document](cookbook/summarise) | map-reduce: summarise each part, then the summaries |
 | [Answer questions over a folder of files](cookbook/folder-qa) | the RAG pipeline: ingest a folder, embed, retrieve, answer with sources |
-| [An agent that calls two tools](cookbook/tool-calling) | a tool of your own and the built-in calculator, chained by the model |
+| [Call tools from an agent](cookbook/tool-calling) | a tool of your own and the built-in calculator, chained by the model |
 | [A guardrailed chatbot](cookbook/guardrails) | input and output guardrails around an agent |
 | [Stream tokens to the terminal](cookbook/streaming) | `streamComplete`: print the reply as it is generated |
 | [Fall back between providers](cookbook/fallback) | `ReliableClient` retries, then a second provider |
@@ -39,6 +50,7 @@ the source file, so what you read compiles and works.
 | [Answer questions with keyword search](cookbook/document-qa) | a BM25 keyword index, no embedding model |
 | [Remember facts between turns](cookbook/memory) | a memory manager feeding the system prompt |
 | [Several agents in one graph](cookbook/multi-agent-graph) | parallel specialist agents and an editor, joined in a graph |
+| [Evaluate an agent's tool use](cookbook/agent-eval) | `llm4s-eval` over a golden set: the answer, the tools called in order, the steps |
 
 ## Running a recipe
 
@@ -54,7 +66,7 @@ a section to the git-ignored `modules/samples/src/main/resources/application.loc
 llm4s.providers {
   openai-main {
     provider = "openai"
-    model    = "gpt-4o-mini"
+    model    = "gpt-5.6-luna"
   }
 }
 ```

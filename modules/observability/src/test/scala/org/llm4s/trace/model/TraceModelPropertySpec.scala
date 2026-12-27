@@ -1,7 +1,6 @@
 package org.llm4s.trace.model
 
 import org.llm4s.trace.model.TraceModelJson._
-import org.llm4s.types.TraceId
 import org.scalacheck.Gen
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -210,6 +209,14 @@ class TraceModelPropertySpec extends AnyFlatSpec with Matchers with ScalaCheckPr
     forAll(Gen.double.suchThat(d => !d.isNaN && !d.isInfinite)) { d =>
       val sv     = SpanValue.DoubleValue(d)
       val parsed = TraceModelJson.parseSpanValue(sv.toJson)
+      parsed.map(_.asDouble) shouldBe Right(Some(d))
+    }
+  }
+
+  it should "round-trip DoubleValue through text" in {
+    forAll(Gen.double.suchThat(d => !d.isNaN && !d.isInfinite)) { d =>
+      val sv     = SpanValue.DoubleValue(d)
+      val parsed = TraceModelJson.parseSpanValue(ujson.read(ujson.write(sv.toJson)))
       parsed.map(_.asDouble) shouldBe Right(Some(d))
     }
   }

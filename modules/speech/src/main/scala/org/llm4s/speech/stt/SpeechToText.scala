@@ -1,6 +1,6 @@
 package org.llm4s.speech.stt
 
-import org.llm4s.error.{ LLMError, NonRecoverableError, RecoverableError }
+import org.llm4s.error.LLMError
 import org.llm4s.types.Result
 import org.llm4s.speech.{ AudioInput, AudioMeta }
 
@@ -29,13 +29,13 @@ object STTOptions {
 
   /**
    * Validate BCP 47 language tag format.
-   * Accepts standard tags like "en", "en-US", "zh", etc.
+   * Accepts standard tags like "en", "en-US", "zh", "fil-PH", "es-419", etc.
    * Rejects full English words like "english" or invalid formats.
    *
    * BCP 47 format:
-   * - Language (2 letters, lowercase): en, fr, de
-   * - Region (2 letters, uppercase): US, GB, FR
+   * - Language (2 or 3 letters, lowercase): en, fr, fil, yue
    * - Script (4 letters, title case): Hans (for zh-Hans)
+   * - Region (2 letters, uppercase, or a 3-digit UN M.49 code): US, GB, FR, 419
    *
    * @param tag Language tag to validate
    * @return Right(tag) if valid, Left(error) if invalid
@@ -50,9 +50,9 @@ object STTOptions {
       // Pattern for BCP 47 tags: language[-script][-region]
       // Language: 2-3 lowercase letters
       // Script: 4 letters (title case: first uppercase, rest lowercase)
-      // Region: 2 uppercase letters
+      // Region: 2 uppercase letters, or 3 digits (UN M.49, as in es-419)
       val bcp47Pattern =
-        """^[a-z]{2}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2})?$""".r
+        """^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?$""".r
 
       if (bcp47Pattern.matches(tag)) {
         Right(tag)
@@ -171,10 +171,18 @@ final case class WordTimestamp(
     confidence.forall(_ >= minConfidence)
 
   /**
-   * Create a new WordTimestamp with adjusted times (e.g., trimming silence)
+   * Create a new WordTimestamp with adjusted times (e.g., trimming silence).
+   *
+   * The result is always valid and this never throws: the new start is clamped at 0, and the new end at no less
+   * than the new start, so a word trimmed to nothing has zero duration. A `NaN` or infinite offset is read as 0.
    */
-  def withTimeAdjustment(startOffset: Double = 0.0, endOffset: Double = 0.0): WordTimestamp =
-    copy(startSec = Math.max(0, startSec + startOffset), endSec = endSec + endOffset)
+  def withTimeAdjustment(startOffset: Double = 0.0, endOffset: Double = 0.0): WordTimestamp = {
+    def finite(offset: Double): Double = if (offset.isNaN || offset.isInfinite) 0.0 else offset
+
+    val start = math.max(0.0, startSec + finite(startOffset))
+    val end   = math.max(start, endSec + finite(endOffset))
+    copy(startSec = start, endSec = end)
+  }
 }
 
 object WordTimestamp {
@@ -197,15 +205,16 @@ object WordTimestamp {
       errors += "Word must not be empty"
     }
 
-    if (startSec < 0) {
+    // Written so that NaN fails each check, rather than passing all of them (#3146).
+    if (!(startSec >= 0)) {
       errors += s"Start time must be >= 0, got $startSec"
     }
 
-    if (endSec < startSec) {
+    if (!(endSec >= startSec)) {
       errors += s"End time ($endSec) must be >= start time ($startSec)"
     }
 
-    if (confidence.isDefined && (confidence.get < 0.0 || confidence.get > 1.0)) {
+    if (confidence.exists(c => !(c >= 0.0 && c <= 1.0))) {
       errors += s"Confidence must be in [0.0, 1.0], got ${confidence.get}"
     }
 
@@ -346,9 +355,8 @@ final case class Transcription(
 /**
  * Errors that can occur during speech-to-text processing.
  *
- * `EngineNotAvailable` is a [[RecoverableError]]; `UnsupportedFormat` and `InvalidInput` are
- * [[NonRecoverableError]]s. `ProcessingFailed` carries no marker, so `LLMError.isRecoverable` and the library's
- * automatic retries treat it as not recoverable: the clients raise it for an empty transcription, audio with no
+ * `EngineNotAvailable` is [[org.llm4s.error.LLMError.isRetryable retryable]]; `UnsupportedFormat`, `InvalidInput` and
+ * `ProcessingFailed` are not, so the library's automatic retries leave them alone. For `ProcessingFailed`, the clients raise it for an empty transcription, audio with no
  * recognisable speech and an unparseable response, which sending the same audio again does not fix. Its
  * `retryable` flag still says `true`, for a caller that wants to offer the user a retry.
  */
@@ -363,10 +371,10 @@ object STTError {
   final case class EngineNotAvailable(
     message: String,
     override val context: Map[String, String] = Map.empty
-  ) extends STTError
-      with RecoverableError {
-    override val retryable: Boolean = true
-    override def userFriendly       = "Speech recognition service is temporarily unavailable. Please try again."
+  ) extends STTError {
+    override def isRetryable: Boolean = true
+    override val retryable: Boolean   = true
+    override def userFriendly         = "Speech recognition service is temporarily unavailable. Please try again."
   }
 
   /** Audio format is not supported by the engine */
@@ -375,8 +383,7 @@ object STTError {
     format: String,
     supported: List[String],
     override val context: Map[String, String] = Map.empty
-  ) extends STTError
-      with NonRecoverableError {
+  ) extends STTError {
     override def userFriendly = s"Audio format '$format' not supported. Supported: ${supported.mkString(", ")}"
   }
 
@@ -394,8 +401,7 @@ object STTError {
   final case class InvalidInput(
     message: String,
     override val context: Map[String, String] = Map.empty
-  ) extends STTError
-      with NonRecoverableError {
+  ) extends STTError {
     override def userFriendly = "Invalid audio or configuration provided."
   }
 }

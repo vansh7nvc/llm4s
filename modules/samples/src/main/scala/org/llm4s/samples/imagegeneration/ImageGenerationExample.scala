@@ -14,6 +14,9 @@ import scala.concurrent.duration.*
  * - Use custom options (size, seed, etc.)
  * - Handle errors gracefully
  * - Save images to disk
+ *
+ * @needs service a Stable Diffusion WebUI API at `http://localhost:7860`; the opt-in OpenAI part needs an OpenAI
+ *   default provider
  */
 object ImageGenerationExample {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -51,7 +54,9 @@ object ImageGenerationExample {
 
         // Save to file
         val outputPath = Paths.get("sunset.png")
-        image.saveToFile(outputPath).foreach(savedImage => logger.info(s"Saved to: ${savedImage.filePath.get}"))
+        image
+          .saveToFile(outputPath, overwrite = true)
+          .foreach(savedImage => logger.info(s"Saved to: ${savedImage.filePath.get}"))
 
       case Left(error) =>
         logger.error(s"Generation failed: ${error.message}")
@@ -80,7 +85,7 @@ object ImageGenerationExample {
         logger.info(s"Generated cyberpunk image with seed: ${image.seed.get}")
 
         val filename = s"cyberpunk_${image.seed.get}.png"
-        image.saveToFile(Paths.get(filename)).foreach(_ => logger.info(s"Saved: $filename"))
+        image.saveToFile(Paths.get(filename), overwrite = true).foreach(_ => logger.info(s"Saved: $filename"))
 
       case Left(error) =>
         logger.error(s"Advanced generation failed: ${error.message}")
@@ -99,7 +104,7 @@ object ImageGenerationExample {
 
         images.zipWithIndex.foreach { case (image, index) =>
           val filename = s"robot_${index + 1}.png"
-          image.saveToFile(Paths.get(filename)).foreach(_ => logger.info(s"Saved: $filename"))
+          image.saveToFile(Paths.get(filename), overwrite = true).foreach(_ => logger.info(s"Saved: $filename"))
         }
 
       case Left(error) =>
@@ -158,7 +163,9 @@ object ImageGenerationExample {
     ) match {
       case Right(editedImages) if editedImages.nonEmpty =>
         val output = Paths.get("edited_output.png")
-        editedImages.head.saveToFile(output).foreach(_ => logger.info(s"Edited image saved to: $output"))
+        editedImages.head
+          .saveToFile(output, overwrite = true)
+          .foreach(_ => logger.info(s"Edited image saved to: $output"))
       case Right(_) =>
         logger.info("Image editing returned no images")
       case Left(error) =>
@@ -175,12 +182,12 @@ object ImageGenerationExample {
       case Right(providerCfg: org.llm4s.llmconnect.config.OpenAIConfig) =>
         val config = OpenAIConfig(
           apiKey = providerCfg.apiKey,
-          model = "gpt-image-1.5"
+          model = "gpt-image-2.6-sunburst"
         )
+        // GPT Image models always return base64; output_compression applies to jpeg and webp
         val options = ImageGenerationOptions(
           size = ImageSize.Auto,
-          responseFormat = Some("url"),
-          outputFormat = Some("png"),
+          outputFormat = Some("webp"),
           background = Some("auto"),
           outputCompression = Some(80)
         )
@@ -192,7 +199,7 @@ object ImageGenerationExample {
         ) match {
           case Right(image) =>
             logger.info(
-              s"OpenAI image generated. URL: ${image.url.getOrElse("n/a")}, format: ${image.format.extension}"
+              s"OpenAI image generated: ${image.data.length} base64 characters, format: ${image.format.extension}"
             )
           case Left(error) =>
             logger.info(s"OpenAI generation failed: ${error.message}")

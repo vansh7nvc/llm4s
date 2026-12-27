@@ -1,8 +1,13 @@
 ---
 layout: page
 title: Permission-Based RAG
-parent: User Guide
-nav_order: 4
+description: "Add access control to RAG in LLM4S: organise documents in collections, grant principals access, and retrieve only what a user may read."
+search_title: "Permission-based RAG with access control in Scala"
+parent: RAG and Data
+nav_order: 305
+grand_parent: User Guide
+type: guide
+module: llm4s-rag
 ---
 
 # Permission-Based RAG
@@ -21,7 +26,14 @@ Enterprise-grade access control for RAG applications.
 
 ## Overview
 
-Permission-based RAG extends LLM4S with enterprise-grade access control for document retrieval. It enables you to:
+Permission-based RAG extends LLM4S with enterprise-grade access control for document retrieval. It is part of
+`llm4s-rag`, with the PostgreSQL `SearchIndex` in `org.llm4s.rag.permissions.pg`:
+
+```sbt
+libraryDependencies += "org.llm4s" %% "llm4s-rag" % "{{ site.data.project.latest_release }}"
+```
+
+It enables you to:
 
 - **Organize documents in collections** with hierarchical structure (e.g., `confluence/EN/archive`)
 - **Control who can search** with collection-level `queryableBy` permissions
@@ -31,7 +43,7 @@ Permission-based RAG extends LLM4S with enterprise-grade access control for docu
 
 **Key Features:**
 - Two-level permission model (collection + document)
-- Permission inheritance (children can only restrict, never loosen)
+- Permission inheritance (a child adds restrictions to its parent's, never removes them)
 - Pattern-based collection queries
 - PostgreSQL backend with pgvector for efficient vector search
 - Seamless integration with the existing RAG API
@@ -57,16 +69,22 @@ psql -c "CREATE EXTENSION IF NOT EXISTS vector;"
 ### Minimal Example
 
 ```scala
+import org.llm4s.config.Llm4sConfig
+import org.llm4s.model.ModelRegistryService
 import org.llm4s.rag.RAG
 import org.llm4s.rag.RAG.RAGConfigOps
 import org.llm4s.rag.permissions._
 import org.llm4s.rag.permissions.pg.PgSearchIndex
+import org.llm4s.security.Secret
+
+// build needs the extension import above and a model registry; ProviderRegistry.default is a given.
+given ModelRegistryService = Llm4sConfig.modelRegistryService().toOption.get
 
 // 1. Create and initialize the SearchIndex
 val searchIndex = PgSearchIndex.fromJdbcUrl(
   jdbcUrl = "jdbc:postgresql://localhost:5432/postgres",
   user = "postgres",
-  password = "postgres",
+  password = Secret("postgres"),
   vectorTableName = "rag_vectors"
 ).getOrElse(throw new RuntimeException("Failed to create SearchIndex"))
 
@@ -80,7 +98,7 @@ searchIndex.collections.create(CollectionConfig.publicLeaf(collectionPath))
 val rag = RAG.builder()
   .withEmbeddings("openai")
   .withSearchIndex(searchIndex)
-  .build()
+  .build
   .getOrElse(throw new RuntimeException("Failed to build RAG"))
 
 // 4. Ingest a document
@@ -305,8 +323,10 @@ SearchIndex
 **Rules:**
 - Parent collections cannot contain documents (only sub-collections)
 - Leaf collections can contain documents
-- When you create a child, the parent automatically becomes a non-leaf
-- Permissions are inherited: children can only restrict, never loosen
+- When you create a child of an empty leaf, the leaf becomes a parent. A leaf that holds documents cannot be given
+  children: `create` and `ensureExists` return a `ValidationError`, and the leaf and its documents are unchanged
+- Permissions are inherited: a user must pass every restricted collection on the path, so a child can only narrow who
+  reaches it
 
 ```scala
 // Create parent first
@@ -321,6 +341,65 @@ collections.ensureExists(CollectionConfig.publicLeaf(
 ))
 // Creates: deep (parent), deep/nested (parent), deep/nested/collection (leaf)
 ```
+
+`ensureExists` returns an existing collection only when its `queryableBy` and leaf flag are the ones asked for; one
+that differs is a `ValidationError`, so ensuring a restricted collection never hands back a public one of the same
+path. Missing parents are created public. `restrictedLeaf` and `restrictedParent` refuse an empty principal set
+(`IllegalArgumentException`): an empty set means public, and a set built from a lookup that found nobody would
+otherwise make the collection public. Use `publicLeaf` or `publicParent` for a public collection.
+
+### Visibility
+
+A `Visibility` says who may read a collection or a document at its own level without an empty set: `Public` (no
+restriction at this level), `Restricted` (any one of a non-empty set of principals) or `Nobody` (no one but an
+admin). `Visibility.restricted(set)` returns a `ValidationError` for an empty set, so a lookup that found no principal
+cannot open a collection; `Visibility.restrictedTo(first, rest*)` cannot be empty. Levels narrow, as before: a
+collection under a `Nobody` collection is closed too, and a document's visibility narrows its collection's.
+
+```scala
+val hrGroup = PrincipalId.group(3)
+
+// A leaf only HR may query, and one no one but an admin may, whatever is found for its readers
+collections.create(CollectionConfig.leaf(CollectionPath.unsafe("hr"), Visibility.restrictedTo(hrGroup)))
+collections.create(CollectionConfig.leaf(CollectionPath.unsafe("quarantine"), Visibility.Nobody))
+
+// Readers resolved from a lookup: an empty result is an error here, not a public collection
+val readers: Set[PrincipalId] = Set.empty
+val closedOrRestricted: Result[CollectionConfig] =
+  Visibility.restricted(readers).map(v => CollectionConfig.leaf(CollectionPath.unsafe("payroll"), v))
+
+// Change it later; updatePermissions(path, Set.empty), which made a collection public, is deprecated
+collections.updateVisibility(CollectionPath.unsafe("hr"), Visibility.Nobody)
+
+// A document no one but an admin may read, in a collection others may query
+searchIndex.ingest(CollectionPath.unsafe("hr"), "draft", Seq.empty, Map.empty, Visibility.Nobody)
+```
+
+`rag.ingestWithPermissions`, `rag.moveWithPermissions` and `rag.moveChunksWithPermissions` take a `Visibility` too,
+with the metadata given explicitly. `Nobody` is stored as the reserved principal id 0, which no principal has (`PrincipalId(0)` throws), so it needs no
+schema change and a search admits no one to it. `Collection.visibility` reads a collection's.
+
+An admin console reads the list, has someone edit it, and saves it later. Pass the `queryableBy` it read as `expected`,
+and the save applies only if the list has not changed meanwhile, instead of silently undoing the other change:
+
+```scala
+val hrPath = CollectionPath.unsafe("hr")
+
+// Read: queryableBy is what the administrator starts from, and what the save expects to find
+val read: Result[Option[Collection]] = collections.get(hrPath)
+
+// Edit, then save
+def save(before: Collection, edited: Visibility): String =
+  collections.updateVisibility(hrPath, edited, expected = before.queryableBy) match {
+    case Right(saved)                => s"saved: ${saved.visibility}"
+    case Left(_: VisibilityConflict) => "409: someone else changed it; read it again" // nothing was written
+    case Left(other)                 => s"failed: ${other.message}"
+  }
+```
+
+Read with `get(path)`, not `get(path, userAuth)`, which cuts the list for a non-admin. A list that was changed and changed
+back counts as unchanged. A `CollectionStore` that is not `PgCollectionStore` refuses this update with a
+`ConfigurationError` until it overrides it.
 
 ### Permission Inheritance
 
@@ -340,16 +419,17 @@ collections.create(CollectionConfig(
   isLeaf = false
 ))
 
-// Child further restricted to managers only
+// Child further restricted to managers: it need not list the parent's principals
 collections.create(CollectionConfig(
   path = CollectionPath.unsafe("company/executive"),
   queryableBy = Set(managers),
   isLeaf = true
 ))
 
-// Get effective permissions (considers inheritance)
-collections.getEffectivePermissions(CollectionPath.unsafe("company/executive"))
-// Returns intersection: only managers who are also employees
+// Effective access (considers inheritance): a user needs a principal at every level,
+// so only managers who are also employees may query company/executive
+collections.effectiveAccess(CollectionPath.unsafe("company/executive"))
+// Right(EffectiveAccess.Restricted(levels)): company needs employees, company/executive needs managers
 
 // Cannot loosen permissions
 collections.create(CollectionConfig(
@@ -382,7 +462,8 @@ collections.findAccessible(userAuth, CollectionPattern.All)
 collections.listChildren(CollectionPath.unsafe("confluence"))
 // Seq(confluence/EN, confluence/DE, ...)
 
-// Check if user can query a collection
+// Check if user can query a collection: the same answer findAccessible and a search give,
+// so a public child of a restricted parent is not queryable by everyone
 collections.canQuery(CollectionPath.unsafe("internal"), userAuth)
 // Right(true) or Right(false)
 
@@ -390,6 +471,22 @@ collections.canQuery(CollectionPath.unsafe("internal"), userAuth)
 collections.stats(CollectionPath.unsafe("confluence/EN"))
 // Right(CollectionStats(documentCount = 42, chunkCount = 156, subCollectionCount = 0))
 ```
+
+`get`, `list`, `countDocuments`, `countChunks` and `stats` without a `UserAuthorization` read everything, so they
+belong to trusted code. To answer a user, pass its authorization: a collection it may not query reads as a missing one
+(`None`, or the same `ValidationError`), counts include only the documents it may read, and a non-admin sees in
+`queryableBy` only its own principals that grant access (as `findAccessible` now returns it), never who else may.
+
+```scala
+val path = CollectionPath.unsafe("confluence/EN")
+collections.get(path, userAuth)                      // Right(None) when userAuth may not query it
+collections.list(CollectionPattern.All, userAuth)    // findAccessible(userAuth, CollectionPattern.All)
+collections.countDocuments(path, userAuth)           // only the documents userAuth may read
+searchIndex.stats(path, userAuth)                    // collections.stats(path, userAuth)
+```
+
+A `CollectionStore` that is not `PgCollectionStore` answers an admin's counts from its plain counts and refuses a
+non-admin's with a `ConfigurationError` until it overrides `countDocuments(path, auth)` and `countChunks(path, auth)`.
 
 ---
 
@@ -418,6 +515,58 @@ rag.ingestWithPermissions(
 )
 ```
 
+Ingesting a document id again into the same collection replaces the document there: `PgSearchIndex` deletes its old
+chunks and inserts the new ones in one transaction, so a section the new version dropped, or the old version's
+`readableBy`, never stays searchable. Ingesting it into another collection adds a second copy and leaves the first
+where it was. To move a document, say to a more restricted collection, use `moveWithPermissions` (the same
+arguments), which also deletes it from every other collection, in the same transaction:
+
+```scala
+rag.moveWithPermissions(
+  collectionPath = CollectionPath.unsafe("hr-docs"),
+  documentId = "confidential-doc",
+  content = "This is confidential information."
+)
+```
+
+### Pre-chunked documents and raw bytes
+
+To know exactly which chunks were indexed (for a chunk browser or citations), chunk once and hand the chunks in.
+`rag.chunk(text)` splits with the pipeline's own chunker; any `DocumentChunk`s with indices `0, 1, 2, ...` will do.
+Each chunk's `ChunkMetadata` (headings, offsets, code-block flag, language, source file) is stored in its record's
+metadata, and the call returns the ids the `SearchIndex` stored the chunks under, the ids search results carry:
+
+```scala
+val chunks = rag.chunk(text)
+val indexed: Result[Seq[IndexedChunk]] = rag.ingestChunksWithPermissions(
+  collectionPath = CollectionPath.unsafe("public-docs"),
+  documentId = "doc-2",
+  chunks = chunks,
+  metadata = Map("source" -> "wiki")
+)
+// later: ChunkMetadata.fromRecordMetadata(searchResult.metadata)
+```
+
+`moveChunksWithPermissions` takes the same arguments and also deletes the document from every other collection, as
+`moveWithPermissions` does.
+
+`ingestBytesWithPermissions(collectionPath, bytes, filename, documentId, metadata, readableBy)` extracts a PDF, DOCX
+or other file first, as `ingestBytes` does.
+
+On a `RAG` with a `SearchIndex`, the `ingest*WithPermissions` methods are the only way to ingest. The plain `ingest*`, `sync` and
+`refresh` methods return a `ConfigurationError`: what they wrote would belong to no collection, so no permission
+query could return it.
+
+Likewise, it searches only through the permission API. Plain `query`, `queryWithAnswer`, `queryWithAnswerStreaming`
+and every GraphRAG mode (`queryWithGraphRAG`, and `queryWithGraphRAGMode` in Global, Local or Hybrid) return a
+`ConfigurationError`, since they would search every document, or the whole graph, with no permission filter; use
+`queryWithPermissions`, `queryWithPermissionsAndAnswer` and `queryWithPermissionsAndAnswerStreaming`.
+`clear()` is refused as well: use `searchIndex.clearCollection(path)`, or `dropSchema()` and `initializeSchema()`
+to reset everything. `dropSchema()` deletes every document in a collection along with the permission tables, so none
+survives without its permissions; rows a plain `PgVectorStore` wrote to the same table, in no collection, are kept.
+The collection and principal tables are shared by every `PgSearchIndex` in the database, so `dropSchema()` refuses,
+changing nothing, while another index's table still holds documents in a collection: clear those collections first.
+
 ### Two-Level Permission Model
 
 Permissions are checked at two levels:
@@ -434,9 +583,18 @@ Collection: "hr-docs" (queryableBy: [hr-group])
 
 **Query Flow:**
 1. Filter collections by user's principals (`queryableBy` check)
-2. Vector search within accessible collections
-3. Filter results by `readableBy` check
+2. Search within accessible collections, filtering by `readableBy`: vector search (`SearchIndex.query`), keyword
+   search (`SearchIndex.keywordQuery`) or both, as the pipeline's fusion strategy says. `PgSearchIndex` finds `topK`
+   chunks whenever the user may read that many, [also with an HNSW index](vector-store-pgvector)
+3. Fuse the two result lists (RRF or weighted), then rerank if a reranker is configured
 4. Return permission-filtered results
+
+`PgSearchIndex.keywordQuery` is PostgreSQL full-text search over the chunks' content, with the `english` text search
+configuration; `initializeSchema()` creates its GIN index. A chunk must hold every word of the question, unless
+`SearchIndex.PgConfig`'s `keywordSearch` [asks for any or some of them](hybrid-search#which-chunks-a-postgresql-keyword-query-finds).
+A word's rarity is then measured over the whole table, not the caller's collections, so it affects the scores of the
+chunks a caller may read, never which chunks they may read. A `SearchIndex` of your own without `keywordQuery` serves
+only a pipeline configured `.vectorOnly`; a hybrid query on it fails rather than quietly drop the keyword search.
 
 ### Deleting Documents
 
@@ -447,9 +605,15 @@ rag.deleteFromCollection(
   documentId = "doc-1"
 )
 
+// Delete a document from every collection it is in
+rag.deleteDocument("doc-1")
+
 // Clear all documents in a collection (via SearchIndex)
 searchIndex.clearCollection(CollectionPath.unsafe("public-docs"))
 ```
+
+`deleteDocument` returns `Right` only once every chunk of the document is gone, in every collection; if the index
+fails, it returns the error.
 
 ---
 
@@ -488,7 +652,7 @@ val rag = RAG.builder()
   .withEmbeddings("openai")
   .withSearchIndex(searchIndex)
   .withLLM(llmClient)  // Add LLM for answer generation
-  .build()
+  .build
   .getOrElse(???)
 
 val answer = rag.queryWithPermissionsAndAnswer(
@@ -531,6 +695,45 @@ rag.queryWithPermissions(
   "query"
 )  // Searches: confluence, confluence/EN, confluence/EN/archive, etc.
 ```
+
+---
+
+## BM25 keyword search
+
+`keywordQuery` can rank with BM25 through [pg_textsearch](https://github.com/timescale/pg_textsearch). It is optional
+and needs:
+
+- PostgreSQL 17 or later. Many managed PostgreSQL services do not offer this extension.
+- pg_textsearch 1.6.1 or later, installed on the server and listed in `shared_preload_libraries`.
+
+```scala
+
+import org.llm4s.rag.permissions.pg.{PgSearchIndex, PgKeywordEngine}
+import org.llm4s.security.Secret
+
+val url = "jdbc:postgresql://localhost:5432/postgres"
+val user = "postgres"
+val password = Secret("example-password")
+val bm25 = for {
+  base  <- PgSearchIndex.fromJdbcUrl(url, user, password)
+  index <- base.withKeywordEngine(PgKeywordEngine.Bm25())
+  _     <- index.initializeSchema()
+} yield index
+```
+
+`initializeSchema()` creates the extension and builds the index over the chunks already stored, so nothing is embedded
+again. It fails with a message if the extension is missing or too old; the index never falls back to another ranking.
+
+The first `initializeSchema()` blocks writes to the table while it builds the index, so on a large table run it when
+writes can wait. Switching back to `FullText` keeps the BM25 index, and PostgreSQL goes on updating it on every write.
+To remove it, drop it by hand: `DROP INDEX idx_<table>_content_bm25`.
+
+A query means what it means in [any-word mode](hybrid-search#which-chunks-a-postgresql-keyword-query-finds): quoted
+phrases and `-` exclusions work, and permissions and metadata filters apply inside the query. Scores are higher for
+better matches and work with both fusion strategies.
+
+**What scores reveal.** A word's rarity is counted over all chunks in the table, including those the caller may not
+read. A score can therefore hint at how common a word is in documents the caller cannot see.
 
 ---
 
@@ -579,10 +782,12 @@ principals.count("group")
 The schema must be initialized before use:
 
 ```scala
+import org.llm4s.security.Secret
+
 val searchIndex = PgSearchIndex.fromJdbcUrl(
   jdbcUrl = "jdbc:postgresql://localhost:5432/postgres",
   user = "postgres",
-  password = "postgres",
+  password = Secret("postgres"),
   vectorTableName = "rag_vectors"
 ).getOrElse(???)
 
@@ -598,19 +803,21 @@ This creates:
 
 ### Migration from Non-Permission RAG
 
-If you have existing vectors without permissions:
+If you have existing vectors without permissions, decide who may read them, create a leaf collection with those
+readers, and migrate the vectors into it:
 
 ```scala
+import org.llm4s.rag.permissions.CollectionPath
 import org.llm4s.rag.permissions.pg.PgSchemaManager
 import java.sql.DriverManager
 
 val conn = DriverManager.getConnection(jdbcUrl, user, password)
 
-// Run full migration
-PgSchemaManager.runFullMigration(conn, "vectors").foreach { stats =>
-  println(s"Created ${stats.tablesCreated} tables")
-  println(s"Created ${stats.indexesCreated} indexes")
-  println(s"Migrated ${stats.vectorsMigrated} vectors to default collection")
+// After searchIndex.initializeSchema() and
+// searchIndex.collections.create(CollectionConfig.restrictedLeaf(CollectionPath.unsafe("legacy"), readers))
+PgSchemaManager.runFullMigration(conn, "vectors", into = CollectionPath.unsafe("legacy")).foreach { stats =>
+  println(s"Migrated ${stats.vectorsMigrated} vectors into collection ${stats.collectionId}")
+  println(s"Skipped ${stats.vectorsSkipped} rows ingested with permissions that had lost their collection")
 }
 
 conn.close()
@@ -619,8 +826,13 @@ conn.close()
 This:
 1. Creates permission tables
 2. Adds `collection_id` and `readable_by` columns to your vectors table
-3. Creates a "default" public collection
-4. Migrates existing vectors to the default collection
+3. Moves every vector in no collection into `legacy`, which must already exist and be a leaf
+
+It never picks a collection for you. `PgSchemaManager.createDefaultCollection(conn)` creates a public `default`
+collection, for vectors anyone may read. A row `PgSearchIndex.ingest` wrote that lost its collection (`dropSchema` in llm4s
+1.0 kept such rows and dropped their permissions) is never migrated: nothing records who could read it,
+so it stays in no collection, where no permission query returns it, and is counted in `vectorsSkipped`. Delete those
+rows yourself once you have checked them. Running the migration again is safe.
 
 ---
 
@@ -629,17 +841,22 @@ This:
 Here's a complete example showing a multi-tenant document system:
 
 ```scala
+import org.llm4s.config.Llm4sConfig
+import org.llm4s.model.ModelRegistryService
 import org.llm4s.rag.RAG
 import org.llm4s.rag.RAG.RAGConfigOps
 import org.llm4s.rag.permissions._
 import org.llm4s.rag.permissions.pg.PgSearchIndex
+import org.llm4s.security.Secret
 
 object MultiTenantRAGExample extends App {
+
+  given ModelRegistryService = Llm4sConfig.modelRegistryService().toOption.get
 
   // 1. Setup
   val searchIndex = PgSearchIndex.fromJdbcUrl(
     "jdbc:postgresql://localhost:5432/postgres",
-    "postgres", "postgres", "vectors"
+    "postgres", Secret("postgres"), "vectors"
   ).getOrElse(throw new RuntimeException("Failed to create SearchIndex"))
 
   searchIndex.initializeSchema()
@@ -679,7 +896,7 @@ object MultiTenantRAGExample extends App {
   val rag = RAG.builder()
     .withEmbeddings("openai")
     .withSearchIndex(searchIndex)
-    .build()
+    .build
     .getOrElse(throw new RuntimeException("Failed to build RAG"))
 
   // 5. Ingest documents
@@ -744,6 +961,16 @@ object MultiTenantRAGExample extends App {
 
 ### Permission Design
 
+**The write API is trusted.** Permissions apply to reads only: `ingestWithPermissions`, `deleteFromCollection`,
+`clearCollection`, `collections.create`, `updatePermissions` and `delete`, and `principals.delete` take no
+`UserAuthorization`, and `RAG.deleteDocument(docId)` deletes the id from every collection. Call them only from code
+that has already decided the caller may write, never with a value a user chose. This stays so in 1.x: llm4s has no
+writer model to check a write against, and an authorization the same caller supplies would authorise nothing.
+`RAG.stats` is refused on a permissioned RAG, since the shared table's totals count every collection; use
+`searchIndex.stats(path, auth)` for a user, or `searchIndex.stats(path)` in trusted code. External
+ids are compared as written (`John@x.com` and `john@x.com` are two principals): normalise them before
+`getOrCreate`, and use either application-chosen or store-assigned ids, not both.
+
 1. **Prefer groups over users**: Easier to manage at scale
 2. **Use empty `queryableBy` for public**: More efficient than listing all users
 3. **Reserve `readableBy` for exceptions**: Most docs should inherit from collection
@@ -775,18 +1002,37 @@ trait SearchIndex {
     additionalFilter: Option[MetadataFilter] = None
   ): Result[Seq[ScoredRecord]]
 
+  // Full-text search under the same permission filter; the default fails (no keyword search)
+  def keywordQuery(
+    auth: UserAuthorization,
+    collectionPattern: CollectionPattern,
+    queryText: String,
+    topK: Int = 10,
+    additionalFilter: Option[MetadataFilter] = None
+  ): Result[Seq[KeywordSearchResult]]
+
   def ingest(
     collectionPath: CollectionPath,
     documentId: String,
     chunks: Seq[ChunkWithEmbedding],
     metadata: Map[String, String] = Map.empty,
     readableBy: Set[PrincipalId] = Set.empty
-  ): Result[Int]
+  ): Result[Seq[String]]  // the stored ids, one per chunk
+
+  def moveDocument(
+    collectionPath: CollectionPath,
+    documentId: String,
+    chunks: Seq[ChunkWithEmbedding],
+    metadata: Map[String, String] = Map.empty,
+    readableBy: Set[PrincipalId] = Set.empty
+  ): Result[Seq[String]]  // ingest, deleting the document from every other collection
 
   def deleteDocument(collectionPath: CollectionPath, documentId: String): Result[Long]
+  def deleteDocumentFromAllCollections(documentId: String): Result[Long]
   def clearCollection(collectionPath: CollectionPath): Result[Long]
   def stats(collectionPath: CollectionPath): Result[CollectionStats]
   def initializeSchema(): Result[Unit]
+  def dropSchema(): Result[Unit]  // a reset: deletes every document in a collection
   def close(): Unit
 }
 ```
@@ -820,6 +1066,39 @@ class RAG {
     readableBy: Set[PrincipalId] = Set.empty
   ): Result[Int]
 
+  def moveWithPermissions(
+    collectionPath: CollectionPath,
+    documentId: String,
+    content: String,
+    metadata: Map[String, String] = Map.empty,
+    readableBy: Set[PrincipalId] = Set.empty
+  ): Result[Int]
+
+  def ingestChunksWithPermissions(
+    collectionPath: CollectionPath,
+    documentId: String,
+    chunks: Seq[DocumentChunk],
+    metadata: Map[String, String] = Map.empty,
+    readableBy: Set[PrincipalId] = Set.empty
+  ): Result[Seq[IndexedChunk]]
+
+  def moveChunksWithPermissions(
+    collectionPath: CollectionPath,
+    documentId: String,
+    chunks: Seq[DocumentChunk],
+    metadata: Map[String, String] = Map.empty,
+    readableBy: Set[PrincipalId] = Set.empty
+  ): Result[Seq[IndexedChunk]]
+
+  def ingestBytesWithPermissions(
+    collectionPath: CollectionPath,
+    content: Array[Byte],
+    filename: String,
+    documentId: String,
+    metadata: Map[String, String] = Map.empty,
+    readableBy: Set[PrincipalId] = Set.empty
+  ): Result[Int]
+
   def deleteFromCollection(
     collectionPath: CollectionPath,
     documentId: String
@@ -838,8 +1117,12 @@ class RAG {
 - Use `ensureExists` to create parent hierarchy automatically
 
 **"Cannot make collection public when parent is restricted"**
-- Child collections cannot have looser permissions than parents
-- Either make the parent public or restrict the child to a subset of parent's principals
+- A child of a restricted collection must be restricted too
+- Give the child its own `queryableBy` (any principals: a user still needs the parent's as well), or make the parent public
+
+**"... is a leaf holding documents"**
+- A collection with children holds no documents, so a leaf that holds some cannot be given a child
+- Clear the leaf first (`clearCollection`), or create the new collection elsewhere
 
 **"SearchIndex required" error**
 - Call `.withSearchIndex(index)` when building RAG
@@ -858,10 +1141,12 @@ collections.findAccessible(userAuth, CollectionPattern.All).foreach { accessible
   println(s"User can access: ${accessible.map(_.path.value)}")
 }
 
-// Check effective permissions
-collections.getEffectivePermissions(path).foreach { perms =>
-  if (perms.isEmpty) println("Collection is public")
-  else println(s"Required principals: ${perms.map(_.value)}")
+// Check effective access
+collections.effectiveAccess(path).foreach {
+  case EffectiveAccess.Public             => println("Collection is public")
+  case EffectiveAccess.Restricted(levels) =>
+    levels.foreach(l => println(s"${l.path.value} needs one of: ${l.anyOf.map(_.value)}"))
+  case EffectiveAccess.Nobody             => println("Only an admin may query it")
 }
 
 // Verify collection exists and is a leaf
@@ -877,4 +1162,4 @@ collections.get(path).foreach {
 
 - **[Vector Store Guide](vector-store)** - Learn about the underlying vector storage
 - **[RAG Evaluation Guide](rag-evaluation)** - Measure and improve RAG quality
-- **[Examples Gallery](/examples/#embeddings-examples)** - See more RAG examples
+- **[Examples Gallery](/examples/#embeddings)** - See more RAG examples

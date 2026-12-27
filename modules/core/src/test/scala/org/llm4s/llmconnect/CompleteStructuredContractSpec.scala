@@ -1,8 +1,10 @@
 package org.llm4s.llmconnect
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.error.{ AuthenticationError, ValidationError }
 import org.llm4s.llmconnect.model._
 import org.llm4s.toolapi.{ ObjectSchema, Schema }
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -12,6 +14,7 @@ import java.util.concurrent.{ ConcurrentLinkedQueue, Executors, TimeUnit }
 import scala.concurrent.{ Await, ExecutionContext, Future }
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
+import java.time.Instant
 
 /**
  * Provider-agnostic contract tests for [[LLMClient.completeStructured]]: what is sent to
@@ -29,7 +32,12 @@ class CompleteStructuredContractSpec extends AnyFlatSpec with Matchers {
     .withProperty(org.llm4s.toolapi.PropertyDefinition("nick", Schema.string("Nickname"), required = false))
 
   private def completion(content: String): Completion =
-    Completion(id = "id", created = 0L, content = content, model = "m", message = AssistantMessage(Some(content)))
+    Completion(
+      id = "id",
+      created = Instant.EPOCH,
+      model = ModelName("m"),
+      message = AssistantMessage(Some(content))
+    )
 
   /** Thread-safe recording client: all calls are captured, the reply is computed from the request. */
   private class RecordingClient(reply: (Conversation, CompletionOptions) => Result[Completion]) extends LLMClient {
@@ -39,13 +47,11 @@ class CompleteStructuredContractSpec extends AnyFlatSpec with Matchers {
       calls.add((conversation, options))
       reply(conversation, options)
     }
-    def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = Left(ValidationError("test", "streamComplete must not be used by completeStructured"))
-    def getContextWindow(): Int     = 4096
-    def getReserveCompletion(): Int = 512
+    def contextWindow: Int     = 4096
+    def reserveCompletion: Int = 512
 
     def recorded: Seq[(Conversation, CompletionOptions)] = calls.asScala.toSeq
   }
@@ -63,13 +69,13 @@ class CompleteStructuredContractSpec extends AnyFlatSpec with Matchers {
 
   it should "preserve every caller option except responseFormat" in {
     val callerOpts = CompletionOptions(
-      temperature = 0.3,
-      topP = 0.8,
+      temperature = Some(0.3),
+      topP = Some(0.8),
       maxTokens = Some(777),
-      presencePenalty = 0.1,
-      frequencyPenalty = 0.2,
+      presencePenalty = Some(0.1),
+      frequencyPenalty = Some(0.2),
       reasoning = Some(ReasoningEffort.High),
-      budgetTokens = Some(2048)
+      thinking = Thinking.budget(2048).toOption
     )
     val c = okClient
     c.completeStructured[Person](conv, personSchema, callerOpts)
@@ -79,11 +85,11 @@ class CompleteStructuredContractSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "not mutate or reuse the caller's options value" in {
-    val callerOpts = CompletionOptions(temperature = 0.9)
+    val callerOpts = CompletionOptions(temperature = Some(0.9))
     val c          = okClient
     c.completeStructured[Person](conv, personSchema, callerOpts)
     callerOpts.responseFormat shouldBe None
-    callerOpts shouldBe CompletionOptions(temperature = 0.9)
+    callerOpts shouldBe CompletionOptions(temperature = Some(0.9))
   }
 
   it should "override a caller-supplied ResponseFormat.Json with the JSON schema format" in {
@@ -133,8 +139,40 @@ class CompleteStructuredContractSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  // #1597: a `ujson` number is a double, so reading `A` from the parsed AST rounded integers above 2^53
+  case class Ids(id: Long, ids: List[Long])
+  object Ids { implicit val rw: ReadWriter[Ids] = macroRW }
+
+  private lazy val idsSchema: ObjectSchema[Ids] = Schema
+    .`object`[Ids]("Identifiers")
+    .withRequiredField("id", Schema.integer("Id"))
+    .withRequiredField("ids", Schema.array("More ids", Schema.integer("Id")))
+
+  it should "read integers above 2^53 exactly into Long fields" in {
+    val above = 9007199254740993L // 2^53 + 1: the first integer a double cannot hold
+    val reply =
+      s"""```json
+         |{"id":$above,"ids":[${Long.MaxValue},${Long.MinValue},-$above]}
+         |```""".stripMargin
+    new RecordingClient((_, _) => Right(completion(reply))).completeStructured[Ids](conv, idsSchema) shouldBe Right(
+      Ids(above, List(Long.MaxValue, Long.MinValue, -above))
+    )
+  }
+
+  it should "still refuse an integer that does not fit the field's type" in {
+    val tooBig = s"""{"id":${BigInt(Long.MaxValue) + 1},"ids":[]}"""
+    val result = new RecordingClient((_, _) => Right(completion(tooBig))).completeStructured[Ids](conv, idsSchema)
+    result.left.toOption.collect { case e: ValidationError => e.field } shouldBe Some("structured_output")
+  }
+
+  it should "still refuse a reply nested too deeply before reading it" in {
+    val deep   = "[" * 600 + "]" * 600
+    val result = new RecordingClient((_, _) => Right(completion(deep))).completeStructured[Ids](conv, idsSchema)
+    result.left.toOption.map(_.message).getOrElse("") should include("not valid JSON")
+  }
+
   it should "return provider errors untouched and not attempt to parse" in {
-    val err = AuthenticationError("p", "nope")
+    val err = AuthenticationError(ProviderId("p"), "nope")
     val c   = new RecordingClient((_, _) => Left(err))
     c.completeStructured[Person](conv, personSchema) shouldBe Left(err)
     c.recorded should have size 1L
@@ -144,7 +182,7 @@ class CompleteStructuredContractSpec extends AnyFlatSpec with Matchers {
     val pool = Executors.newFixedThreadPool(8)
     val ec   = ExecutionContext.fromExecutorService(pool)
     val c = new RecordingClient((cv, _) => {
-      val q = cv.messages.collect { case UserMessage(t) => t }.head
+      val q = cv.messages.collect { case u: UserMessage => u.content }.head
       Right(completion(s"""{"name":"$q","age":${q.length}}"""))
     })
     val futures = (1 to 200).map { i =>
@@ -158,5 +196,39 @@ class CompleteStructuredContractSpec extends AnyFlatSpec with Matchers {
     pool.awaitTermination(5, TimeUnit.SECONDS)
     results.foreach { case (r, name) => r shouldBe Right(Person(name, name.length)) }
     c.recorded should have size 200L
+  }
+
+  it should "name the JSON path and the reader's reason when the reply does not fit A" in {
+    val c = new RecordingClient((_, _) => Right(completion("""{"name":"Ada","age":"old"}""")))
+    c.completeStructured[Person](conv, personSchema) match {
+      case Left(e: ValidationError) =>
+        e.field shouldBe "structured_output"
+        e.message should endWith("Response does not match expected schema: $['age']: old")
+      case other => fail(s"expected a ValidationError, got $other")
+    }
+  }
+
+  it should "name what is missing or of the wrong kind at the root" in {
+    val missing = new RecordingClient((_, _) => Right(completion("""{"name":"Ada"}""")))
+    missing.completeStructured[Person](conv, personSchema).left.map(_.message) should matchPattern {
+      case Left(m: String) if m.endsWith("$: missing keys in dictionary: age") =>
+    }
+  }
+
+  it should "keep the message of an exception thrown by a Reader built on another JSON library" in {
+    val bridged: upickle.default.Reader[Person] =
+      upickle.default.reader[ujson.Value].map(_ => throw new IllegalStateException("illegal number, offset: 0x6"))
+    okClient.completeStructured[Person](conv, personSchema)(using bridged) match {
+      case Left(e: ValidationError) =>
+        e.message should endWith("Response does not match expected schema: $: illegal number, offset: 0x6")
+      case other => fail(s"expected a ValidationError, got $other")
+    }
+  }
+
+  "LLMClient.readFailure" should "fall back to the path, or to the exception's class, when there is no message" in {
+    val noReason = new upickle.core.TraceVisitor.TraceException("$.a", new RuntimeException())
+    LLMClient.readFailure(noReason) shouldBe "$.a"
+    LLMClient.readFailure(new RuntimeException("plain")) shouldBe "plain"
+    LLMClient.readFailure(new RuntimeException()) shouldBe "java.lang.RuntimeException"
   }
 }

@@ -1,5 +1,6 @@
 package org.llm4s.config
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import pureconfig.ConfigSource
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -40,11 +41,11 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
       val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
       result.isRight shouldBe true
-      val (provider, cfg) = result.value
-      provider shouldBe "fixtureembedding"
-      cfg.model shouldBe "fixture-embed-large"
-      cfg.apiKey shouldBe "vk-test-key"
-      cfg.baseUrl shouldBe "https://fixtureembedding.invalid/v1"
+      val cfg = result.value
+      cfg.providerId.asString shouldBe "fixtureembedding"
+      cfg.model.asString shouldBe "fixture-embed-large"
+      cfg.apiKey.map(_.reveal) shouldBe Some("vk-test-key")
+      cfg.baseUrl.asUrl shouldBe "https://fixtureembedding.invalid/v1"
     }
 
     "fail with clear error for invalid model format (missing slash)" in {
@@ -88,12 +89,12 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
   }
 
   // --------------------------------------------------------------------------
-  // Legacy EMBEDDING_PROVIDER Format Tests
+  // The removed provider-only form (EMBEDDING_PROVIDER, llm4s.embeddings.provider)
   // --------------------------------------------------------------------------
 
-  "EmbeddingsConfigLoader with legacy provider format" should {
+  "EmbeddingsConfigLoader without a model selector" should {
 
-    "successfully load embeddings via legacy provider setting" in {
+    "fail, naming EMBEDDING_MODEL, when only the removed provider setting is present" in {
       val hocon =
         """
           |llm4s {
@@ -107,37 +108,55 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
           |}
           |""".stripMargin
 
-      val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
+      val error = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon)).left.value
 
-      result.isRight shouldBe true
-      val (provider, cfg) = result.value
-      provider shouldBe "fixtureembedding"
-      cfg.model shouldBe "fixture-embed-large"
-      cfg.apiKey shouldBe "vk-legacy"
+      error.message shouldBe
+        "llm4s.embeddings.provider ('fixtureembedding') is no longer read: set EMBEDDING_MODEL " +
+        "(llm4s.embeddings.model) to provider/model, e.g. fixtureembedding/<model>, and remove " +
+        "llm4s.embeddings.provider"
     }
 
-    "fail with clear error for unknown legacy provider" in {
+    "fail, naming EMBEDDING_MODEL, when the selected provider's block still sets its own model (#2835)" in {
       val hocon =
         """
           |llm4s {
           |  embeddings {
-          |    provider = "cohere"
+          |    model = "fixtureembedding/fixture-embed-large"
+          |    fixtureembedding {
+          |      apiKey = "vk-test-key"
+          |      model = "fixture-embed-small"
+          |    }
           |  }
           |}
           |""".stripMargin
 
-      val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
+      val error = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon)).left.value
 
-      result.isLeft shouldBe true
-      val error = result.left.value
-      // The registry's own message: it names the registered providers and the scan that
-      // found them, so "never added the dependency" is distinguishable from "module failed".
-      error.message should include("is not registered")
-      error.message should include("Registered embedding providers")
-      error.message should include("cohere")
+      error.message shouldBe
+        "llm4s.embeddings.fixtureembedding.model ('fixture-embed-small') is no longer read: set EMBEDDING_MODEL " +
+        "(llm4s.embeddings.model) to fixtureembedding/<model>, e.g. fixtureembedding/fixture-embed-small, and remove " +
+        "llm4s.embeddings.fixtureembedding.model"
     }
 
-    "fail with clear error when neither model nor provider is set" in {
+    "ignore a blank model in the selected provider's block, as an unset ${?VAR} leaves it" in {
+      val hocon =
+        """
+          |llm4s {
+          |  embeddings {
+          |    model = "fixtureembedding/fixture-embed-large"
+          |    fixtureembedding {
+          |      apiKey = "vk-test-key"
+          |      model = " "
+          |    }
+          |  }
+          |}
+          |""".stripMargin
+
+      EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon)).value.model shouldBe
+        ModelName("fixture-embed-large")
+    }
+
+    "fail with clear error when no model is set" in {
       val hocon =
         """
           |llm4s {
@@ -152,7 +171,7 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
       val error = result.left.value
       error.message should include("Missing embedding config")
       error.message should include("EMBEDDING_MODEL")
-      error.message should include("EMBEDDING_PROVIDER")
+      (error.message should not).include("EMBEDDING_PROVIDER")
     }
   }
 
@@ -183,27 +202,6 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
       error.message should include("set apiKey under llm4s.embeddings.fixtureembedding in application.conf")
       error.message should include("FIXTURE_EMBEDDING_API_KEY")
     }
-
-    "fail with clear error when the model is missing in legacy mode" in {
-      val hocon =
-        """
-          |llm4s {
-          |  embeddings {
-          |    provider = "fixtureembedding"
-          |    fixtureembedding {
-          |      apiKey = "vk-test"
-          |    }
-          |  }
-          |}
-          |""".stripMargin
-
-      val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
-
-      result.isLeft shouldBe true
-      val error = result.left.value
-      error.message should include("Missing fixtureembedding embeddings model")
-      error.message should include("FIXTURE_EMBEDDING_MODEL")
-    }
   }
 
   // --------------------------------------------------------------------------
@@ -228,71 +226,7 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
       val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
       result.isRight shouldBe true
-      result.value._2.baseUrl shouldBe "https://fixtureembedding.invalid/v1"
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // Local Embedding Models Tests
-  // --------------------------------------------------------------------------
-
-  "EmbeddingsConfigLoader.loadLocalModels" should {
-
-    "successfully load local models configuration" in {
-      val hocon =
-        """
-          |llm4s {
-          |  embeddings {
-          |    localModels {
-          |      imageModel = "clip-ViT-B-32"
-          |      audioModel = "whisper-large"
-          |      videoModel = "video-clip-v1"
-          |    }
-          |  }
-          |}
-          |""".stripMargin
-
-      val result = EmbeddingsConfigLoader.loadLocalModels(ConfigSource.string(hocon))
-
-      result.isRight shouldBe true
-      val models = result.value
-      models.imageModel shouldBe "clip-ViT-B-32"
-      models.audioModel shouldBe "whisper-large"
-      models.videoModel shouldBe "video-clip-v1"
-    }
-
-    "fail with clear error when localModels section is missing required fields" in {
-      val hocon =
-        """
-          |llm4s {
-          |  embeddings {
-          |    localModels {
-          |      imageModel = "clip"
-          |    }
-          |  }
-          |}
-          |""".stripMargin
-
-      val result = EmbeddingsConfigLoader.loadLocalModels(ConfigSource.string(hocon))
-
-      result.isLeft shouldBe true
-      val error = result.left.value
-      error.message should include("Failed to load llm4s embeddings localModels via PureConfig")
-    }
-
-    "fail with clear error when localModels section is completely missing" in {
-      val hocon =
-        """
-          |llm4s {
-          |  embeddings {
-          |  }
-          |}
-          |""".stripMargin
-
-      val result = EmbeddingsConfigLoader.loadLocalModels(ConfigSource.string(hocon))
-
-      result.isLeft shouldBe true
-      result.left.value.message should include("Failed to load llm4s embeddings localModels via PureConfig")
+      result.value.baseUrl.asUrl shouldBe "https://fixtureembedding.invalid/v1"
     }
   }
 
@@ -302,7 +236,7 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
 
   "EmbeddingsConfigLoader precedence" should {
 
-    "prefer unified model format over legacy provider when both are set" in {
+    "ignore the removed provider setting when a model is set" in {
       val hocon =
         """
           |llm4s {
@@ -325,10 +259,10 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
       val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
       result.isRight shouldBe true
-      val (provider, cfg) = result.value
+      val cfg = result.value
       // Unified format should take precedence
-      provider shouldBe "fixtureembedding"
-      cfg.model shouldBe "fixture-embed-large"
+      cfg.providerId.asString shouldBe "fixtureembedding"
+      cfg.model.asString shouldBe "fixture-embed-large"
     }
   }
 
@@ -409,7 +343,7 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
       val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
       result.isRight shouldBe true
-      result.value._2.model shouldBe "fixture-embed-small"
+      result.value.model.asString shouldBe "fixture-embed-small"
     }
 
     "trim whitespace from API keys" in {
@@ -428,7 +362,7 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
       val result = EmbeddingsConfigLoader.loadProvider(ConfigSource.string(hocon))
 
       result.isRight shouldBe true
-      result.value._2.apiKey shouldBe "vk-trimmed"
+      result.value.apiKey.map(_.reveal) shouldBe Some("vk-trimmed")
     }
 
     "treat empty model string as missing" in {
@@ -445,6 +379,53 @@ class EmbeddingsConfigLoaderSpec extends AnyWordSpec with Matchers with EitherVa
 
       result.isLeft shouldBe true
       result.left.value.message should include("Missing embedding config")
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // A model the caller names (#1781): `Llm4sConfig.embeddingsFor`
+  // --------------------------------------------------------------------------
+
+  "EmbeddingsConfigLoader.loadProviderFor" should {
+
+    val keyOnly = """llm4s.embeddings.fixtureembedding.apiKey = "vk-test-key""""
+
+    "load the named model's provider section and key, with no llm4s.embeddings.model set" in {
+      val cfg =
+        Llm4sConfig.embeddingsFor(ConfigSource.string(keyOnly), "fixtureembedding/fixture-embed-large").value
+      cfg.providerId.asString shouldBe "fixtureembedding"
+      cfg.model.asString shouldBe "fixture-embed-large"
+      cfg.apiKey.map(_.reveal) shouldBe Some("vk-test-key")
+      cfg.baseUrl.asUrl shouldBe "https://fixtureembedding.invalid/v1"
+    }
+
+    "use the named model over the one llm4s.embeddings.model selects, and take an alias in any case" in {
+      val hocon = s"""$keyOnly\nllm4s.embeddings.model = "fixtureembedding/fixture-embed-small""""
+      EmbeddingsConfigLoader
+        .loadProviderFor(ConfigSource.string(hocon), " Fixture-Embedding-AI/fixture-embed-large ")
+        .value shouldBe EmbeddingsConfigLoader
+        .loadProvider(ConfigSource.string(hocon))
+        .value
+        .withModel(ModelName("fixture-embed-large"))
+    }
+
+    "refuse a model that is not provider/model" in {
+      Seq("fixture-embed-large", "fixtureembedding/", "/fixture-embed-large", "", null).foreach { spec =>
+        val error = EmbeddingsConfigLoader.loadProviderFor(ConfigSource.string(keyOnly), spec).left.value
+        withClue(String.valueOf(spec))(error.message should include("Expected 'provider/model'"))
+      }
+    }
+
+    "report an unregistered provider without naming a config key it did not come from" in {
+      val error =
+        EmbeddingsConfigLoader.loadProviderFor(ConfigSource.string(keyOnly), "nosuchprovider/model").left.value
+      error.message should include("'nosuchprovider' is not registered")
+      (error.message should not).include("(from ")
+    }
+
+    "refuse a provider with no key, naming its variable" in {
+      val error = EmbeddingsConfigLoader.loadProviderFor(ConfigSource.string(""), "fixtureembedding/x").left.value
+      error.message should include("FIXTURE_EMBEDDING_API_KEY")
     }
   }
 }

@@ -1,5 +1,6 @@
 package org.llm4s.agent.guardrails.builtin
 
+import org.llm4s.annotation.Experimental
 import org.llm4s.agent.guardrails.OutputGuardrail
 import org.llm4s.error.ValidationError
 import org.llm4s.types.Result
@@ -12,12 +13,14 @@ import scala.util.matching.Regex
  * Represents the detected or expected tone of text content.
  * Used by [[ToneValidator]] to enforce tone requirements on LLM output.
  */
+@Experimental
 sealed trait Tone {
 
   /** The tone's display name, as it appears in [[ToneValidator]]'s error and description text. */
   def name: String
 }
 
+@Experimental
 object Tone {
 
   /** Business-appropriate language (e.g. "please", "thank you", "regards"). */
@@ -45,7 +48,7 @@ object Tone {
 /**
  * Rejects LLM output whose detected [[Tone]] is not in an allowed set.
  *
- * An [[OutputGuardrail]] only: it checks what the model says, not what the user sends. Detection is a fixed
+ * An [[org.llm4s.agent.guardrails.OutputGuardrail OutputGuardrail]] only: it checks what the model says, not what the user sends. Detection is a fixed
  * keyword heuristic with no model call, so it is fast and deterministic, and it is crude. For a judgement that
  * understands context, use [[LLMToneGuardrail]] instead.
  *
@@ -96,11 +99,12 @@ object Tone {
  * calm.validate("Please find the report attached.") // Right(...): Professional
  * calm.validate("Hey, that is cool.")               // Left(ValidationError): Casual is not allowed
  *
- * agent.run(query, tools, outputGuardrails = Seq(customerFacing))
+ * Agent.builder("assistant", client).withOutputGuardrails(customerFacing).build()
  * }}}
  *
  * @param allowedTones The tones that pass. An empty set rejects everything; `Tone.all` accepts everything.
  */
+@Experimental
 class ToneValidator(allowedTones: Set[Tone]) extends OutputGuardrail {
 
   /**
@@ -175,6 +179,7 @@ class ToneValidator(allowedTones: Set[Tone]) extends OutputGuardrail {
   )
 }
 
+@Experimental
 object ToneValidator {
 
   private def wholeWords(words: String*): Regex = s"\\b(${words.mkString("|")})\\b".r

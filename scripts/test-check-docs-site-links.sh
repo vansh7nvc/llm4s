@@ -72,6 +72,15 @@ expect_pass "relative links resolve against the page URL, with and without .html
 new_case; page t '[a](/guide/a) [g](/guide/) [h](/) [x](/guide/a.html) [dir](/guide)'
 expect_pass "site-absolute links, the directory index and the root permalink resolve"
 
+new_case; page t '[a](https://llm4s.org/guide/a#intro) [g](https://llm4s.org/guide/) [ext](https://example.com/x)'
+expect_pass "a link to the site's own origin (https://llm4s.org/...) resolves as the site-absolute path"
+
+new_case; page t '[a](https://llm4s.org/guide/a#no-such-heading)'
+expect_fail "a link to the site's own origin with a stale anchor fails" "-> https://llm4s.org/guide/a#no-such-heading (stale-anchor)"
+
+new_case; page t '[n](https://llm4s.org/guide/nothing-here)'
+expect_fail "a link to a missing page of the site's own origin fails" "-> https://llm4s.org/guide/nothing-here (page-missing)"
+
 new_case; page t '[i](index) [gi](/guide/index) [ri](/index) [ih](index.html)'
 expect_pass "an (index) link to a directory index page resolves, as does /index for the root permalink"
 
@@ -87,6 +96,15 @@ expect_fail "an (index) link under a page that is not an index still fails" "-> 
 new_case; page t '[i](a#intro) [i2](a#intro-1) [s](a#setup-steps-v2) [c](a#uses-config-here) [m](#my-section)
 ## My section'
 expect_pass "anchors: headings, the repeat suffix, punctuation, inline code, and the page's own headings"
+
+new_case; mkdir -p "$C/docs/_data"
+printf 'categories:\n  - name: "Agents"\n    anchor: "agent-examples"\n    aliases: ["agents-old"]\n    samples:\n      - name: "X"\n        anchor: "x-sample"\n' > "$C/docs/_data/samples.yml"
+printf -- '---\ntitle: E\n---\n# E\n\n{%% include samples-catalogue.md %%}\n' > "$C/docs/guide/e.md"
+page t '[a](e#agent-examples) [o](e#agents-old) [x](e#x-sample)'
+expect_pass "a page that includes the sample catalogue has the anchors of docs/_data/samples.yml"
+
+page t '[x](e#not-a-sample) [y](a#x-sample)'
+expect_fail "a catalogue anchor that is not in the data, or on a page without the include, is stale" "-> e#not-a-sample (stale-anchor)"
 
 new_case; page t '[img](/img/x.png) [ext](https://example.org/x) [m](mailto:a@b.c) [t](tel:1) [l](/guide/{{ page.x }}) [s](/scaladoc/) [sd](/scaladoc/org/llm4s/index.html)'
 expect_pass "assets pass; external, mailto, Liquid and the generated /scaladoc/ are skipped"
@@ -106,6 +124,21 @@ expect_pass "a relative link on a permalink page resolves against the permalink 
 
 new_case; printf -- '---\npermalink: /pp/\n---\n# P\n[sib](b)\n' > "$C/docs/p.md"
 expect_fail "a permalink page's sibling link is read under the permalink (/pp/b)" "NEW BROKEN LINK docs/p.md:5 -> b (page-missing)"
+
+new_case; printf -- '---\ntitle: A\nredirect_from:\n  - /old/merged\n  - /old/dir/\n---\n# A\n\n## Intro\n' > "$C/docs/guide/a.md"
+page t '[m](/old/merged) [h](/old/merged.html) [d](/old/dir/) [n](/old/dir) [i](/old/dir/index.html) [x](/old/merged#intro)'
+expect_pass "a redirect_from URL reaches its page, with the page's anchors"
+
+new_case; printf -- '---\ntitle: A\nredirect_from: [/old/one, "/old/two.html"]\n---\n# A\n' > "$C/docs/guide/a.md"
+printf -- '---\ntitle: B\nredirect_from:\n- /old/three\n- old/four/\nlayout: page\n---\n# B\n' > "$C/docs/guide/b.md"
+printf -- '---\ntitle: C\nredirect_from: [\n  /old/five,\n  /old/six\n]\n---\n# C\n' > "$C/docs/guide/sub/c.md"
+printf -- '---\ntitle: R\nredirect_from: /old/seven\n---\n# R\n' > "$C/docs/r.md"
+page t '[1](/old/one) [2](/old/two) [3](/old/three.html) [4](/old/four/) [5](/old/five) [6](/old/six) [7](/old/seven)'
+expect_pass "redirect_from as a flow sequence, a column-one block list, a multi-line flow sequence and a single value"
+
+new_case; printf -- '---\ntitle: A\nredirect_from:\n  - /old/merged\n---\n# A\n' > "$C/docs/guide/a.md"
+page t '[x](/old/merged#nope) [y](/old/other)'
+expect_fail "a redirect_from URL has only its page's anchors, and names no other URL" "NEW BROKEN LINK docs/guide/t.md:4 -> /old/merged#nope (stale-anchor)"
 
 # ---- broken links, each with its cause
 new_case; page t 'line one
@@ -199,9 +232,53 @@ if [ "$RC" -eq 2 ]; then pass "a missing docs directory is a usage error (exit 2
 run_check --frobnicate
 if [ "$RC" -eq 2 ]; then pass "an unknown flag is a usage error (exit 2)"; else fail "unknown flag" "expected exit 2, got $RC"; fi
 
+# ---- md-extension links can never be baselined (#1575)
+new_case; page t '[x](../guide/a.md#intro) [y](sub/c.md) [z](index.md)'
+run_check
+if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -qF -- "-> ../guide/a.md#intro (md-extension)" \
+   && printf '%s' "$OUT" | grep -qF -- "-> sub/c.md (md-extension)" \
+   && printf '%s' "$OUT" | grep -qF -- "-> index.md (md-extension)"; then
+  pass "a .md link fails with or without an anchor, into a subdirectory and to an index page"
+else fail "md-extension forms" "expected all three links reported as md-extension"; fi
+
+new_case; page t '[x](a.md#intro)'; printf 'docs/guide/t.md -> a.md#intro\n' > "$C/baseline.txt"
+expect_fail "a .md link fails even when it is listed in the baseline" "MD-EXTENSION LINK IN BASELINE docs/guide/t.md:4 -> a.md#intro (md-extension)"
+
+new_case; page t '[x](a.md) [gone](nothing-here)'
+run_check --update-baseline
+if [ "$RC" -eq 0 ] && grep -qxF 'docs/guide/t.md -> nothing-here' "$C/baseline.txt" \
+   && ! grep -qF 'a.md' "$C/baseline.txt" && printf '%s' "$OUT" | grep -qF "left out 1 md-extension link(s)"; then
+  run_check
+  if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -qF "NEW BROKEN LINK docs/guide/t.md:4 -> a.md (md-extension)"; then
+    pass "--update-baseline leaves .md links out, so the check still fails on them"
+  else fail "--update-baseline md-extension" "the check must still fail on the .md link"; fi
+else fail "--update-baseline md-extension" "the baseline must keep the other link and leave the .md link out"; fi
+
+new_case; page t '[x](a#intro) [y](sub/c) [z](./)'
+expect_pass "the same links without .md pass"
+
 # ---- files the site does not serve
 new_case; printf -- '---\ntitle: S\n---\n# S\n' > "$C/docs/_hidden.md"; page t '[h](_hidden) [g](/Gemfile)'
 expect_fail "files under an underscore name and the _config.yml exclude list are not served" "(page-missing)"
+
+# ---- news posts (#2319): docs/_posts is checked, and a post is served at /news/YYYY/MM/DD/<slug>/
+post() { # FILE BODY [EXTRA_FRONT_MATTER]
+  mkdir -p "$C/docs/_posts"
+  printf -- '---\ntitle: P\n%s---\n%s\n' "${3:-}" "$2" > "$C/docs/_posts/$1"
+}
+new_case; post 2026-10-15-llm4s-1.0.0.md '# P
+
+## Install
+
+[a](/guide/a#intro) [n](#install)'; page t '[p](/news/2026/10/15/llm4s-1.0.0/#install) [q](/news/2026/10/15/llm4s-1.0.0/)'
+expect_pass "a post's links are checked, and links to a post by its /news/ URL pass"
+
+new_case; post 2026-10-15-x.md '[b](/guide/nope)'
+expect_fail "a broken link in a post fails" "NEW BROKEN LINK docs/_posts/2026-10-15-x.md:4 -> /guide/nope (page-missing)"
+
+new_case; post 2026-10-15-x.md 'x' 'date: 2026-10-16 08:00:00 +0000
+'; page t '[p](/news/2026/10/16/x/) [q](/news/2026/10/15/x/)'
+expect_fail "a post's date front matter sets its URL" "NEW BROKEN LINK docs/guide/t.md:4 -> /news/2026/10/15/x/ (page-missing)"
 
 echo
 if [ "$FAILURES" -eq 0 ]; then echo "All $CASE docs-link cases passed"; else echo "$FAILURES failure(s)"; exit 1; fi

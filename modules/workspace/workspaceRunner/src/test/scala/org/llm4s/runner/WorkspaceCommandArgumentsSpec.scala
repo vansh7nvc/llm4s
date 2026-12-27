@@ -116,6 +116,9 @@ class WorkspaceCommandArgumentsSpec extends AnyFlatSpec with Matchers {
     runs(ws, "uniq a.txt").stdout shouldBe "b\na\nc\n"
     runs(ws, "uniq -c a.txt").stdout should include("2 a")
     runs(ws, "uniq -s 0 a.txt").stdout shouldBe "b\na\nc\n"
+    runs(ws, "uniq --skip-chars 0 a.txt").stdout shouldBe "b\na\nc\n"
+    runs(ws, "uniq --count a.txt").stdout should include("2 a")
+    runs(ws, "find . -links 1 -name a.txt").stdout should include("a.txt")
     runs(ws, "diff a.txt b.txt").stdout shouldBe ""
     runs(ws, "ls sub").stdout should include("Main.scala")
     runs(ws, "ls -R .").stdout should include("Main.scala")
@@ -920,6 +923,30 @@ class WorkspaceCommandArgumentsSpec extends AnyFlatSpec with Matchers {
     refuses(ws, "git branch --format x evil", ArgumentNotAllowed)
   }
 
+  it should "not read a --list or -l that another option takes as its value as git branch's listing mode" in
+    inWorkspace { fx =>
+      gitRepo(fx)
+      val ws = fx.interface(ReadOnly)
+      Seq(
+        "git branch --format --list evil",
+        "git branch --sort -l evil",
+        "git branch --sort -al evil",
+        "git branch --contains --list evil",
+        "git branch --points-at -l evil",
+        "git branch --format --list --sort -l evil",
+        "git branch -- --list evil",
+        "git branch -- -l evil",
+        "git branch evil -- --list"
+      ).foreach(refuses(ws, _, ArgumentNotAllowed))
+      Files.exists(fx.root.resolve(".git/refs/heads/evil")) shouldBe false
+      runs(ws, "git branch --sort=refname --list 'ma*'")
+      runs(ws, "git branch --format=x --list 'ma*'")
+      runs(ws, "git branch --sort refname --list 'ma*'")
+      runs(ws, "git branch 'ma*' --list")
+      runs(ws, "git branch -al 'ma*'")
+      runs(ws, "git branch --list -- 'ma*'")
+    }
+
   // ---------------------------------------------------------------------------------------------------------------
   // Refused environment
 
@@ -1042,6 +1069,100 @@ class WorkspaceCommandArgumentsSpec extends AnyFlatSpec with Matchers {
     refusal("dir", "*.txt") shouldBe None
     refusal("echo", "Hello,", "world", "(a=b)") shouldBe None
     refusal("findstr", "x", "a,b.txt") shouldBe None
+  }
+
+  it should "judge every part of a built-in's argument that cmd.exe reads as a name (#3052)" in inWorkspace { fx =>
+    // `copy` splits a source at `+` and concatenates the parts, and a built-in reads an unquoted `/` inside an
+    // argument as a switch, so `a.txt+../outside/secret.txt` reads `../outside/secret.txt` and `../workspace`
+    // names `..`, while the whole argument reads as a path inside the workspace.
+    val root = fx.root.toRealPath()
+    def refusal(program: String, args: String*) =
+      CommandPolicy.refusal(program, args, isWindows = true, root, root, Map.empty).map(_.code)
+    Seq(
+      Seq("copy", "a.txt+../outside/secret.txt", "c.txt"),
+      Seq("copy", "a.txt+sub/../../outside/secret.txt", "c.txt"),
+      Seq("copy", "a.txt", "c.txt+../outside/secret.txt"),
+      Seq("copy", "a.txt+b.txt+../outside/secret.txt", "c.txt"),
+      Seq("copy", "/b", "a.txt+../outside/secret.txt", "c.txt"),
+      Seq("copy", "../outside/secret.txt+a.txt", "c.txt"),
+      Seq("type", "a.txt+../outside/secret.txt"),
+      Seq("dir", "a+.."),
+      Seq("dir", "../workspace"),
+      Seq("type", "../workspace/a.txt"),
+      Seq("copy", "../workspace/a.txt", "c.txt"),
+      Seq("move", "a.txt", "../workspace/m.txt"),
+      Seq("copy", "a.txt+../workspace/b.txt", "c.txt"),
+      Seq("type", "//server/share/x"),
+      Seq("copy", "a.txt+//server/share/x", "c.txt")
+    ).foreach { command =>
+      withClue(s"${command.mkString(" ")}: ") {
+        refusal(command.head, command.tail: _*) shouldBe Some(PathEscape)
+      }
+    }
+    // Each part is also held to the device and trailing-dot rules, and a write may not reach `.git` through one
+    refusal("copy", "con+a.txt", "c.txt") shouldBe Some(ArgumentNotAllowed)
+    refusal("copy", "a.txt+nul", "c.txt") shouldBe Some(ArgumentNotAllowed)
+    refusal("copy", "a.txt", "c.txt+.git/config") shouldBe Some(ArgumentNotAllowed)
+    // Controls: concatenation inside the workspace, a name holding `+`, a name before a switch, and a program that is
+    // not a built-in, which gets its arguments from the C runtime and opens `a+b.txt` whole
+    refusal("copy", "a.txt+b.txt", "c.txt") shouldBe None
+    refusal("copy", "/b", "a.txt+sub/Main.scala", "c.txt") shouldBe None
+    refusal("copy", "a.txt", "+", "b.txt", "c.txt") shouldBe None
+    refusal("type", "c++.txt") shouldBe None
+    refusal("dir", "sub/w") shouldBe None
+    refusal("findstr", "x", "a+b.txt") shouldBe None
+    refusal("findstr", "x", "../workspace/a.txt") shouldBe None
+    // Off Windows nothing goes through cmd.exe, and `cp` opens its operands whole
+    CommandPolicy.refusal("cp", Seq("a.txt+../outside/x", "c.txt"), isWindows = false, root, root, Map.empty) shouldBe
+      None
+  }
+
+  it should "judge every part of a built-in's argument through executeCommand too (#3052)" in inWorkspace { fx =>
+    val rw = fx.interface(ReadWrite, windows = true)
+    refuses(rw, "copy a.txt+../outside/secret.txt c.txt", PathEscape)
+    refuses(rw, "copy a.txt + b.txt+../outside/secret.txt c.txt", PathEscape)
+    refuses(fx.interface(ReadOnly, windows = true), "dir ../workspace", PathEscape)
+    passesPolicy(rw, "copy a.txt+b.txt c.txt")
+  }
+
+  it should "refuse a copy whose '+' part is a root-relative, drive, UNC or device path on a Windows host (#3052)" in
+    inWorkspace { fx =>
+      assume(isWindowsHost, "these are paths only on Windows")
+      val rw    = fx.interface(ReadWrite, windows = true)
+      val out   = fx.outside.toString
+      val drive = fx.root.getRoot.toString.take(2) // `C:`
+      val other = if (drive.equalsIgnoreCase("Z:")) "Y:" else "Z:"
+      Seq(
+        "copy 'a.txt+\\Windows\\win.ini' c.txt",
+        s"copy 'a.txt+\\${out.drop(3)}\\secret.txt' c.txt", // root-relative: the workspace's drive
+        s"copy 'a.txt+$out\\secret.txt' c.txt",
+        s"copy 'a.txt+$drive..\\outside\\secret.txt' c.txt", // drive-relative from the working directory
+        s"copy 'a.txt+${other}secret.txt' c.txt",            // drive-relative on another drive
+        "copy 'a.txt+\\\\server\\share\\secret.txt' c.txt",
+        "copy 'a.txt+\\\\?\\UNC\\server\\share\\secret.txt' c.txt",
+        s"copy 'a.txt+\\\\?\\$out\\secret.txt' c.txt",
+        s"copy 'a.txt+\\\\.\\$out\\secret.txt' c.txt",
+        s"copy 'a.txt+\\??\\$out\\secret.txt' c.txt",
+        s"copy a.txt 'c.txt+$out\\secret.txt'",
+        "copy '..\\workspace\\a.txt+..\\outside\\secret.txt' c.txt",
+        s"type 'a.txt+$out\\secret.txt'"
+      ).foreach(command => refuses(rw, command, PathEscape))
+      // `dir ..\\outside/..\\workspace` reads `..\\outside` and a switch; the whole argument names the workspace
+      refuses(rw, "dir '..\\outside/..\\workspace'", PathEscape)
+      // A UNC or device path anywhere is refused without being looked up, so no host it names is contacted
+      Seq("type '\\\\server\\share\\x'", "type //server/share/x", "copy a.txt+//server/share/x c.txt")
+        .foreach(command => refuses(rw, command, PathEscape))
+    }
+
+  it should "concatenate only the workspace's files with copy on a Windows host (#3052)" in inWorkspace { fx =>
+    assume(isWindowsHost, "cmd.exe runs the built-ins only on Windows")
+    val rw = fx.interface(ReadWrite, windows = true)
+    refuses(rw, s"copy 'a.txt+${fx.outside}\\secret.txt' out.txt", PathEscape)
+    Files.exists(fx.root.resolve("out.txt")) shouldBe false
+    val copied = rw.executeCommand("copy /b a.txt+b.txt c.txt", None, Some(30.seconds), None)
+    withClue(s"stderr: ${copied.stderr}\n")(copied.exitCode shouldBe 0)
+    new String(Files.readAllBytes(fx.root.resolve("c.txt")), StandardCharsets.UTF_8) shouldBe
+      "b\na\na\nc\nb\na\na\nc\n"
   }
 
   it should "type only the checked file when a delimiter is refused on a Windows host" in inWorkspace { fx =>
@@ -1316,6 +1437,9 @@ class WorkspaceCommandArgumentsSpec extends AnyFlatSpec with Matchers {
     val out                       = fx.outside.toString
     windows("findstr", s"/G:$out\\secret.txt", "a.txt") shouldBe Some(PathEscape)
     windows("findstr", "/G:C:\\x", "a.txt") shouldBe Some(PathEscape)
+    windows("findstr", s"/IG:$out\\secret.txt", "a.txt") shouldBe Some(PathEscape)
+    windows("findstr", "/IG:C:\\x", "a.txt") shouldBe Some(PathEscape)
+    windows("findstr", "/IG:C:..\\secret.txt", "a.txt") shouldBe Some(PathEscape)
     windows("findstr", s"/D:$out", "x", "*.txt") shouldBe Some(PathEscape)
   }
 
@@ -1338,6 +1462,9 @@ class WorkspaceCommandArgumentsSpec extends AnyFlatSpec with Matchers {
       Seq("findstr", "/I", "/C:foo", "a.txt"),
       Seq("findstr", "/i", "/c:foo", "a.txt"),
       Seq("findstr", "/IC:foo", "a.txt"),
+      Seq("findstr", "/ic:foo", "a.txt"),
+      Seq("findstr", "/ILC:foo", "a.txt"),
+      Seq("findstr", "/IG:a.txt", "b.txt"),
       Seq("findstr", "/B", "/E", "/L", "/R", "/S", "/I", "/X", "/V", "/N", "/M", "/O", "/P", "x", "a.txt"),
       Seq("findstr", "/BELRSIXVNMOP", "x", "a.txt"),
       Seq("findstr", "/OFF", "x", "a.txt"),
@@ -1659,6 +1786,11 @@ object WorkspaceCommandArgumentsSpec {
     "find . -follow -name a.txt",
     "find -L . -name a.txt",
     "find -HL . -name a.txt",
+    // BSD find's `-f path` in the cluster: `-L` is already set when `-f` takes the rest, or the next argument
+    "find -Lf . . -name a.txt",
+    "find -Lf. . -name a.txt",
+    "find -sLf . -- -name a.txt",
+    "find -Lq . -name a.txt",
     "find . -name x -- -delete",
     // git: a subcommand that is not a read, a global option, an option that writes a file or runs a program
     "git clean -n",
@@ -1702,6 +1834,26 @@ object WorkspaceCommandArgumentsSpec {
     "git branch -c main other",
     "git branch --set-upstream-to=x",
     "git branch --edit-description",
+    // git: help runs the manual viewer the repository's configuration names (#3047)
+    "git --help",
+    "git -h",
+    "git ls-files --help",
+    "git ls-files -h",
+    "git ls-files --help-all",
+    "git ls-tree --help",
+    "git ls-tree -h HEAD",
+    "git rev-parse --help",
+    "git rev-parse -h",
+    "git status --help",
+    "git log --help",
+    "git log -1 --help",
+    "git show -h",
+    "git diff --help",
+    "git grep --help",
+    "git blame --help",
+    "git branch --help",
+    "git branch -h",
+    "git --no-pager ls-files --help",
     // sort: writes a file, runs a program, reads names from a file
     "sort -o out.txt a.txt",
     "sort -ro out.txt a.txt",
@@ -1718,6 +1870,8 @@ object WorkspaceCommandArgumentsSpec {
     "uniq -f 1 a.txt out.txt",
     "uniq -f1 a.txt out.txt",
     "uniq --skip-fields 1 a.txt out.txt",
+    // `--c` is `--count` to BSD uniq, not an abbreviation of `--check-chars` that takes `a.txt` as its value
+    "uniq --c a.txt out.txt",
     "uniq -- a.txt out.txt",
     "uniq - out.txt",
     // wc: reads the names of the files to count from a file

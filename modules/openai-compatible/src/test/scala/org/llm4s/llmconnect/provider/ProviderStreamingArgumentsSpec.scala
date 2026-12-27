@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import com.sun.net.httpserver.HttpServer
 import org.llm4s.llmconnect.config.{ DeepSeekConfig, OpenAIConfig, ZaiConfig }
 import org.llm4s.llmconnect.model.{ CompletionOptions, Conversation, UserMessage }
@@ -61,7 +64,7 @@ final class ProviderStreamingArgumentsSpec extends AnyFlatSpec with Matchers {
   private def withSseServer(payload: String)(test: String => Unit): Unit =
     scala.util.Using.resource(new SseServerResource(payload))(resource => test(resource.baseUrl))
 
-  "OpenRouterClient" should "preserve invalid tool-call arguments as raw string" in {
+  "OpenRouterClient" should "pass argument fragments on as raw strings, and fail the calls they never complete (RFC 0009)" in {
     val payload = ssePayload(
       Seq(
         toolCallEvent("call-1", ""),
@@ -71,10 +74,10 @@ final class ProviderStreamingArgumentsSpec extends AnyFlatSpec with Matchers {
 
     withSseServer(payload) { baseUrl =>
       val config = OpenAIConfig(
-        apiKey = "test-key",
-        model = "test-model",
+        apiKey = Secret("test-key"),
+        model = ModelName("test-model"),
         organization = None,
-        baseUrl = baseUrl,
+        baseUrl = BaseUrl(baseUrl),
         contextWindow = 8192,
         reserveCompletion = 4096
       )
@@ -84,16 +87,15 @@ final class ProviderStreamingArgumentsSpec extends AnyFlatSpec with Matchers {
 
       val result = client.streamComplete(
         Conversation(Seq(UserMessage("hello"))),
-        CompletionOptions(),
-        chunk => chunk.toolCall.foreach(tc => captured += tc.arguments)
-      )
+        CompletionOptions()
+      )(chunk => chunk.toolCallDelta.foreach(tc => captured += tc.arguments))
 
-      result.isRight shouldBe true
+      result.left.map(_.message.contains("malformed tool call")) shouldBe Left(true)
       captured.toList shouldBe List(ujson.Obj(), ujson.Str("{not json"))
     }
   }
 
-  "ZaiClient" should "preserve invalid tool-call arguments as raw string" in {
+  "ZaiClient" should "pass argument fragments on as raw strings, and fail the calls they never complete (RFC 0009)" in {
     val payload = ssePayload(
       Seq(
         toolCallEvent("call-1", ""),
@@ -103,9 +105,9 @@ final class ProviderStreamingArgumentsSpec extends AnyFlatSpec with Matchers {
 
     withSseServer(payload) { baseUrl =>
       val config = ZaiConfig(
-        apiKey = "test-key",
-        model = "test-model",
-        baseUrl = baseUrl,
+        apiKey = Secret("test-key"),
+        model = ModelName("test-model"),
+        baseUrl = BaseUrl(baseUrl),
         contextWindow = 8192,
         reserveCompletion = 4096
       )
@@ -115,16 +117,15 @@ final class ProviderStreamingArgumentsSpec extends AnyFlatSpec with Matchers {
 
       val result = client.streamComplete(
         Conversation(Seq(UserMessage("hello"))),
-        CompletionOptions(),
-        chunk => chunk.toolCall.foreach(tc => captured += tc.arguments)
-      )
+        CompletionOptions()
+      )(chunk => chunk.toolCallDelta.foreach(tc => captured += tc.arguments))
 
-      result.isRight shouldBe true
+      result.left.map(_.message.contains("malformed tool call")) shouldBe Left(true)
       captured.toList shouldBe List(ujson.Obj(), ujson.Str("{not json"))
     }
   }
 
-  "DeepSeekClient" should "preserve invalid tool-call arguments as raw string" in {
+  "DeepSeekClient" should "pass argument fragments on as raw strings, and fail the calls they never complete (RFC 0009)" in {
     val payload = ssePayload(
       Seq(
         toolCallEvent("call-1", ""),
@@ -134,9 +135,9 @@ final class ProviderStreamingArgumentsSpec extends AnyFlatSpec with Matchers {
 
     withSseServer(payload) { baseUrl =>
       val config = DeepSeekConfig(
-        apiKey = "test-key",
-        model = "test-model",
-        baseUrl = baseUrl,
+        apiKey = Secret("test-key"),
+        model = ModelName("test-model"),
+        baseUrl = BaseUrl(baseUrl),
         contextWindow = 8192,
         reserveCompletion = 4096
       )
@@ -146,11 +147,10 @@ final class ProviderStreamingArgumentsSpec extends AnyFlatSpec with Matchers {
 
       val result = client.streamComplete(
         Conversation(Seq(UserMessage("hello"))),
-        CompletionOptions(),
-        chunk => chunk.toolCall.foreach(tc => captured += tc.arguments)
-      )
+        CompletionOptions()
+      )(chunk => chunk.toolCallDelta.foreach(tc => captured += tc.arguments))
 
-      result.isRight shouldBe true
+      result.left.map(_.message.contains("malformed tool call")) shouldBe Left(true)
       captured.toList shouldBe List(ujson.Obj(), ujson.Str("{not json"))
     }
   }

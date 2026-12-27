@@ -21,9 +21,20 @@ import java.util.function.{ Consumer, Function => JFunction }
  *       .ifFailure(e -> System.err.println(e.getMessage()));
  * }}}
  */
-final class LlmResult[A] private (private val underlying: Result[A]) {
+final class LlmResult[A] private[javaapi] (token: FacadeToken, private val underlying: Result[A]) {
 
+  FacadeToken.check(token, "LlmResult")
+
+  /**
+   * Returns `true` if this result holds a value, so [[get]] returns it without throwing. Exactly one of
+   * `isSuccess` and [[isFailure]] is `true`.
+   */
   def isSuccess: Boolean = underlying.isRight
+
+  /**
+   * Returns `true` if this result holds an error, so [[get]] throws [[LlmException]] and [[getError]] returns it.
+   * Exactly one of [[isSuccess]] and `isFailure` is `true`.
+   */
   def isFailure: Boolean = underlying.isLeft
 
   /** Returns the value on success, or throws [[LlmException]] on failure. */
@@ -68,7 +79,7 @@ final class LlmResult[A] private (private val underlying: Result[A]) {
 
   /** Transforms the success value; failures pass through unchanged. */
   def map[B](f: JFunction[A, B]): LlmResult[B] =
-    new LlmResult(underlying.map(a => f.apply(a)))
+    new LlmResult(FacadeToken.INSTANCE, underlying.map(a => f.apply(a)))
 
   /**
    * Returns `Optional.of(value)` on success, `Optional.empty()` on failure, and also
@@ -89,8 +100,10 @@ final class LlmResult[A] private (private val underlying: Result[A]) {
 }
 
 object LlmResult {
-  def success[A](value: A): LlmResult[A]        = new LlmResult(Right(value))
-  def failure[A](error: LLMError): LlmResult[A] = new LlmResult(Left(error))
 
-  private[javaapi] def from[A](result: Result[A]): LlmResult[A] = new LlmResult(result)
+  /** A successful result holding `value`. */
+  def success[A](value: A): LlmResult[A] = new LlmResult(FacadeToken.INSTANCE, Right(value))
+
+  /** A failed result holding `error`. */
+  def failure[A](error: LLMError): LlmResult[A] = new LlmResult(FacadeToken.INSTANCE, Left(error))
 }

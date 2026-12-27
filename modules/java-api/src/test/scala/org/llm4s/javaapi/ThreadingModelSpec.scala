@@ -1,7 +1,12 @@
 package org.llm4s.javaapi
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+import org.llm4s.types.ProviderModelTypes.ProviderId
+
 import com.sun.net.httpserver.{ HttpExchange, HttpServer }
-import org.llm4s.error.{ APIError, CancelledError }
+import org.llm4s.error.{ ServiceError, CancelledError }
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.config.OllamaConfig
 import org.llm4s.llmconnect.model._
@@ -16,6 +21,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.{ CountDownLatch, Executors, TimeUnit }
 import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
 import scala.util.Using
+import java.time.Instant
 
 /**
  * The threading facts that `docs/guide/java-threading-and-cancellation.md` states, one test per
@@ -31,7 +37,7 @@ import scala.util.Using
  * The calls that go over HTTP use the real Ollama client against a local server, so the claims
  * hold for a real provider's request path and not only for a fake.
  */
-class ThreadingModelSpec extends AnyFlatSpec with Matchers {
+class ThreadingModelSpec extends AnyFlatSpec with TestTimeLimit with Matchers {
 
   private def waitSeconds: Long = 20L
 
@@ -42,7 +48,7 @@ class ThreadingModelSpec extends AnyFlatSpec with Matchers {
   private def concurrentCallers: Int = math.max(64, 4 * Runtime.getRuntime.availableProcessors())
 
   private def completion(text: String): Completion =
-    Completion("id", 0L, text, "test-model", AssistantMessage(text))
+    Completion("id", Instant.EPOCH, ModelName("test-model"), AssistantMessage(text))
 
   private def lastUser(conversation: Conversation): String =
     conversation.messages.collect { case u: UserMessage => u.content }.lastOption.getOrElse("")
@@ -50,13 +56,11 @@ class ThreadingModelSpec extends AnyFlatSpec with Matchers {
   private def fake(onComplete: Conversation => Result[Completion]): LLMClient = new LLMClient {
     override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
       onComplete(conversation)
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
   /** Nanoseconds left until `deadline` (`System.nanoTime` based); zero or less once it has passed. */
@@ -71,7 +75,7 @@ class ThreadingModelSpec extends AnyFlatSpec with Matchers {
   private def echoClientAfter(n: Int): JLlmClient = {
     val inFlight = new CountDownLatch(n)
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(waitSeconds)
-    new JLlmClient(fake { conversation =>
+    Llm4s.wrapClient(fake { conversation =>
       inFlight.countDown()
       if (remainingNanos(deadline) > 0 && inFlight.await(remainingNanos(deadline), TimeUnit.NANOSECONDS))
         Right(completion("echo:" + lastUser(conversation)))
@@ -111,7 +115,9 @@ class ThreadingModelSpec extends AnyFlatSpec with Matchers {
 
     def client(): JLlmClient =
       Llm4s
-        .createClient(OllamaConfig("llama3", s"http://localhost:${server.getAddress.getPort}", 4096, 512))
+        .createClient(
+          OllamaConfig(ModelName("llama3"), BaseUrl(s"http://localhost:${server.getAddress.getPort}"), 4096, 512)
+        )
         .get()
 
     override def close(): Unit = {
@@ -183,13 +189,13 @@ class ThreadingModelSpec extends AnyFlatSpec with Matchers {
   }
 
   /** A client that throws `InterruptedException` from every call, as a custom `LLMClient` might. */
-  private def interruptingClient: JLlmClient = new JLlmClient(fake(_ => throw new InterruptedException("stop")))
+  private def interruptingClient: JLlmClient = Llm4s.wrapClient(fake(_ => throw new InterruptedException("stop")))
 
   // ---- which thread runs a call ----
 
   "JLlmClient.complete" should "run the provider call on the calling thread, platform or virtual" in {
     val seen = new AtomicReference[Thread]()
-    val client = new JLlmClient(fake { _ =>
+    val client = Llm4s.wrapClient(fake { _ =>
       seen.set(Thread.currentThread()); Right(completion("x"))
     })
 
@@ -208,7 +214,7 @@ class ThreadingModelSpec extends AnyFlatSpec with Matchers {
 
   "JAgent.run" should "block the caller while the model call runs on a virtual daemon thread of the library" in {
     val seen = new AtomicReference[Thread]()
-    val agent = Llm4s.createAgent(new JLlmClient(fake { _ =>
+    val agent = Llm4s.createAgent(Llm4s.wrapClient(fake { _ =>
       seen.set(Thread.currentThread()); Right(completion("x"))
     }))
     val caller = Thread.currentThread()
@@ -361,7 +367,7 @@ class ThreadingModelSpec extends AnyFlatSpec with Matchers {
       val entered         = new CountDownLatch(1)
       val modelDone       = new CountDownLatch(1)
       val modelInterrupts = new AtomicInteger(0)
-      val agent = Llm4s.createAgent(new JLlmClient(fake { _ =>
+      val agent = Llm4s.createAgent(Llm4s.wrapClient(fake { _ =>
         entered.countDown()
         val outcome = CancelledError.catchInterrupt(Thread.sleep(waitSeconds * 1000L))
         outcome.left.foreach(_ => modelInterrupts.incrementAndGet(): Unit)
@@ -395,11 +401,11 @@ class ThreadingModelSpec extends AnyFlatSpec with Matchers {
   // ---- the guide's Java snippets ----
 
   "the guide's Java snippets" should "behave as the guide says" in {
-    val ok = new JLlmClient(fake(_ => Right(completion("x"))))
+    val ok = Llm4s.wrapClient(fake(_ => Right(completion("x"))))
     ThreadingGuideSnippets.onVirtualThread(ok) shouldBe "x"
 
     ThreadingGuideSnippets.wasCancelled(LlmResult.failure(CancelledError("test", None))) shouldBe true
-    ThreadingGuideSnippets.wasCancelled(LlmResult.failure(APIError("test", "down"))) shouldBe false
+    ThreadingGuideSnippets.wasCancelled(LlmResult.failure(ServiceError(503, ProviderId("test"), "down"))) shouldBe false
     ThreadingGuideSnippets.wasCancelled(LlmResult.success("x")) shouldBe false
 
     ThreadingGuideSnippets.completeOrNull(ok) shouldBe "x"

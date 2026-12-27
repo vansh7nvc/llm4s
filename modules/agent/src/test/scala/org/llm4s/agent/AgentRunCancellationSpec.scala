@@ -1,5 +1,7 @@
 package org.llm4s.agent
 
+import org.llm4s.testutil.TestTimeLimit
+
 import org.llm4s.agent.AgentFixture._
 import org.llm4s.agent.graph.{
   Checkpointer,
@@ -33,7 +35,7 @@ import java.util.concurrent.{
 }
 import scala.jdk.CollectionConverters._
 import scala.concurrent.duration._
-class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually {
+class AgentRunCancellationSpec extends AnyFlatSpec with TestTimeLimit with Matchers with Eventually {
 
   implicit override val patienceConfig: PatienceConfig = PatienceConfig(timeout = Span(5, Seconds))
 
@@ -62,14 +64,12 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
         }
       } else Right(CompletionFixture.simple("done"))
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 8192
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 8192
+    override def reserveCompletion: Int = 1024
   }
 
   /**
@@ -92,14 +92,12 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
         Right(CompletionFixture.simple("late"))
       } else Right(CompletionFixture.simple("done"))
 
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
 
-    override def getContextWindow(): Int     = 8192
-    override def getReserveCompletion(): Int = 1024
+    override def contextWindow: Int     = 8192
+    override def reserveCompletion: Int = 1024
   }
 
   /**
@@ -227,13 +225,17 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
    * `throwOnDelete`, `deleteThread` records the thread and then throws a `LinkageError` - a store whose
    * driver class is missing - which the runtime does not turn into a `Left`.
    */
-  final private class WatchedStore(holdCompletion: Boolean = false, throwOnDelete: Boolean = false)
-      extends Checkpointer {
-    private val underlying = InMemoryCheckpointer()
-    val stored             = new CopyOnWriteArraySet[ThreadId]()
-    val deleted            = new CopyOnWriteArraySet[ThreadId]()
-    val committing         = new CountDownLatch(1)
-    val release            = new CountDownLatch(1)
+  final private class WatchedStore(
+    holdCompletion: Boolean = false,
+    throwOnDelete: Boolean = false,
+    failReleases: Int = 0
+  ) extends Checkpointer {
+    val underlying        = InMemoryCheckpointer()
+    private val releasing = new AtomicInteger(0)
+    val stored            = new CopyOnWriteArraySet[ThreadId]()
+    val deleted           = new CopyOnWriteArraySet[ThreadId]()
+    val committing        = new CountDownLatch(1)
+    val release           = new CountDownLatch(1)
 
     @scala.annotation.tailrec
     private def awaitRelease(): Unit =
@@ -247,15 +249,48 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
       }
       underlying.commit(threadId, commit)
     }
-    def latest(threadId: ThreadId): Result[Option[StoredCheckpoint]] = underlying.latest(threadId)
+    def claim(threadId: ThreadId, request: org.llm4s.agent.graph.ClaimRequest) = underlying.claim(threadId, request)
+    def renew(
+      threadId: ThreadId,
+      token: org.llm4s.agent.graph.FencingToken,
+      ttl: scala.concurrent.duration.FiniteDuration
+    ) =
+      underlying.renew(threadId, token, ttl)
+    def release(threadId: ThreadId, token: org.llm4s.agent.graph.FencingToken) =
+      if (releasing.incrementAndGet() <= failReleases) Left(ValidationError("store", "unreachable"))
+      else underlying.release(threadId, token)
+    def effect(threadId: ThreadId, key: org.llm4s.agent.graph.EffectKey) = underlying.effect(threadId, key)
+    def latest(threadId: ThreadId): Result[Option[StoredCheckpoint]]     = underlying.latest(threadId)
     def eventsAfter(threadId: ThreadId, afterSeq: Long, limit: Int): Result[Vector[EventRecord]] =
       underlying.eventsAfter(threadId, afterSeq, limit)
     def compactEvents(threadId: ThreadId, beforeSeq: Long): Result[Unit] = underlying.compactEvents(threadId, beforeSeq)
-    def deleteThread(threadId: ThreadId): Result[Unit] = {
+    def deleteThread(
+      threadId: ThreadId,
+      token: org.llm4s.agent.graph.FencingToken,
+      fence: Option[(ThreadId, org.llm4s.agent.graph.FencingToken)]
+    ): Result[Unit] = {
       deleted.add(threadId)
       if (throwOnDelete) throw new NoClassDefFoundError("store driver")
-      underlying.deleteThread(threadId)
+      underlying.deleteThread(threadId, token, fence)
     }
+    def history(threadId: ThreadId, before: Option[String], limit: Int) = underlying.history(threadId, before, limit)
+    def children(parent: ThreadId, after: Option[ThreadId], limit: Int) = underlying.children(parent, after, limit)
+    def threads(query: org.llm4s.agent.graph.ThreadQuery)               = underlying.threads(query)
+    def incompleteThreads(
+      tenantId: Option[org.llm4s.agent.graph.TenantId],
+      after: Option[org.llm4s.agent.graph.ThreadCursor],
+      limit: Int
+    ) = underlying.incompleteThreads(tenantId, after, limit)
+    def latestOfRuns(threadId: org.llm4s.agent.graph.ThreadId, runIds: Set[org.llm4s.agent.graph.RunId]) =
+      underlying.latestOfRuns(threadId, runIds)
+    def sweep(
+      policy: org.llm4s.agent.graph.SweepPolicy,
+      after: Option[org.llm4s.agent.graph.ThreadId],
+      guard: org.llm4s.agent.graph.SweepGuard
+    ) =
+      underlying.sweep(policy, after, guard)
+    def checkpoint(threadId: ThreadId, checkpointId: String) = underlying.checkpoint(threadId, checkpointId)
+    def prune(threadId: ThreadId, policy: org.llm4s.agent.graph.RetentionPolicy) = underlying.prune(threadId, policy)
   }
 
   /** Records every event; its `AgentRunEnded` is recorded only after `slowEnd`, as a slow tracing backend would. */
@@ -269,10 +304,6 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
       events.add(event)
       Right(())
     }
-    def traceToolCall(toolName: String, input: String, output: String): Result[Unit]       = Right(())
-    def traceError(error: Throwable, context: String): Result[Unit]                        = Right(())
-    def traceCompletion(completion: Completion, model: String): Result[Unit]               = Right(())
-    def traceTokenUsage(usage: TokenUsage, model: String, operation: String): Result[Unit] = Right(())
     def ended: Vector[TraceEvent.AgentRunEnded] = events.asScala.toVector.collect { case e: TraceEvent.AgentRunEnded =>
       e
     }
@@ -287,10 +318,10 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
     interruptedCall(client.entered)(agent.run(thread, "q"))._1.left.toOption.get shouldBe a[CancelledError]
 
     // no waiting: the turn's tracing delivered its AgentRunEnded and detached before run returned
-    tracing.ended.map(_.status) shouldBe Vector("cancelled")
+    tracing.ended.map(_.status.name) shouldBe Vector("cancelled")
     agent.recover(thread).value.answer shouldBe Some("done")
     // the recovery is traced once, by its own run's tracing: nothing of the cancelled turn's is still attached
-    tracing.ended.map(_.status) shouldBe Vector("cancelled", "completed")
+    tracing.ended.map(_.status.name) shouldBe Vector("cancelled", "completed")
   }
 
   "Agent.run interrupted while its turn commits" should "return the turn's real outcome, with the interrupt flag still set" in {
@@ -335,13 +366,11 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
       override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
         if (down.getAndIncrement() == 0) Left(ValidationError("model", "down"))
         else Right(CompletionFixture.simple("ok"))
-      override def streamComplete(
-        conversation: Conversation,
-        options: CompletionOptions,
+      override def streamComplete(conversation: Conversation, options: CompletionOptions)(
         onChunk: StreamedChunk => Unit
       ): Result[Completion] = complete(conversation, options)
-      override def getContextWindow(): Int     = 8192
-      override def getReserveCompletion(): Int = 1024
+      override def contextWindow: Int     = 8192
+      override def reserveCompletion: Int = 1024
     }
     val agent = built(Agent.builder("assistant", client).withRuntime(GraphRuntime(store)))
 
@@ -351,6 +380,28 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
     val kept = agent.run("q").value
     store.stored.asScala should contain(kept.threadId)
     store.deleted.asScala should not contain kept.threadId
+  }
+
+  it should "forget its random thread when its turn fails and giving back the turn's claim failed" in {
+    // the release fails once, transiently: the turn's claim, held by the turn's own run id, outlives it
+    val store = new WatchedStore(failReleases = 1)
+    val client = new LLMClient {
+      override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
+        Left(ValidationError("model", "down"))
+      override def streamComplete(conversation: Conversation, options: CompletionOptions)(
+        onChunk: StreamedChunk => Unit
+      ): Result[Completion] = complete(conversation, options)
+      override def contextWindow: Int     = 8192
+      override def reserveCompletion: Int = 1024
+    }
+    val agent = built(Agent.builder("assistant", client).withRuntime(GraphRuntime(store)))
+
+    agent.run("q").isLeft shouldBe true
+
+    store.stored.asScala should have size 1
+    val thread = store.stored.asScala.head
+    store.underlying.latest(thread) shouldBe Right(None)
+    store.underlying.eventsAfter(thread, 0L, 10).map(_.size) shouldBe Right(0)
   }
 
   it should "leave the caller's interrupt flag set when forgetting the cancelled turn's thread throws" in {
@@ -382,13 +433,11 @@ class AgentRunCancellationSpec extends AnyFlatSpec with Matchers with Eventually
       override def complete(conversation: Conversation, options: CompletionOptions): Result[Completion] =
         if (calls.incrementAndGet() == 2) Left(ValidationError("model", "down"))
         else Right(CompletionFixture.simple("ok"))
-      override def streamComplete(
-        conversation: Conversation,
-        options: CompletionOptions,
+      override def streamComplete(conversation: Conversation, options: CompletionOptions)(
         onChunk: StreamedChunk => Unit
       ): Result[Completion] = complete(conversation, options)
-      override def getContextWindow(): Int     = 8192
-      override def getReserveCompletion(): Int = 1024
+      override def contextWindow: Int     = 8192
+      override def reserveCompletion: Int = 1024
     }
     val agent = built(Agent.builder("assistant", client).withRuntime(GraphRuntime(store)))
 

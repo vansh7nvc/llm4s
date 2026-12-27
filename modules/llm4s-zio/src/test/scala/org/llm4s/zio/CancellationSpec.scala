@@ -1,5 +1,6 @@
 package org.llm4s.zio
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import java.util.concurrent.{ CountDownLatch, TimeUnit }
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
 
@@ -14,12 +15,14 @@ import org.llm4s.llmconnect.model.{
   Conversation,
   StreamedChunk,
   ToolCall,
+  ToolCallId,
   ToolMessage
 }
 import org.llm4s.toolapi.{ Schema, ToolBuilder, ToolRegistry }
 import org.llm4s.types.Result
 import zio.{ ZIO, durationInt }
 import zio.test.*
+import java.time.Instant
 
 /**
  * Core's contract is that cancellation is by interrupt: providers preserve the interrupt and return
@@ -102,7 +105,7 @@ object CancellationSpec extends ZIOSpecDefault {
         val toolStarted  = new CountDownLatch(1)
         val sawInterrupt = new AtomicBoolean(false)
         val block        = new AtomicBoolean(true)
-        val blocking = ToolBuilder[Map[String, Any], String](
+        val blocking = ToolBuilder[String](
           "block",
           "blocks until interrupted",
           Schema.`object`[Map[String, Any]]("params")
@@ -112,35 +115,35 @@ object CancellationSpec extends ZIOSpecDefault {
             CancelledError.catchInterrupt(new CountDownLatch(1).await()) match {
               case Left(e) =>
                 sawInterrupt.set(CancelledError.fromThrowable(e, "tool").isDefined)
-                Left("interrupted")
+                Left(org.llm4s.toolapi.ToolHandlerError.failed("interrupted"))
               case Right(_) => Right("unblocked")
             }
           } else Right("done")
-        }.buildSafe() match {
+        }.build() match {
           case Right(t) => t
           case Left(e)  => throw new IllegalStateException(s"could not build tool: $e")
         }
-        val call = ToolCall(id = "c1", name = "block", arguments = ujson.Obj())
+        val call = ToolCall(id = ToolCallId("c1"), name = "block", arguments = ujson.Obj())
         // Calls the tool until a tool result is in the conversation, then answers: a recovered run
         // does not repeat the model calls it already finished.
         val scripted: LLMClient = new LLMClient {
           def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
             if (c.messages.exists(_.isInstanceOf[ToolMessage]))
-              Right(Completion("t", 0L, "finished", "m", AssistantMessage(Some("finished"))))
-            else Right(Completion("t", 0L, "", "m", AssistantMessage("", Seq(call)), toolCalls = List(call)))
-          def streamComplete(
-            c: Conversation,
-            o: CompletionOptions,
+              Right(Completion("t", Instant.EPOCH, ModelName("m"), AssistantMessage(Some("finished"))))
+            else Right(Completion("t", Instant.EPOCH, ModelName("m"), AssistantMessage("", Seq(call))))
+          def streamComplete(c: Conversation, o: CompletionOptions)(
             onChunk: StreamedChunk => Unit
           ): Result[Completion] =
             complete(c, o)
-          def getContextWindow(): Int     = 4096
-          def getReserveCompletion(): Int = 256
+          def contextWindow: Int     = 4096
+          def reserveCompletion: Int = 256
         }
         val (capture, thread) = threadCapture()
-        val agent = AgentZ(agentOf(scripted)(_.withTools(new ToolRegistry(Seq(blocking))).withMiddleware(capture)))
+        val agent =
+          AgentZ(agentOf(scripted)(_.withTools(ToolRegistry.of(Seq(blocking)).toOption.get).withMiddleware(capture)))
         for {
-          fiber     <- agent.run("go").fork
+          // a named thread, left for recover: a one-shot run forgets an interrupted turn's (#3415)
+          fiber     <- agent.stream(org.llm4s.agent.graph.ThreadId("interrupted"), "go").runDrain.fork
           started   <- ZIO.attemptBlocking(toolStarted.await(DeadlineSeconds, TimeUnit.SECONDS)).orDie
           promptly  <- interruptPromptly(fiber)
           _         <- ZIO.succeed(block.set(false))

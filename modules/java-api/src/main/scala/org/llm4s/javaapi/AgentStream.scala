@@ -1,7 +1,7 @@
 package org.llm4s.javaapi
 
 import org.llm4s.agent.{ AgentEventBuffer, AgentRun }
-import org.llm4s.core.safety.Safety
+import org.llm4s.error.Safety
 import org.llm4s.error.{ CancelledError, ValidationError }
 import org.llm4s.types.Result
 import org.slf4j.LoggerFactory
@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicReference }
 import scala.annotation.tailrec
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 
 /**
@@ -20,7 +21,15 @@ import scala.util.Using
  * LlmResult<JAgentResult> result = stream.await();   // or stream.cancel()
  * }}}
  */
-final class AgentStream private (run: AgentRun, buffer: AgentEventBuffer, listener: AgentStreamListener) {
+final class AgentStream private[javaapi] (
+  token: FacadeToken,
+  run: AgentRun,
+  buffer: AgentEventBuffer,
+  listener: AgentStreamListener,
+  cancelWait: Option[FiniteDuration]
+) {
+
+  FacadeToken.check(token, "AgentStream")
 
   private val cancelled = new AtomicBoolean(false)
   private val delivered = new CountDownLatch(1)
@@ -46,7 +55,7 @@ final class AgentStream private (run: AgentRun, buffer: AgentEventBuffer, listen
   def cancel(): Unit = {
     cancelled.set(true)
     // a turn that ended is awaited once more, the interrupt flag kept, so its tracing detaches
-    if (run.cancelAndAwaitEnd()) run.awaitEnded(): Unit
+    if (cancelWait.fold(run.cancelAndAwaitEnd())(run.cancelAndAwaitEnd(_))) run.awaitEnded(): Unit
     buffer.close()
   }
 
@@ -61,7 +70,7 @@ final class AgentStream private (run: AgentRun, buffer: AgentEventBuffer, listen
     if (Thread.currentThread() eq deliverer)
       LlmResult.failure(ValidationError("await", "called from the stream's own listener, which it would wait on"))
     else
-      LlmResult.from(
+      FacadeInternals.result(
         CancelledError
           .attempt("AgentStream.await")(Right(delivered.await()))
           .flatMap(_ =>
@@ -108,7 +117,7 @@ final class AgentStream private (run: AgentRun, buffer: AgentEventBuffer, listen
     } yield more
     step match {
       case Right(true)  => events()
-      case Right(false) => run.await().flatMap(result => Safety.safely(JAgentResult.of(result)))
+      case Right(false) => run.await().flatMap(result => Safety.safely(FacadeInternals.agentResult(result)))
       case Left(error) =>
         cancel()
         Left(error)
@@ -127,18 +136,11 @@ final class AgentStream private (run: AgentRun, buffer: AgentEventBuffer, listen
     CancelledError
       .catchInterrupt(Safety.safely(body))
       .fold(e => Left(CancelledError("AgentStream.listener", Some(e))), identity)
+
+  // last, once every field above is set: the deliverer reads them all
+  deliverer.start()
 }
 
 private[javaapi] object AgentStream {
   private val logger = LoggerFactory.getLogger(classOf[AgentStream])
-
-  /** Events buffered between the turn's subscription and the listener, as for the fs2 and ZIO streams. */
-  val BufferSize: Int = 256
-
-  /** Starts delivering `buffer`'s events, from `run`, to `listener`. */
-  def start(run: AgentRun, buffer: AgentEventBuffer, listener: AgentStreamListener): AgentStream = {
-    val stream = new AgentStream(run, buffer, listener)
-    stream.deliverer.start()
-    stream
-  }
 }

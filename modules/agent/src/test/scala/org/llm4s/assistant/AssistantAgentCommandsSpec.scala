@@ -1,5 +1,6 @@
 package org.llm4s.assistant
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.BeforeAndAfterAll
@@ -12,6 +13,7 @@ import org.llm4s.types.{ SessionId, DirectoryPath, Result }
 
 import java.nio.file.Files
 import java.util.UUID
+import java.time.Instant
 
 class AssistantAgentCommandsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
 
@@ -31,19 +33,16 @@ class AssistantAgentCommandsSpec extends AnyFlatSpec with Matchers with BeforeAn
       Right(
         Completion(
           id = "test-id",
-          created = 0L,
-          content = response,
-          model = "test-model",
+          created = Instant.EPOCH,
+          model = ModelName("test-model"),
           message = AssistantMessage(response, toolCalls = List.empty)
         )
       )
-    override def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    override def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): Result[Completion] = complete(conversation, options)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
   private def emptySessionState(): SessionState =
@@ -187,6 +186,16 @@ class AssistantAgentCommandsSpec extends AnyFlatSpec with Matchers with BeforeAn
     )
 
     agent.extractFinalResponse(state) shouldBe Right("answer 2")
+  }
+
+  it should "show a truncated turn's partial answer, marked as cut off" in {
+    val state = sessionStateWithMessages(
+      Seq(UserMessage("q1"), AssistantMessage("half an ans")),
+      AgentStatus.Truncated("half an ans")
+    )
+    val shown = assistantAgent().extractFinalResponse(state)
+    shown.map(_.startsWith("half an ans")) shouldBe Right(true)
+    shown.map(_.contains("cut off")) shouldBe Right(true)
   }
 
   it should "return Left for a session with no turn yet" in {

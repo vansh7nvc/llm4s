@@ -17,23 +17,41 @@ import upickle.default._
  * @param name        Unique tool identifier used by the LLM when calling the tool
  * @param description Natural-language description of what the tool does and when to use it
  * @param schema      Parameter schema describing the expected JSON arguments
- * @param handler     Business logic; receives a [[SafeParameterExtractor]] and
- *                    returns `Right(result)` or `Left(errorMessage)`
- * @tparam T Phantom type for the parameter schema (unused at runtime)
+ * @param handler     Business logic; receives a [[SafeParameterExtractor]] and returns `Right(result)`, or
+ *                    `Left` of a [[ToolHandlerError]]: a `ToolParameterError` from a getter when an argument is
+ *                    at fault, or a `ToolHandlerError.Failed` when the tool itself fails
  * @tparam R Return type, must have a uPickle `ReadWriter`
  */
 @Stable
-case class ToolFunction[T, R: ReadWriter](
+final case class ToolFunction[R: ReadWriter] private (
   name: String,
   description: String,
-  schema: SchemaDefinition[T],
-  handler: SafeParameterExtractor => Either[String, R]
+  schema: SchemaDefinition[_],
+  handler: SafeParameterExtractor => Either[ToolHandlerError, R]
 ) {
 
+  /** Replace the tool's name. */
+  def withName(name: String): ToolFunction[R] = copy(name = name)
+
+  /** Replace the description shown to the LLM. */
+  def withDescription(description: String): ToolFunction[R] = copy(description = description)
+
+  /** Replace the parameter schema. */
+  def withSchema(schema: SchemaDefinition[_]): ToolFunction[R] = copy(schema = schema)
+
+  /** Replace the handler. */
+  def withHandler(handler: SafeParameterExtractor => Either[ToolHandlerError, R]): ToolFunction[R] =
+    copy(handler = handler)
+
   /**
-   * Converts the tool definition to the format expected by OpenAI's API
+   * The definition of this tool as a model is told about it: the chat-completions function-tool JSON
+   * (`{"type": "function", "function": {name, description, parameters, strict}}`), which is the format every
+   * provider client in llm4s starts from, whatever its own wire format.
+   *
+   * @param strict `true` renders the schema for OpenAI's strict mode, where every property is listed as
+   *               required; `false` keeps `required` as the schema declares it
    */
-  def toOpenAITool(strict: Boolean = true): ujson.Value =
+  def toolDefinition(strict: Boolean): ujson.Value =
     ujson.Obj(
       "type" -> ujson.Str("function"),
       "function" -> ujson.Obj(
@@ -58,81 +76,72 @@ case class ToolFunction[T, R: ReadWriter](
   /**
    * Executes the tool with the given arguments
    */
-  def execute(args: ujson.Value): Either[ToolCallError, ujson.Value] =
-    // Check for null arguments first
-    args match {
-      case ujson.Null =>
-        // For zero-parameter tools, treat null as empty object
-        if (!hasRequiredParameters) {
-          val extractor = SafeParameterExtractor(ujson.Obj())
-          handler(extractor) match {
-            case Right(result) => Right(writeJs(result))
-            case Left(error)   => Left(ToolCallError.HandlerError(name, error))
-          }
-        } else {
-          Left(ToolCallError.NullArguments(name))
-        }
-      case _ =>
-        val extractor = SafeParameterExtractor(args)
-        handler(extractor) match {
-          case Right(result) => Right(writeJs(result))
-          case Left(error)   => Left(ToolCallError.HandlerError(name, error))
-        }
-    }
+  def execute(args: ujson.Value): Either[ToolCallError, ujson.Value] = run(args, None)
 
   /**
-   * Executes the tool with enhanced error reporting.
-   * Uses SafeParameterExtractor in enhanced mode for better error messages.
-   *
-   * @param args The arguments to pass to the tool
-   * @param enhancedHandler Handler that uses enhanced extraction methods
-   * @return Either an error or the result as JSON
+   * Executes the tool as the call `call`: the handler reads it as [[SafeParameterExtractor.call]], so a tool with an
+   * external side effect can pass `call.idempotencyKey` on. An agent runs every `ToolFunction` this way.
    */
-  def executeEnhanced(
-    args: ujson.Value,
-    enhancedHandler: SafeParameterExtractor => Either[List[ToolParameterError], R]
-  ): Either[ToolCallError, ujson.Value] =
+  def execute(args: ujson.Value, call: ToolCallInfo): Either[ToolCallError, ujson.Value] = run(args, Some(call))
+
+  private def run(args: ujson.Value, call: Option[ToolCallInfo]): Either[ToolCallError, ujson.Value] =
     args match {
-      case ujson.Null =>
-        // For zero-parameter tools, treat null as empty object
-        if (!hasRequiredParameters) {
-          val extractor = SafeParameterExtractor(ujson.Obj())
-          enhancedHandler(extractor) match {
-            case Right(result) => Right(writeJs(result))
-            case Left(errors)  => Left(ToolCallError.InvalidArguments(name, errors))
-          }
-        } else {
-          Left(ToolCallError.NullArguments(name))
-        }
-      case _ =>
-        val extractor = SafeParameterExtractor(args)
-        enhancedHandler(extractor) match {
-          case Right(result) => Right(writeJs(result))
-          case Left(errors)  => Left(ToolCallError.InvalidArguments(name, errors))
-        }
+      // a tool with no required parameter takes null as no arguments
+      case ujson.Null if hasRequiredParameters => Left(ToolCallError.NullArguments(name))
+      case ujson.Null                          => handle(SafeParameterExtractor(ujson.Obj(), call))
+      case _                                   => handle(SafeParameterExtractor(args, call))
     }
+
+  // An argument at fault is InvalidArguments, with each parameter error listed; the tool's own message HandlerError.
+  private def handle(extractor: SafeParameterExtractor): Either[ToolCallError, ujson.Value] =
+    handler(extractor) match {
+      case Right(result)                         => Right(writeJs(result))
+      case Left(failed: ToolHandlerError.Failed) => Left(ToolCallError.HandlerError(name, failed.message))
+      case Left(error: ToolParameterError) =>
+        Left(ToolCallError.InvalidArguments(name, ToolCallErrorJson.flattenErrors(List(error))))
+    }
+}
+
+object ToolFunction {
+
+  /**
+   * The [[ToolFunction.toolDefinition definitions]] of `tools`, in order, as the JSON array a request carries.
+   *
+   * @param strict as for [[ToolFunction.toolDefinition]]
+   */
+  def toolDefinitions(tools: Seq[ToolFunction[_]], strict: Boolean): ujson.Arr =
+    ujson.Arr.from(tools.map(_.toolDefinition(strict)))
+
+  /** Creates a [[ToolFunction]]; [[ToolBuilder]] is the usual way in. */
+  def apply[R: ReadWriter](
+    name: String,
+    description: String,
+    schema: SchemaDefinition[_],
+    handler: SafeParameterExtractor => Either[ToolHandlerError, R]
+  ): ToolFunction[R] =
+    new ToolFunction[R](name, description, schema, handler)
 }
 
 /**
  * Builder for [[ToolFunction]] definitions using a fluent API.
  *
  * Obtained via the companion [[ToolBuilder]] object:
- * {{{ToolBuilder[Map[String, Any], MyResult]("my_tool", "Does something", schema)
+ * {{{ToolBuilder[MyResult]("my_tool", "Does something", schema)
  *   .withHandler(extractor => Right(MyResult(...)))
- *   .buildSafe()
+ *   .build()
  * }}}
  *
  * @param name        Tool name
  * @param description Natural-language description for the LLM
  * @param schema      Parameter schema
- * @param handler     Optional handler; must be set before calling [[buildSafe]]
+ * @param handler     Optional handler; must be set before calling [[build]]
  */
 @Stable
-class ToolBuilder[T, R: ReadWriter] private (
+class ToolBuilder[R: ReadWriter] private (
   name: String,
   description: String,
-  schema: SchemaDefinition[T],
-  handler: Option[SafeParameterExtractor => Either[String, R]] = None
+  schema: SchemaDefinition[_],
+  handler: Option[SafeParameterExtractor => Either[ToolHandlerError, R]] = None
 ) {
 
   /**
@@ -141,7 +150,7 @@ class ToolBuilder[T, R: ReadWriter] private (
    * @param handler Function that extracts parameters and executes the tool's logic
    * @return A new builder with the handler registered
    */
-  def withHandler(handler: SafeParameterExtractor => Either[String, R]): ToolBuilder[T, R] =
+  def withHandler(handler: SafeParameterExtractor => Either[ToolHandlerError, R]): ToolBuilder[R] =
     new ToolBuilder(name, description, schema, Some(handler))
 
   /**
@@ -149,9 +158,9 @@ class ToolBuilder[T, R: ReadWriter] private (
    *
    * @return Right(ToolFunction) if handler is defined, Left(ValidationError) otherwise
    */
-  def buildSafe(): Result[ToolFunction[T, R]] = handler match {
+  def build(): Result[ToolFunction[R]] = handler match {
     case Some(h) => Right(ToolFunction(name, description, schema, h))
-    case None    => Left(ValidationError("handler", "must be defined before calling buildSafe()"))
+    case None    => Left(ValidationError("handler", "must be defined before calling build()"))
   }
 }
 
@@ -164,6 +173,6 @@ object ToolBuilder {
    * @param description Natural-language description shown to the LLM
    * @param schema      Parameter schema
    */
-  def apply[T, R: ReadWriter](name: String, description: String, schema: SchemaDefinition[T]): ToolBuilder[T, R] =
+  def apply[R: ReadWriter](name: String, description: String, schema: SchemaDefinition[_]): ToolBuilder[R] =
     new ToolBuilder(name, description, schema)
 }

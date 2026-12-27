@@ -1,12 +1,23 @@
 package org.llm4s.javaapi
 
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.testutil.TestTimeLimit
+
 import java.util.Optional
 import org.llm4s.agent.AgentResult
 import org.llm4s.agent.events.AgentEvents
 import org.llm4s.agent.graph.middleware.ApprovalMiddleware
-import org.llm4s.agent.graph.{ GraphError, GraphRuntime, InterruptId, RunEvent, StreamEvent, ThreadId }
+import org.llm4s.agent.graph.{
+  RunStartedDetails,
+  GraphError,
+  GraphRuntime,
+  InterruptId,
+  RunEvent,
+  StreamEvent,
+  ThreadId
+}
 import org.llm4s.error.{ CancelledError, LLMError, NetworkError, ValidationError }
-import org.llm4s.llmconnect.model.{ AssistantMessage, Completion, ToolCall }
+import org.llm4s.llmconnect.model.{ AssistantMessage, Completion, ToolCall, ToolCallId }
 import org.llm4s.toolapi.{ Schema, ToolBuilder, ToolRegistry }
 import org.scalatest.concurrent.Eventually
 import org.scalatest.flatspec.AnyFlatSpec
@@ -21,13 +32,14 @@ import scala.jdk.OptionConverters.*
 import scala.concurrent.duration.*
 
 import StreamFixtures.*
+import java.time.Instant
 
 final private case class EchoResult(echo: String)
 private object EchoResult {
   implicit val rw: ReadWriter[EchoResult] = macroRW
 }
 
-class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
+class JAgentStreamSpec extends AnyFlatSpec with TestTimeLimit with Matchers with Eventually {
 
   implicit override val patienceConfig: PatienceConfig =
     PatienceConfig(timeout = Span(10, Seconds), interval = Span(20, Millis))
@@ -38,15 +50,15 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
   }
 
   private def calling: Completion = {
-    val toolCall = ToolCall("call-1", "echo", ujson.Obj("message" -> "hello"))
-    Completion("turn-1", 0L, "", "test-model", AssistantMessage(None, Seq(toolCall)), List(toolCall))
+    val toolCall = ToolCall(ToolCallId("call-1"), "echo", ujson.Obj("message" -> "hello"))
+    Completion("turn-1", Instant.EPOCH, ModelName("test-model"), AssistantMessage(None, Seq(toolCall)))
   }
 
-  private def echoTool = ToolBuilder[Map[String, Any], EchoResult](
+  private def echoTool = ToolBuilder[EchoResult](
     "echo",
     "Echoes the supplied message back",
     Schema.`object`[Map[String, Any]]("Echo parameters").withRequiredField("message", Schema.string("The message"))
-  ).withHandler(_.getString("message").map(EchoResult(_))).buildSafe().fold(e => fail(e.formatted), identity)
+  ).withHandler(_.getString("message").map(EchoResult(_))).build().fold(e => fail(e.formatted), identity)
 
   "JAgent.stream" should "deliver the run's events, then its result, on one thread that is not the caller's" in {
     val recorder = Recorder()
@@ -56,7 +68,7 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
     recorder.completed.get shouldBe result
     recorder.failed.get shouldBe null
     recorder.terminals.get shouldBe 1
-    recorder.durable.head shouldBe RunEvent.RunStarted(None, None)
+    recorder.durable.head shouldBe RunEvent.RunStarted(RunStartedDetails(None, None))
     recorder.durable.last shouldBe RunEvent.RunCompleted
     recorder.threads.asScala.toSet should have size 1
     recorder.threads.get(0) should not be Thread.currentThread()
@@ -77,7 +89,7 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
 
   it should "deliver a result that does not convert for Java to onError and to await, not fail fatally" in {
     // the Scala turn completes with a call whose arguments are null in its history; its Java view cannot render them
-    val call   = ToolCall("call-1", "missing", null)
+    val call   = ToolCall(ToolCallId("call-1"), "missing", null)
     def client = SuspensionFixtures.scripted(Right(SuspensionFixtures.calling(call)))
     agentOf(client)().run("hi").map(_.status) shouldBe Right(org.llm4s.agent.AgentStatus.Completed("done"))
     val recorder = Recorder()
@@ -94,7 +106,7 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
   it should "carry text deltas from an agent created with streaming, and none without" in {
     val client = new Scripted(
       onChunk => {
-        onChunk(org.llm4s.llmconnect.model.StreamedChunk(id = "c", content = Some("he")))
+        onChunk(org.llm4s.llmconnect.model.StreamedChunk(id = "c", contentDelta = Some("he")))
         Right(completion("hello"))
       },
       () => Right(completion("hello"))
@@ -104,7 +116,7 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
       agent.stream(threadId, "hi", recorder).get().await().get().answer() shouldBe Optional.of("hello")
       recorder.events.flatMap(AgentEvents.TextDelta.unapply).map(_.text)
     }
-    val jClient = new JLlmClient(client)
+    val jClient = Llm4s.wrapClient(client)
     deltas(Llm4s.createAgent(jClient, ToolRegistry.empty, true), "j21") shouldBe Vector("he")
     deltas(Llm4s.createAgent(jClient, ToolRegistry.empty, false), "j22") shouldBe empty
   }
@@ -139,7 +151,14 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
   }
 
   it should "fail every stream of an agent that did not build" in {
-    val broken = new JAgent(Left(ValidationError("agent", "broken")))
+    val broken =
+      new JAgent(
+        FacadeToken.INSTANCE,
+        Left(ValidationError("agent", "broken")),
+        FacadeAsync.virtualThreadPerCall,
+        None,
+        JAgent.TurnSettings.None
+      )
     broken.stream("j", "q", Recorder()).getError().getMessage should include("broken")
   }
 
@@ -435,9 +454,17 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
   }
 
   it should "give up after its bound on a run whose provider ignores the interrupt, leaving the thread busy until it ends" in {
-    val linger   = new CountDownLatch(1)
-    val model    = parksOnce(linger = linger)
-    val agent    = jAgentOf(model.client)(_.withStreaming())
+    val linger = new CountDownLatch(1)
+    val model  = parksOnce(linger = linger)
+    // the facade waits 5 seconds (the agent runtime's bound); a short bound here, so the case does not wait it out
+    val bound = 300.millis
+    val agent = new JAgent(
+      FacadeToken.INSTANCE,
+      Right(agentOf(model.client)(_.withStreaming())),
+      FacadeAsync.virtualThreadPerCall,
+      Some(bound),
+      JAgent.TurnSettings.None
+    )
     val threadId = "j27"
     val stream   = agent.stream(threadId, "hi", Recorder()).get()
     model.parked.await(DeadlineSeconds, TimeUnit.SECONDS) shouldBe true
@@ -445,8 +472,8 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
     val began = System.nanoTime()
     stream.cancel()
     val waited = (System.nanoTime() - began).nanos
-    // the 5-second bound of the blocking JAgent calls, not the model's lingering (DeadlineSeconds)
-    waited should be >= 4500.millis
+    // the bound, not the model's lingering (DeadlineSeconds)
+    waited should be >= bound * 9 / 10
     waited should be < DeadlineSeconds.seconds
     // the model saw the interrupt but lingers: the run has not ended, so its thread is still busy
     model.unparked.await(DeadlineSeconds, TimeUnit.SECONDS) shouldBe true
@@ -506,7 +533,7 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
       () => if (calls.getAndIncrement() == 0) Right(calling) else Right(completion("fine"))
     )
     val agent = jAgentOf(client)(
-      _.withTools(new ToolRegistry(Seq(echoTool))).withMiddleware(ApprovalMiddleware.unlessReadOnly)
+      _.withTools(ToolRegistry.of(Seq(echoTool)).toOption.get).withMiddleware(ApprovalMiddleware.unlessReadOnly)
     )
     val first = agent.stream(threadId, "go", Recorder()).get().await().get()
     first.status.kind shouldBe AgentStatusKind.SUSPENDED
@@ -525,7 +552,7 @@ class JAgentStreamSpec extends AnyFlatSpec with Matchers with Eventually {
     val resumed =
       agent.streamResume(threadId, java.util.List.of(Answer.approve(id.value)), recorder).get().await().get()
     resumed.answer() shouldBe Optional.of("fine")
-    recorder.durable.head should matchPattern { case RunEvent.RunResumed(_, _, _) => }
+    recorder.durable.head should matchPattern { case RunEvent.RunResumed(_) => }
     recorder.durable.last shouldBe RunEvent.RunCompleted
   }
 

@@ -1,6 +1,7 @@
 package org.llm4s.llmconnect.provider
 
-import org.llm4s.http.{ HttpRawResponse, HttpResponse, Llm4sHttpClient, MultipartPart, StreamingHttpResponse }
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.http.{ HttpRequest, HttpResponse, Llm4sHttpClient, StreamingHttpResponse, StubbedHttpCalls }
 import org.llm4s.llmconnect.ProviderExchangeLogging
 import org.llm4s.llmconnect.config.VertexAIConfig
 import org.llm4s.llmconnect.model._
@@ -22,51 +23,8 @@ private class TrackingAutoCloseableHttpClient extends Llm4sHttpClient with AutoC
 
   private val token = """{"access_token":"tok","expires_in":3600}"""
 
-  override def get(
-    url: String,
-    headers: Map[String, String],
-    params: Map[String, String],
-    timeout: FiniteDuration
-  ): Result[HttpResponse] = Right(HttpResponse(200, token, Map.empty))
-  override def post(
-    url: String,
-    headers: Map[String, String],
-    body: String,
-    timeout: FiniteDuration
-  ): Result[HttpResponse] = Right(HttpResponse(200, token, Map.empty))
-  override def postBytes(
-    url: String,
-    headers: Map[String, String],
-    data: Array[Byte],
-    timeout: FiniteDuration
-  ): Result[HttpResponse] = Right(HttpResponse(200, "", Map.empty))
-  override def postMultipart(
-    url: String,
-    headers: Map[String, String],
-    parts: Seq[MultipartPart],
-    timeout: FiniteDuration
-  ): Result[HttpResponse] = Right(HttpResponse(200, "", Map.empty))
-  override def put(
-    url: String,
-    headers: Map[String, String],
-    body: String,
-    timeout: FiniteDuration
-  ): Result[HttpResponse] = Right(HttpResponse(200, "", Map.empty))
-  override def delete(url: String, headers: Map[String, String], timeout: FiniteDuration): Result[HttpResponse] =
-    Right(HttpResponse(200, "", Map.empty))
-  override def postRaw(
-    url: String,
-    headers: Map[String, String],
-    body: String,
-    timeout: FiniteDuration
-  ): Result[HttpRawResponse] = Right(HttpRawResponse(200, Array.emptyByteArray))
-  override def postStream(
-    url: String,
-    headers: Map[String, String],
-    body: String,
-    timeout: FiniteDuration
-  ): Result[StreamingHttpResponse] =
-    Right(StreamingHttpResponse(200, new ByteArrayInputStream(Array.emptyByteArray)))
+  override def send(request: HttpRequest): Result[StreamingHttpResponse] =
+    Right(HttpResponse(200, token, Map.empty).toStreaming)
   override def close(): Unit = closeCalled = true
 }
 
@@ -83,7 +41,7 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   private val testConfig = VertexAIConfig(
     projectId = "my-gcp-project",
     location = "us-central1",
-    model = "gemini-2.0-flash",
+    model = ModelName("gemini-2.0-flash"),
     credentialFilePath = None,
     contextWindow = 1048576,
     reserveCompletion = 8192
@@ -94,9 +52,9 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
     """|{"candidates":[{"content":{"parts":[{"text":"Hello!"}],"role":"model"},"finishReason":"STOP"}],
        | "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}""".stripMargin
 
-  private def captureBodyClient(onCompletion: String => Unit): VertexAIClient = {
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).onCall {
+  private def captureBodyClient(onCompletion: String => Unit, config: VertexAIConfig = testConfig): VertexAIClient = {
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).onCall {
       (url: String, _: Map[String, String], body: String, _: scala.concurrent.duration.FiniteDuration) =>
         Right {
           if (url.contains("oauth2.googleapis.com")) HttpResponse(200, tokenBody, Map.empty)
@@ -106,8 +64,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
           }
         }
     }
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    new VertexAIClient(testConfig, org.llm4s.metrics.MetricsCollector.noop, ProviderExchangeLogging.Disabled, mockHttp)
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    new VertexAIClient(config, org.llm4s.metrics.MetricsCollector.noop, ProviderExchangeLogging.Disabled, mockHttp)
   }
 
   // ============================================================
@@ -123,8 +81,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
         |  "refresh_token": "test-refresh-token"
         |}""".stripMargin
 
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
 
     val provider = new VertexAIAuthProvider(
       credentialFilePath = None,
@@ -143,7 +101,7 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   }
 
   it should "return error when credential file JSON is missing the 'type' field" in {
-    val mockHttp = stub[Llm4sHttpClient]
+    val mockHttp = stub[StubbedHttpCalls]
 
     val provider = new VertexAIAuthProvider(
       credentialFilePath = Some("/fake/creds.json"),
@@ -173,8 +131,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
       )
       .render()
 
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
 
     val provider = new VertexAIAuthProvider(
       credentialFilePath = Some("/fake/sa_creds.json"),
@@ -205,8 +163,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
       .render()
 
     var capturedBody = ""
-    val mockHttp     = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).onCall {
+    val mockHttp     = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).onCall {
       (_: String, _: Map[String, String], body: String, _: scala.concurrent.duration.FiniteDuration) =>
         Right {
           capturedBody = body
@@ -250,8 +208,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
       )
       .render()
 
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).returns(Right(HttpResponse(401, "Unauthorized", Map.empty)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).returns(Right(HttpResponse(401, "Unauthorized", Map.empty)))
 
     val provider = new VertexAIAuthProvider(
       credentialFilePath = Some("/fake/sa_creds.json"),
@@ -275,7 +233,7 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
       )
       .render()
 
-    val mockHttp = stub[Llm4sHttpClient]
+    val mockHttp = stub[StubbedHttpCalls]
 
     val provider = new VertexAIAuthProvider(
       credentialFilePath = Some("/fake/sa_creds.json"),
@@ -312,7 +270,7 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
     val conv = Conversation(
       Seq(
         UserMessage("What is the weather?"),
-        AssistantMessage(None, Seq(ToolCall("tc-1", "get_weather", ujson.Obj("location" -> "London"))))
+        AssistantMessage(None, Seq(ToolCall(ToolCallId("tc-1"), "get_weather", ujson.Obj("location" -> "London"))))
       )
     )
 
@@ -329,8 +287,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
     val conv = Conversation(
       Seq(
         UserMessage("What is the weather?"),
-        AssistantMessage(None, Seq(ToolCall("tc-1", "get_weather", ujson.Obj("location" -> "London")))),
-        ToolMessage("Sunny, 22 C", "tc-1")
+        AssistantMessage(None, Seq(ToolCall(ToolCallId("tc-1"), "get_weather", ujson.Obj("location" -> "London")))),
+        ToolMessage("Sunny, 22 C", ToolCallId("tc-1"))
       )
     )
 
@@ -385,15 +343,48 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
     genCfg.obj.contains("responseSchema") shouldBe true
   }
 
+  it should "ask for a schema with an exclusive bound as responseJsonSchema, which responseSchema cannot hold" in {
+    var capturedBody = ""
+    val client       = captureBodyClient(capturedBody = _)
+    val schema = org.llm4s.toolapi.Schema
+      .`object`[Any]("A person")
+      .withRequiredField("age", org.llm4s.toolapi.Schema.integer("Their age").withExclusiveMinimum(0))
+      .toJsonSchema(strict = true)
+
+    client
+      .complete(
+        Conversation(Seq(UserMessage("Hi"))),
+        CompletionOptions().withResponseFormat(ResponseFormat.JsonSchema(schema))
+      )
+      .isRight shouldBe true
+    val genCfg = ujson.read(capturedBody)("generationConfig")
+    genCfg.obj.contains("responseSchema") shouldBe false
+    genCfg("responseJsonSchema") shouldBe schema
+  }
+
+  it should "send the googleSearch tool only when the config enables it (#1216)" in {
+    var plain = ""
+    captureBodyClient(plain = _)
+      .complete(Conversation(Seq(UserMessage("Hi"))), CompletionOptions())
+      .isRight shouldBe true
+    ujson.read(plain).obj.contains("tools") shouldBe false
+
+    var grounded = ""
+    captureBodyClient(grounded = _, testConfig.withGoogleSearch(true))
+      .complete(Conversation(Seq(UserMessage("Hi"))), CompletionOptions())
+      .isRight shouldBe true
+    ujson.read(grounded)("tools") shouldBe ujson.Arr(ujson.Obj("googleSearch" -> ujson.Obj()))
+  }
+
   it should "include functionDeclarations when tools are passed in CompletionOptions" in {
     import org.llm4s.toolapi.{ Schema, ToolBuilder }
     var capturedBody = ""
     val client       = captureBodyClient(capturedBody = _)
     val schema       = Schema.`object`[Map[String, Any]]("In").withProperty(Schema.property("q", Schema.string("q")))
 
-    ToolBuilder[Map[String, Any], String]("search", "Search tool", schema)
+    ToolBuilder[String]("search", "Search tool", schema)
       .withHandler(_ => Right("ok"))
-      .buildSafe() match {
+      .build() match {
       case Right(tool) =>
         val result = client.complete(
           Conversation(Seq(UserMessage("Hi"))),
@@ -410,8 +401,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   // ============================================================
 
   "VertexAIClient.stripAdditionalProperties" should "remove additionalProperties from anyOf sub-schemas" in {
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
     val client = new VertexAIClient(
       testConfig,
       org.llm4s.metrics.MetricsCollector.noop,
@@ -433,8 +424,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   }
 
   it should "remove additionalProperties from oneOf sub-schemas" in {
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
     val client = new VertexAIClient(
       testConfig,
       org.llm4s.metrics.MetricsCollector.noop,
@@ -453,8 +444,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   }
 
   it should "remove additionalProperties from allOf sub-schemas" in {
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
     val client = new VertexAIClient(
       testConfig,
       org.llm4s.metrics.MetricsCollector.noop,
@@ -473,8 +464,8 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   }
 
   it should "be a no-op for non-object JSON values" in {
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
     val client = new VertexAIClient(
       testConfig,
       org.llm4s.metrics.MetricsCollector.noop,
@@ -494,15 +485,15 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   // ============================================================
 
   "VertexAIClient.complete()" should "return a ValidationError when candidates array is empty" in {
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).onCall {
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).onCall {
       (url: String, _: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
         Right {
           if (url.contains("oauth2.googleapis.com")) HttpResponse(200, tokenBody, Map.empty)
           else HttpResponse(200, """{"candidates":[]}""", Map.empty)
         }
     }
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
     val client = new VertexAIClient(
       testConfig,
       org.llm4s.metrics.MetricsCollector.noop,
@@ -523,13 +514,13 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   "VertexAIClient.streamComplete()" should "emit a tool-call chunk for functionCall SSE data" in {
     val sseData =
       "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":" +
-        "{\"name\":\"get_weather\",\"args\":{\"location\":\"London\"}}}]}}]}\n"
+        "{\"name\":\"get_weather\",\"args\":{\"location\":\"London\"}}}]},\"finishReason\":\"STOP\"}]}\n"
     val inputStream = new ByteArrayInputStream(sseData.getBytes(StandardCharsets.UTF_8))
 
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    (mockHttp.postStream _).when(*, *, *, *).returns(Right(StreamingHttpResponse(200, inputStream)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onPostStream _).when(*, *, *, *).returns(Right(StreamingHttpResponse(200, inputStream)))
 
     val chunks = scala.collection.mutable.Buffer[StreamedChunk]()
     val client = new VertexAIClient(
@@ -540,28 +531,27 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
     )
     val result = client.streamComplete(
       Conversation(Seq(UserMessage("What is the weather?"))),
-      CompletionOptions(),
-      chunk => chunks += chunk
-    )
+      CompletionOptions()
+    )(chunk => chunks += chunk)
 
     result.isRight shouldBe true
     chunks should have size 1
-    chunks.head.toolCall should not be empty
-    chunks.head.toolCall.get.name shouldBe "get_weather"
+    chunks.head.toolCallDelta should not be empty
+    chunks.head.toolCallDelta.get.name shouldBe "get_weather"
   }
 
   it should "skip non-data SSE lines (comment and event lines)" in {
     val sseData =
       ": keep-alive\n" +
         "event: content\n" +
-        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello\"}]}}]," +
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello\"}]},\"finishReason\":\"STOP\"}]," +
         "\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":3}}\n"
     val inputStream = new ByteArrayInputStream(sseData.getBytes(StandardCharsets.UTF_8))
 
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    (mockHttp.postStream _).when(*, *, *, *).returns(Right(StreamingHttpResponse(200, inputStream)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onPostStream _).when(*, *, *, *).returns(Right(StreamingHttpResponse(200, inputStream)))
 
     val client = new VertexAIClient(
       testConfig,
@@ -569,7 +559,7 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
       ProviderExchangeLogging.Disabled,
       mockHttp
     )
-    val result = client.streamComplete(Conversation(Seq(UserMessage("Hi"))), CompletionOptions(), _ => ())
+    val result = client.streamComplete(Conversation(Seq(UserMessage("Hi"))), CompletionOptions())(_ => ())
 
     result.isRight shouldBe true
     result.toOption.get.content shouldBe "Hello"
@@ -578,13 +568,14 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   it should "handle a data line with empty candidates gracefully" in {
     val sseData =
       "data: {\"candidates\":[]," +
-        "\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":0,\"totalTokenCount\":2}}\n"
+        "\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":0,\"totalTokenCount\":2}}\n" +
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n"
     val inputStream = new ByteArrayInputStream(sseData.getBytes(StandardCharsets.UTF_8))
 
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    (mockHttp.postStream _).when(*, *, *, *).returns(Right(StreamingHttpResponse(200, inputStream)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onPostStream _).when(*, *, *, *).returns(Right(StreamingHttpResponse(200, inputStream)))
 
     val client = new VertexAIClient(
       testConfig,
@@ -592,7 +583,7 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
       ProviderExchangeLogging.Disabled,
       mockHttp
     )
-    val result = client.streamComplete(Conversation(Seq(UserMessage("Hi"))), CompletionOptions(), _ => ())
+    val result = client.streamComplete(Conversation(Seq(UserMessage("Hi"))), CompletionOptions())(_ => ())
 
     result.isRight shouldBe true
   }
@@ -601,7 +592,7 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
   // VertexAIClient — lifecycle: releaseResources
   // ============================================================
 
-  "VertexAIClient" should "call close() on httpClient when it is AutoCloseable" in {
+  "VertexAIClient" should "leave a supplied httpClient open when it is closed: the caller owns it (#2341)" in {
     val trackingHttp = new TrackingAutoCloseableHttpClient()
     val client = new VertexAIClient(
       testConfig,
@@ -611,7 +602,7 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
     )
     client.close()
 
-    trackingHttp.closeCalled shouldBe true
+    trackingHttp.closeCalled shouldBe false
   }
 
   // ============================================================
@@ -623,24 +614,22 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
     result.isRight shouldBe true
   }
 
-  it should "construct a client using the two-argument (config + metrics) overload" in {
-    val result = VertexAIClient(testConfig, org.llm4s.metrics.MetricsCollector.noop)
-    result.isRight shouldBe true
-  }
-
-  it should "construct a client using the three-argument (config + metrics + logging) overload" in {
-    val result = VertexAIClient(testConfig, org.llm4s.metrics.MetricsCollector.noop, ProviderExchangeLogging.Disabled)
-    result.isRight shouldBe true
+  it should "construct a client with options" in {
+    val options = org.llm4s.llmconnect.LlmClientOptions(
+      metrics = org.llm4s.metrics.MetricsCollector.noop,
+      exchangeLogging = ProviderExchangeLogging.Disabled
+    )
+    VertexAIClient(testConfig, options).isRight shouldBe true
   }
 
   it should "return a recoverable NetworkError when the stream fails mid-read" in {
     val resetting = new java.io.InputStream {
       override def read(): Int = throw new java.io.IOException("Connection reset")
     }
-    val mockHttp = stub[Llm4sHttpClient]
-    (mockHttp.post _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    (mockHttp.get _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
-    (mockHttp.postStream _).when(*, *, *, *).returns(Right(StreamingHttpResponse(200, resetting)))
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onGet _).when(*, *, *, *).returns(Right(HttpResponse(200, tokenBody, Map.empty)))
+    (mockHttp.onPostStream _).when(*, *, *, *).returns(Right(StreamingHttpResponse(200, resetting)))
 
     val client = new VertexAIClient(
       testConfig,
@@ -648,9 +637,85 @@ class VertexAICoverageSpec extends AnyFlatSpec with Matchers with MockFactory {
       ProviderExchangeLogging.Disabled,
       mockHttp
     )
-    client.streamComplete(Conversation(Seq(UserMessage("Hi"))), CompletionOptions(), _ => ()) match {
-      case Left(e: org.llm4s.error.NetworkError) => org.llm4s.error.LLMError.isRecoverable(e) shouldBe true
+    client.streamComplete(Conversation(Seq(UserMessage("Hi"))), CompletionOptions())(_ => ()) match {
+      case Left(e: org.llm4s.error.NetworkError) => e.isRetryable shouldBe true
       case other                                 => fail(s"expected a NetworkError, got $other")
     }
+  }
+
+  "VertexAIClient" should "send thinking as generationConfig.thinkingConfig, as the Gemini API client does" in {
+    var capturedBody = ""
+    val client       = captureBodyClient(capturedBody = _, testConfig.withModel(ModelName("gemini-2.5-pro")))
+    val result = client.complete(
+      Conversation(Seq(UserMessage("Hi"))),
+      CompletionOptions().withThinking(Thinking.Adaptive)
+    )
+    result.isRight shouldBe true
+    ujson.read(capturedBody)("generationConfig")("thinkingConfig") shouldBe
+      ujson.Obj("thinkingBudget" -> -1, "includeThoughts" -> true)
+    result.toOption.get.adjustments shouldBe Nil
+  }
+
+  // ---- #3126: a refused token is retried once, and user credentials name their quota project ----
+
+  /**
+   * A client on an `authorized_user` file with a quota project, whose token endpoint hands out `tok-1`, `tok-2`, ...
+   * and whose model endpoint refuses `tok-1` with a 401. Returns the client and the Authorization and
+   * x-goog-user-project headers of each model call.
+   */
+  private def refusingFirstTokenClient()
+    : (VertexAIClient, java.util.concurrent.ConcurrentLinkedQueue[(String, String)]) = {
+    val file = java.nio.file.Files.createTempFile("vertex-user", ".json")
+    file.toFile.deleteOnExit()
+    java.nio.file.Files.writeString(
+      file,
+      """{"type":"authorized_user","client_id":"id","client_secret":"s","refresh_token":"r","quota_project_id":"bill-me"}"""
+    )
+    val issued = new java.util.concurrent.atomic.AtomicInteger(0)
+    val calls  = new java.util.concurrent.ConcurrentLinkedQueue[(String, String)]()
+    def answer(headers: Map[String, String]): Int = {
+      val auth = headers.getOrElse("Authorization", "")
+      calls.add(auth -> headers.getOrElse("x-goog-user-project", ""))
+      if (auth == "Bearer tok-1") 401 else 200
+    }
+    val sse      = "data: " + successBody.replace("\n", "") + "\n\n"
+    val mockHttp = stub[StubbedHttpCalls]
+    (mockHttp.onPost _).when(*, *, *, *).onCall {
+      (url: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
+        Right {
+          if (url.contains("oauth2.googleapis.com"))
+            HttpResponse(200, s"""{"access_token":"tok-${issued.incrementAndGet()}","expires_in":3600}""", Map.empty)
+          else if (answer(headers) == 401)
+            HttpResponse(401, """{"error":{"code":401,"message":"revoked"}}""", Map.empty)
+          else HttpResponse(200, successBody, Map.empty)
+        }
+    }
+    (mockHttp.onPostStream _).when(*, *, *, *).onCall {
+      (_: String, headers: Map[String, String], _: String, _: scala.concurrent.duration.FiniteDuration) =>
+        val status = answer(headers)
+        val body   = if (status == 401) """{"error":{"code":401,"message":"revoked"}}""" else sse
+        Right(StreamingHttpResponse(status, new java.io.ByteArrayInputStream(body.getBytes("UTF-8"))))
+    }
+    val config = testConfig.withCredentialFilePath(Some(file.toString))
+    (
+      new VertexAIClient(config, org.llm4s.metrics.MetricsCollector.noop, ProviderExchangeLogging.Disabled, mockHttp),
+      calls
+    )
+  }
+
+  import scala.jdk.CollectionConverters.*
+
+  "VertexAIClient" should "drop a token refused with a 401 and retry once with a fresh one, on complete (#3126)" in {
+    val (client, calls) = refusingFirstTokenClient()
+    client.complete(Conversation(Seq(UserMessage("hi")))).isRight shouldBe true
+    calls.asScala.toSeq shouldBe Seq("Bearer tok-1" -> "bill-me", "Bearer tok-2" -> "bill-me")
+    client.close()
+  }
+
+  it should "drop a token refused with a 401 and retry once with a fresh one, on a stream (#3126)" in {
+    val (client, calls) = refusingFirstTokenClient()
+    client.streamComplete(Conversation(Seq(UserMessage("hi"))))(_ => ()).isRight shouldBe true
+    calls.asScala.toSeq.map(_._1) shouldBe Seq("Bearer tok-1", "Bearer tok-2")
+    client.close()
   }
 }

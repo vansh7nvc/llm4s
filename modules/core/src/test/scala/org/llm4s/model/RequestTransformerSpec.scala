@@ -1,5 +1,7 @@
 package org.llm4s.model
 
+import org.llm4s.error.ValidationError
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.llmconnect.model.{ CompletionOptions, ResponseFormat, SystemMessage, UserMessage }
 import org.llm4s.toolapi.{ Schema, ToolBuilder }
 import org.scalatest.EitherValues
@@ -25,7 +27,7 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
   }
 
   def transformer(service: ModelRegistryService): RequestTransformer =
-    RequestTransformer.adjusted(service)((id, caps) => if (isConstrained(id)) constrained else caps)
+    RequestTransformer.adjusted(service)((id, caps) => if (isConstrained(id.asString)) constrained else caps)
 
   // ============================================
   // Temperature constraint tests
@@ -36,9 +38,9 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 0.7)
+        val options = CompletionOptions(temperature = Some(0.7))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = false)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = false)
 
         result.isLeft shouldBe true
         result.left.value.message should include("Temperature")
@@ -46,17 +48,34 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
 
   }
 
+  test("An unsupported option should be reported on the field 'options', one violation per option (#4077)") {
+    org.llm4s.model.ModelRegistryTestSupport.defaultServiceResult() match
+      case Left(error) =>
+        fail(error.message)
+      case Right(service) =>
+        val options = CompletionOptions(temperature = Some(0.7))
+
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = false)
+
+        result match
+          case Left(error: ValidationError) =>
+            error.field shouldBe "options"
+            error.violations should have size 1
+            error.violations.head should include("Temperature")
+          case other => fail(s"expected a ValidationError, got $other")
+  }
+
   test("O-series models should adjust temperature to 1.0 when dropUnsupported=true") {
     org.llm4s.model.ModelRegistryTestSupport.defaultServiceResult() match
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 0.7)
+        val options = CompletionOptions(temperature = Some(0.7))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = true)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = true)
 
         result.isRight shouldBe true
-        result.toOption.get.temperature shouldBe 1.0
+        result.toOption.get.temperature shouldBe Some(1.0)
   }
 
   test("O-series models should allow temperature=1.0") {
@@ -64,12 +83,12 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 1.0)
+        val options = CompletionOptions(temperature = Some(1.0))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = false)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = false)
 
         result.isRight shouldBe true
-        result.toOption.get.temperature shouldBe 1.0
+        result.toOption.get.temperature shouldBe Some(1.0)
 
   }
 
@@ -82,9 +101,9 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 1.0, topP = 0.9)
+        val options = CompletionOptions(temperature = Some(1.0), topP = Some(0.9))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = false)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = false)
 
         result.isLeft shouldBe true
         result.left.value.message should include("top_p")
@@ -95,12 +114,12 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 1.0, topP = 0.9)
+        val options = CompletionOptions(temperature = Some(1.0), topP = Some(0.9))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = true)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = true)
 
         result.isRight shouldBe true
-        result.toOption.get.topP shouldBe 1.0
+        result.toOption.get.topP shouldBe None
   }
 
   test("O-series models should reject presence_penalty when dropUnsupported=false") {
@@ -108,9 +127,9 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 1.0, presencePenalty = 0.5)
+        val options = CompletionOptions(temperature = Some(1.0), presencePenalty = Some(0.5))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = false)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = false)
 
         result.isLeft shouldBe true
         result.left.value.message should include("presence_penalty")
@@ -121,12 +140,12 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 1.0, presencePenalty = 0.5)
+        val options = CompletionOptions(temperature = Some(1.0), presencePenalty = Some(0.5))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = true)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = true)
 
         result.isRight shouldBe true
-        result.toOption.get.presencePenalty shouldBe 0.0
+        result.toOption.get.presencePenalty shouldBe None
   }
 
   test("O-series models should reject frequency_penalty when dropUnsupported=false") {
@@ -134,9 +153,9 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 1.0, frequencyPenalty = 0.5)
+        val options = CompletionOptions(temperature = Some(1.0), frequencyPenalty = Some(0.5))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = false)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = false)
 
         result.isLeft shouldBe true
         result.left.value.message should include("frequency_penalty")
@@ -147,12 +166,12 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 1.0, frequencyPenalty = 0.5)
+        val options = CompletionOptions(temperature = Some(1.0), frequencyPenalty = Some(0.5))
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = true)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = true)
 
         result.isRight shouldBe true
-        result.toOption.get.frequencyPenalty shouldBe 0.0
+        result.toOption.get.frequencyPenalty shouldBe None
   }
 
   // ============================================
@@ -165,13 +184,13 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         fail(error.message)
       case Right(service) =>
         val options = CompletionOptions(
-          temperature = 0.7,
-          topP = 0.9,
-          presencePenalty = 0.5,
-          frequencyPenalty = 0.5
+          temperature = Some(0.7),
+          topP = Some(0.9),
+          presencePenalty = Some(0.5),
+          frequencyPenalty = Some(0.5)
         )
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = false)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = false)
 
         result.isLeft shouldBe true
         val message = result.left.value.message
@@ -187,20 +206,20 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         fail(error.message)
       case Right(service) =>
         val options = CompletionOptions(
-          temperature = 0.7,
-          topP = 0.9,
-          presencePenalty = 0.5,
-          frequencyPenalty = 0.5
+          temperature = Some(0.7),
+          topP = Some(0.9),
+          presencePenalty = Some(0.5),
+          frequencyPenalty = Some(0.5)
         )
 
-        val result = transformer(service).transformOptions("o1", options, dropUnsupported = true)
+        val result = transformer(service).transformOptions(ModelName("o1"), options, dropUnsupported = true)
 
         result.isRight shouldBe true
         val transformed = result.toOption.get
-        transformed.temperature shouldBe 1.0
-        transformed.topP shouldBe 1.0
-        transformed.presencePenalty shouldBe 0.0
-        transformed.frequencyPenalty shouldBe 0.0
+        transformed.temperature shouldBe Some(1.0)
+        transformed.topP shouldBe None
+        transformed.presencePenalty shouldBe None
+        transformed.frequencyPenalty shouldBe None
   }
 
   // ============================================
@@ -217,7 +236,7 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
           UserMessage("Hello!")
         )
 
-        val result = transformer(service).transformMessages("o1", messages)
+        val result = transformer(service).transformMessages(ModelName("o1"), messages)
 
         result.length shouldBe 2
         result.head shouldBe a[UserMessage]
@@ -235,7 +254,7 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
           UserMessage("Hello!")
         )
 
-        val result = transformer(service).transformMessages("gpt-4o", messages)
+        val result = transformer(service).transformMessages(ModelName("gpt-4o"), messages)
 
         result.length shouldBe 2
         result.head shouldBe a[SystemMessage]
@@ -251,9 +270,9 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        transformer(service).requiresFakeStreaming("o1") shouldBe true
-        transformer(service).requiresFakeStreaming("o1-preview") shouldBe true
-        transformer(service).requiresFakeStreaming("o1-mini") shouldBe true
+        transformer(service).requiresFakeStreaming(ModelName("o1")) shouldBe true
+        transformer(service).requiresFakeStreaming(ModelName("o1-preview")) shouldBe true
+        transformer(service).requiresFakeStreaming(ModelName("o1-mini")) shouldBe true
   }
 
   test("Standard models should not require fake streaming") {
@@ -261,8 +280,8 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        transformer(service).requiresFakeStreaming("gpt-4o") shouldBe false
-        transformer(service).requiresFakeStreaming("gpt-4-turbo") shouldBe false
+        transformer(service).requiresFakeStreaming(ModelName("gpt-4o")) shouldBe false
+        transformer(service).requiresFakeStreaming(ModelName("gpt-4-turbo")) shouldBe false
   }
 
   // ============================================
@@ -274,39 +293,12 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        transformer(service).requiresFakeStreaming("o1") shouldBe true
-        transformer(service).requiresFakeStreaming("o1-preview") shouldBe true
-        transformer(service).requiresFakeStreaming("o1-mini") shouldBe true
-        transformer(service).requiresFakeStreaming("o3") shouldBe true
-        transformer(service).requiresFakeStreaming("o3-mini") shouldBe true
-        transformer(service).requiresFakeStreaming("openai/o1") shouldBe true
-  }
-
-  // ============================================
-  // Disallowed params query tests
-  // ============================================
-
-  test("O-series models should return disallowed params set") {
-    org.llm4s.model.ModelRegistryTestSupport.defaultServiceResult() match
-      case Left(error) =>
-        fail(error.message)
-      case Right(service) =>
-        val disallowed = transformer(service).disallowedParams("o1")
-
-        disallowed should contain("top_p")
-        disallowed should contain("presence_penalty")
-        disallowed should contain("frequency_penalty")
-        disallowed should contain("logprobs")
-  }
-
-  test("Standard models should return empty disallowed params set") {
-    org.llm4s.model.ModelRegistryTestSupport.defaultServiceResult() match
-      case Left(error) =>
-        fail(error.message)
-      case Right(service) =>
-        val disallowed = transformer(service).disallowedParams("gpt-4o")
-
-        disallowed shouldBe empty
+        transformer(service).requiresFakeStreaming(ModelName("o1")) shouldBe true
+        transformer(service).requiresFakeStreaming(ModelName("o1-preview")) shouldBe true
+        transformer(service).requiresFakeStreaming(ModelName("o1-mini")) shouldBe true
+        transformer(service).requiresFakeStreaming(ModelName("o3")) shouldBe true
+        transformer(service).requiresFakeStreaming(ModelName("o3-mini")) shouldBe true
+        transformer(service).requiresFakeStreaming(ModelName("openai/o1")) shouldBe true
   }
 
   // ============================================
@@ -318,16 +310,16 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
   // ============================================
 
   private def withPingTool: Either[String, CompletionOptions] =
-    ToolBuilder[Map[String, Any], String]("ping", "Answers pong", Schema.`object`[Map[String, Any]]("No parameters"))
+    ToolBuilder[String]("ping", "Answers pong", Schema.`object`[Map[String, Any]]("No parameters"))
       .withHandler(_ => Right("pong"))
-      .buildSafe()
+      .build()
       .left
       .map(_.message)
       .map(tool => CompletionOptions().withTools(Seq(tool)))
 
   private def noFunctionCalling(service: ModelRegistryService): RequestTransformer =
     RequestTransformer.withOverrides(
-      Map("test-model" -> ModelCapabilities(supportsFunctionCalling = Some(false))),
+      Map(ModelName("test-model") -> ModelCapabilities(supportsFunctionCalling = Some(false))),
       service
     )
 
@@ -335,7 +327,7 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
     val result = for {
       service <- ModelRegistryTestSupport.defaultServiceResult().left.map(_.message)
       options <- withPingTool
-    } yield noFunctionCalling(service).transformOptions("test-model", options, dropUnsupported = false)
+    } yield noFunctionCalling(service).transformOptions(ModelName("test-model"), options, dropUnsupported = false)
 
     result.value.left.value.message should include("Function calling not supported for test-model")
   }
@@ -344,7 +336,7 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
     val result = for {
       service <- ModelRegistryTestSupport.defaultServiceResult().left.map(_.message)
       options <- withPingTool
-    } yield noFunctionCalling(service).transformOptions("test-model", options, dropUnsupported = true)
+    } yield noFunctionCalling(service).transformOptions(ModelName("test-model"), options, dropUnsupported = true)
 
     result.value.value.tools shouldBe empty
   }
@@ -355,9 +347,9 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         fail(error.message)
       case Right(service) =>
         val customCaps        = ModelCapabilities(supportsResponseSchema = Some(false))
-        val customTransformer = RequestTransformer.withOverrides(Map("test-model" -> customCaps), service)
+        val customTransformer = RequestTransformer.withOverrides(Map(ModelName("test-model") -> customCaps), service)
         val options           = CompletionOptions().withResponseFormat(ResponseFormat.Json)
-        val result            = customTransformer.transformOptions("test-model", options, dropUnsupported = true)
+        val result = customTransformer.transformOptions(ModelName("test-model"), options, dropUnsupported = true)
         result.isRight shouldBe true
         result.toOption.get.responseFormat shouldBe None
   }
@@ -368,10 +360,10 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         fail(error.message)
       case Right(service) =>
         val customCaps        = ModelCapabilities(supportsResponseSchema = Some(false))
-        val customTransformer = RequestTransformer.withOverrides(Map("test-model" -> customCaps), service)
+        val customTransformer = RequestTransformer.withOverrides(Map(ModelName("test-model") -> customCaps), service)
         val options           = CompletionOptions().withResponseFormat(ResponseFormat.Json)
 
-        val result = customTransformer.transformOptions("test-model", options, dropUnsupported = false)
+        val result = customTransformer.transformOptions(ModelName("test-model"), options, dropUnsupported = false)
 
         result.isRight shouldBe true
         result.toOption.get.responseFormat shouldBe Some(ResponseFormat.Json)
@@ -385,11 +377,11 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         fail(error.message)
       case Right(service) =>
         val customCaps        = ModelCapabilities(supportsResponseSchema = Some(false))
-        val customTransformer = RequestTransformer.withOverrides(Map("test-model" -> customCaps), service)
+        val customTransformer = RequestTransformer.withOverrides(Map(ModelName("test-model") -> customCaps), service)
         val schema            = ujson.Obj("type" -> "object")
         val options           = CompletionOptions().withResponseFormat(ResponseFormat.JsonSchema(schema))
 
-        val result = customTransformer.transformOptions("test-model", options, dropUnsupported = false)
+        val result = customTransformer.transformOptions(ModelName("test-model"), options, dropUnsupported = false)
 
         result.isLeft shouldBe true
         result.left.value.message should include("Structured output")
@@ -402,11 +394,11 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         fail(error.message)
       case Right(service) =>
         val customCaps        = ModelCapabilities(supportsResponseSchema = Some(false))
-        val customTransformer = RequestTransformer.withOverrides(Map("test-model" -> customCaps), service)
+        val customTransformer = RequestTransformer.withOverrides(Map(ModelName("test-model") -> customCaps), service)
         val schema            = ujson.Obj("type" -> "object")
         val options           = CompletionOptions().withResponseFormat(ResponseFormat.JsonSchema(schema))
 
-        val result = customTransformer.transformOptions("test-model", options, dropUnsupported = true)
+        val result = customTransformer.transformOptions(ModelName("test-model"), options, dropUnsupported = true)
 
         result.isRight shouldBe true
         result.toOption.get.responseFormat shouldBe None
@@ -418,10 +410,10 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         fail(error.message)
       case Right(service) =>
         val customCaps        = ModelCapabilities(supportsResponseSchema = Some(true))
-        val customTransformer = RequestTransformer.withOverrides(Map("test-model" -> customCaps), service)
+        val customTransformer = RequestTransformer.withOverrides(Map(ModelName("test-model") -> customCaps), service)
         val options           = CompletionOptions().withResponseFormat(ResponseFormat.Json)
 
-        val result = customTransformer.transformOptions("test-model", options, dropUnsupported = false)
+        val result = customTransformer.transformOptions(ModelName("test-model"), options, dropUnsupported = false)
 
         result.isRight shouldBe true
         result.toOption.get.responseFormat shouldBe Some(ResponseFormat.Json)
@@ -433,10 +425,10 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         fail(error.message)
       case Right(service) =>
         val customCaps        = ModelCapabilities(supportsResponseSchema = None)
-        val customTransformer = RequestTransformer.withOverrides(Map("unknown-model" -> customCaps), service)
+        val customTransformer = RequestTransformer.withOverrides(Map(ModelName("unknown-model") -> customCaps), service)
         val options           = CompletionOptions().withResponseFormat(ResponseFormat.Json)
 
-        val result = customTransformer.transformOptions("unknown-model", options, dropUnsupported = false)
+        val result = customTransformer.transformOptions(ModelName("unknown-model"), options, dropUnsupported = false)
 
         result.isRight shouldBe true
         result.toOption.get.responseFormat shouldBe Some(ResponseFormat.Json)
@@ -456,10 +448,11 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
           disallowedParams = Some(Set("max_tokens"))
         )
 
-        val customTransformer = RequestTransformer.withOverrides(Map("my-custom-model" -> customCaps), service)
-        val options           = CompletionOptions(temperature = 0.7)
+        val customTransformer =
+          RequestTransformer.withOverrides(Map(ModelName("my-custom-model") -> customCaps), service)
+        val options = CompletionOptions(temperature = Some(0.7))
 
-        val result = customTransformer.transformOptions("my-custom-model", options, dropUnsupported = false)
+        val result = customTransformer.transformOptions(ModelName("my-custom-model"), options, dropUnsupported = false)
 
         result.isLeft shouldBe true
         result.left.value.message should include("Temperature")
@@ -475,14 +468,14 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options = CompletionOptions(temperature = 0.7, topP = 0.9)
+        val options = CompletionOptions(temperature = Some(0.7), topP = Some(0.9))
         val messages = Seq(
           SystemMessage("Be helpful"),
           UserMessage("Hello")
         )
 
         val result = TransformationResult.transform(
-          "o1",
+          ModelName("o1"),
           options,
           messages,
           transformer(service),
@@ -492,8 +485,8 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
         result.isRight shouldBe true
         val tr = result.toOption.get
 
-        tr.options.temperature shouldBe 1.0
-        tr.options.topP shouldBe 1.0
+        tr.options.temperature shouldBe Some(1.0)
+        tr.options.topP shouldBe None
         tr.messages.head shouldBe a[UserMessage]
         tr.messages.head.content should include("[System]:")
         tr.requiresFakeStreaming shouldBe true
@@ -504,11 +497,11 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val options  = CompletionOptions(temperature = 0.7)
+        val options  = CompletionOptions(temperature = Some(0.7))
         val messages = Seq(UserMessage("Hello"))
 
         val result = TransformationResult.transform(
-          "o1",
+          ModelName("o1"),
           options,
           messages,
           transformer(service),
@@ -527,12 +520,12 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        val withOverride = RequestTransformer.withOverrides(Map("o1" -> ModelCapabilities()), service)
-        val options      = CompletionOptions(temperature = 0.7, topP = 0.9)
+        val withOverride = RequestTransformer.withOverrides(Map(ModelName("o1") -> ModelCapabilities()), service)
+        val options      = CompletionOptions(temperature = Some(0.7), topP = Some(0.9))
 
-        withOverride.transformOptions("o1", options, dropUnsupported = false) shouldBe Right(options)
-        withOverride.requiresFakeStreaming("o1") shouldBe false
-        withOverride.transformMessages("o1", Seq(SystemMessage("s"))) shouldBe Seq(SystemMessage("s"))
+        withOverride.transformOptions(ModelName("o1"), options, dropUnsupported = false) shouldBe Right(options)
+        withOverride.requiresFakeStreaming(ModelName("o1")) shouldBe false
+        withOverride.transformMessages(ModelName("o1"), Seq(SystemMessage("s"))) shouldBe Seq(SystemMessage("s"))
   }
 
   test("adjusted should receive the model id and the capabilities found for it") {
@@ -540,12 +533,98 @@ class RequestTransformerSpec extends AnyFunSuite with Matchers with EitherValues
       case Left(error) =>
         fail(error.message)
       case Right(service) =>
-        var seen: Option[(String, ModelCapabilities)] = None
+        var seen: Option[(ModelName, ModelCapabilities)] = None
         val t = RequestTransformer.adjusted(service) { (id, caps) =>
           seen = Some(id -> caps)
           caps
         }
-        t.disallowedParams("some-model")
-        seen.map(_._1) shouldBe Some("some-model")
+        t.requiresFakeStreaming(ModelName("some-model"))
+        seen.map(_._1) shouldBe Some(ModelName("some-model"))
+  }
+
+  // ============================================
+  // Models that take no sampling parameter (#2909)
+  // ============================================
+
+  private def noSampling(service: ModelRegistryService, capabilities: ModelCapabilities): RequestTransformer =
+    RequestTransformer.adjusted(service)((_, _) => capabilities)
+
+  private val unsampled = List(
+    "supports_sampling_params: false" -> ModelCapabilities(supportsSamplingParams = Some(false)),
+    "disallowed_params"               -> ModelCapabilities(disallowedParams = Some(Set("temperature", "top_p")))
+  )
+
+  test("a temperature and a top_p the model does not take are dropped and reported, whatever their value") {
+    import org.llm4s.llmconnect.model.{ RequestAdjustment, RequestOption }
+    val service = org.llm4s.model.ModelRegistryTestSupport.defaultService()
+    for {
+      (label, capabilities) <- unsampled
+      temperature           <- List(0.2, 1.0)
+    }
+      withClue(s"$label, temperature $temperature: ") {
+        val options = CompletionOptions(temperature = Some(temperature), topP = Some(0.9), maxTokens = Some(100))
+        val (sent, adjustments) =
+          noSampling(service, capabilities).adjustOptions(ModelName("some-model"), options).value
+        sent.temperature shouldBe None
+        sent.topP shouldBe None
+        sent.maxTokens shouldBe Some(100)
+        adjustments shouldBe Seq(
+          RequestAdjustment.Dropped(RequestOption.Temperature, "temperature not supported for some-model"),
+          RequestAdjustment.Dropped(RequestOption.TopP, "top_p not supported for some-model")
+        )
+      }
+  }
+
+  test("a temperature the model does not take is an error when unsupported options may not be dropped") {
+    val service = org.llm4s.model.ModelRegistryTestSupport.defaultService()
+    for ((label, capabilities) <- unsampled)
+      withClue(s"$label: ") {
+        val result = noSampling(service, capabilities)
+          .transformOptions(
+            ModelName("some-model"),
+            CompletionOptions(temperature = Some(0.2)),
+            dropUnsupported = false
+          )
+        result.left.value.message should include("temperature parameter not supported for some-model")
+      }
+  }
+
+  test("a model that takes no sampling parameter has nothing dropped when none was set") {
+    val service = org.llm4s.model.ModelRegistryTestSupport.defaultService()
+    val (sent, adjustments) = noSampling(service, ModelCapabilities(supportsSamplingParams = Some(false)))
+      .adjustOptions(ModelName("some-model"), CompletionOptions())
+      .value
+    sent shouldBe CompletionOptions()
+    adjustments shouldBe empty
+  }
+
+  test("the bundled catalog's supports_sampling_params is obeyed, and a model without the flag is sent what was set") {
+    val service     = org.llm4s.model.ModelRegistryTestSupport.defaultService()
+    val transformer = RequestTransformer.default(service)
+    val options     = CompletionOptions(temperature = Some(0.2))
+    for (
+      id <- List("claude-sonnet-5-5", "us.anthropic.claude-sonnet-5-5", "vertex_ai/claude-opus-5-5", "gemini-3.6-flash")
+    )
+      withClue(s"$id: ")(transformer.adjustOptions(ModelName(id), options).value._1.temperature shouldBe None)
+    for (id <- List("claude-sonnet-4-6", "claude-haiku-4-5", "gpt-4o"))
+      withClue(s"$id: ")(transformer.adjustOptions(ModelName(id), options).value._1.temperature shouldBe Some(0.2))
+  }
+
+  test("UnmappedOptions.sampling drops what the capabilities rule out, and nothing for unknown capabilities") {
+    import org.llm4s.llmconnect.model.RequestOption
+    val options = CompletionOptions(temperature = Some(0.2), topP = Some(0.9))
+    val (kept, report) =
+      UnmappedOptions.sampling("m", options, Some(ModelCapabilities(supportsSamplingParams = Some(false))))
+    kept.temperature shouldBe None
+    kept.topP shouldBe None
+    report.map(_.option) shouldBe List(RequestOption.Temperature, RequestOption.TopP)
+    UnmappedOptions.sampling("m", options, None) shouldBe (options, Nil)
+    UnmappedOptions.sampling("m", options, Some(ModelCapabilities())) shouldBe (options, Nil)
+    UnmappedOptions.sampling(
+      "m",
+      CompletionOptions(),
+      Some(ModelCapabilities(supportsSamplingParams = Some(false)))
+    ) shouldBe
+      (CompletionOptions(), Nil)
   }
 }

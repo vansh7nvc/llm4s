@@ -1,14 +1,18 @@
 ---
 layout: page
 title: Migrating from 0.x to 1.0
+description: "The upgrade path to LLM4S 1.0 from any 0.x release: the Scalafix rule for your starting version, then the notes from 0.7.0 to 1.0.0."
+search_title: "Migrate LLM4S from 0.x to 1.0"
 parent: Migrations
 nav_order: 10
+type: upgrade
 ---
 
 # Migrating from 0.x to 1.0
 {: .no_toc }
 
-This guide consolidates all breaking changes introduced across the 0.x series and will be updated when v1.0 ships. If you are upgrading from a specific 0.x release, work through each section that applies to your starting version.
+The upgrade path to 1.0 from any 0.x release: the Scalafix rule for the release you are on, then the notes from
+0.7.0 to 1.0.0.
 {: .fs-6 .fw-300 }
 
 ## Table of contents
@@ -19,200 +23,57 @@ This guide consolidates all breaking changes introduced across the 0.x series an
 
 ---
 
-## Overview
+## Upgrading to 1.1.0
 
-The 0.x series established the core abstractions and steadily hardened the API surface. Three categories of breaking changes occurred:
+**1.1.0** is the first 1.x minor release. Upgrade to 1.0.0 first, as below; then [Upgrading from 1.0 to 1.1](1-0-to-1-1)
+and its [RAG and memory](1-0-to-1-1-rag-and-memory) page list what changed. The frozen modules' `@Stable` APIs did not
+break; the notes are behaviour changes, deprecations and changes to Beta and Experimental modules. From code still
+compiling against 1.0.x, `Llm4sMigrateFrom_1_0` adds the fields that positional patterns now need:
 
-| Version | Change type | Summary |
-|---|---|---|
-| 0.1.13 | Module restructure | Modules moved into `modules/` subdirectory; `DBx` and legacy codegen removed |
-| 0.1.14 | Module removal | `DBx` module removed; use the RAG module instead |
-| 0.3.0 | API removal | All throwing APIs removed; `Safe` variants required |
-| 0.3.2 | Type rename | `LLMProvider` replaced by `ProviderKind` |
-
----
-
-## `LLMProvider` replaced by `ProviderKind` (0.3.2)
-
-> **Superseded.** `ProviderKind` has itself been replaced, by the opaque type `ProviderId`, as
-> part of slice 4 ([#1131](https://github.com/llm4s/llm4s/issues/1131)). Coming from 0.2.x or
-> earlier, follow the steps below and then apply
-> [`ProviderKind` becomes `ProviderId`](../reference/migration); coming from 0.3.2 or later,
-> go straight there.
-
-The `LLMProvider` sealed trait was removed and replaced with `ProviderKind`. Any exhaustive pattern match on `LLMProvider` fails to compile with a missing-case error.
-
-### Before (0.x)
-
-```scala
-import org.llm4s.llmconnect.provider.LLMProvider
-
-config.provider match {
-  case LLMProvider.OpenAI     => ...
-  case LLMProvider.Anthropic  => ...
-  case LLMProvider.Azure      => ...
-  case LLMProvider.Ollama     => ...
-  case LLMProvider.Gemini     => ...
-}
+```bash
+sbt "scalafixAll dependency:Llm4sMigrateFrom_1_0@org.llm4s::llm4s-scalafix:1.1.0"
 ```
 
-### After (0.3.2+)
+## Upgrading to 1.0.0
 
-```scala
-import org.llm4s.types.ProviderModelTypes.ProviderKind
+**1.0.0** is released. Every 0.x release could break source or binary compatibility, each break listed under the
+CHANGELOG's *Breaking changes* with a note in the [Migration Guide](../reference/migration); **0.7.0** set the
+binary-compatibility baseline (MiMa) for the seven frozen modules, `llm4s-agent` included, and 1.0.0 followed it with
+no release in between. From 1.0.0 the frozen modules are source and binary compatible across 1.x: what that covers is
+in the [Compatibility and Deprecation Policy](../reference/compatibility-policy).
 
-config.provider match {
-  case ProviderKind.OpenAI     => ...
-  case ProviderKind.Anthropic  => ...
-  case ProviderKind.Azure      => ...
-  case ProviderKind.Ollama     => ...
-  case ProviderKind.Gemini     => ...
-}
+**Scalafix.** The mechanical source breaks since 0.4.1 have Scalafix rules
+([Scalafix: migration rules](../reference/scalafix#migration-rules)), published from 1.0.0 as
+`org.llm4s::llm4s-scalafix`. Run the one umbrella rule for the version you start from, while your code still compiles
+against that version, with [sbt-scalafix](../reference/scalafix#running-a-migration-rule) and
+`semanticdbEnabled := true` in the build:
+
+```bash
+sbt "scalafixAll dependency:Llm4sMigrateFrom_0_7@org.llm4s::llm4s-scalafix:1.0.0"
 ```
 
-### Migration steps
+That is the rule for 0.7.x; from 0.6.x it is `Llm4sMigrateFrom_0_6`, and from 0.5.x `Llm4sMigrateFrom_0_5`. Then set
+the llm4s version to 1.0.0 and compile: a rule reports a lint where it cannot rewrite safely, and the rest is fixed
+by hand from the compiler's errors and the [CHANGELOG](https://github.com/llm4s/llm4s/blob/main/CHANGELOG.md)'s
+*Breaking changes*.
 
-1. Replace imports of `org.llm4s.llmconnect.provider.LLMProvider` with `org.llm4s.types.ProviderModelTypes.ProviderKind`.
-2. Replace all `LLMProvider.*` cases with their `ProviderKind.*` equivalents (e.g. `LLMProvider.OpenAI` → `ProviderKind.OpenAI`). The `config.provider` accessor name is unchanged — only its type changed from `LLMProvider` to `ProviderKind`.
-3. Recompile — exhaustive pattern-match warnings will surface any remaining gaps.
-
----
-
-## Throwing APIs removed (0.3.0)
-
-In 0.2.x the following methods returned values directly but threw `IllegalStateException` on failure. They were deprecated in 0.2.x and **removed in 0.3.0**.
-
-For the full before/after table and code examples see the dedicated guide:
-[Migrating from v0.2.9 to v0.3.0](v0.2.9-to-v0.3.0.md)
-
-Quick reference — replace every occurrence of the left-hand form with the right:
-
-| Removed (throws) | Replacement (returns `Result[T]`) |
-|---|---|
-| `DateTimeTool.tool` | `DateTimeTool.toolSafe` |
-| `CalculatorTool.tool` | `CalculatorTool.toolSafe` |
-| `UUIDTool.tool` | `UUIDTool.toolSafe` |
-| `JSONTool.tool` | `JSONTool.toolSafe` |
-| `BuiltinTools.core` | `BuiltinTools.coreSafe` |
-| `BuiltinTools.safe(cfg)` | `BuiltinTools.withHttpSafe(cfg)` |
-| `BuiltinTools.withFiles(...)` | `BuiltinTools.withFilesSafe(...)` |
-| `BuiltinTools.development(...)` | `BuiltinTools.developmentSafe(...)` |
-| `agent.initialize(query, tools)` | `agent.initializeSafe(query, tools)` |
-| `builder.build()` | `builder.buildSafe()` |
+**Before 0.7.0 there are no upgrade pages.** The API was not stable before 1.0, so the notes between 0.x releases
+were removed from the site; they remain in the repository at the
+[v1.1.0 tag](https://github.com/llm4s/llm4s/blob/v1.1.0/docs/migrations).
 
 ---
 
-## `DBx` module removed (0.1.14)
+## From 0.7.0 to 1.0.0
 
-The `DBx` module (PostgreSQL / vector-store scaffolding) was removed. Its functionality is superseded by the `rag` module.
+0.7.0 is the baseline, so little changed after it: a frozen API found wrong was fixed before 1.0.0 made the promise.
+Nothing in the frozen modules changed binary-incompatibly. The Scalafix rule `Llm4sMigrateFrom_0_7` rewrites the
+mechanical part ([Scalafix: migration rules](../reference/scalafix#migration-rules)).
 
-### Migration steps
-
-1. Remove `"org.llm4s" %% "llm4s-dbx" % version` from your `build.sbt`.
-2. Add `"org.llm4s" %% "llm4s-core" % version` if not already present (the RAG pipeline lives in `core`).
-3. Replace `DBx`-based vector operations with `RAGConfig` / `PgSearchIndex`.
-
-```scala
-// Before
-import org.llm4s.dbx.VectorStore
-val store = VectorStore.postgres(connectionString)
-
-// After
-import org.llm4s.rag.RAGConfig
-val config = RAGConfig.default.withPgVector(connectionString)
-```
-
----
-
-## Module layout change (0.1.13)
-
-All SBT modules moved from the repo root into the `modules/` subdirectory:
-
-| Before | After |
-|---|---|
-| `core/` | `modules/core/` |
-| `samples/` | `modules/samples/` |
-| `workspace/` | `modules/workspace/` |
-
-If you reference source paths directly (e.g. in IDE imports or custom scripts) update them accordingly. SBT artifact coordinates (`groupId`, `artifactId`) did **not** change *in 0.1.13*. They did change in 0.4.0 — see [Artifact coordinate rename (v0.4.0)](../reference/migration#artifact-coordinate-rename-v040).
-
----
-
-## Environment variable renames
-
-No environment variable was renamed in 0.x, but one set stopped being read. The unified `EMBEDDING_MODEL` format (`provider/model-name`) was *added* in 0.2.8 as the recommended form, and is still bound by llm4s-core's `reference.conf`.
-
-Since 0.3.2 ([#903](https://github.com/llm4s/llm4s/pull/903)) llm4s no longer reads `LLM_MODEL`. Chat providers are configured as named sections under `llm4s.providers` in your `application.conf`. Each provider module binds its vendor's API-key variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...) to a shared `llm4s.credentials.<provider>.apiKey`, which a section without its own `apiKey` uses ([#1132](https://github.com/llm4s/llm4s/issues/1132)); other variables, such as `OLLAMA_BASE_URL`, are read only where a section binds them with `${?VAR}`. See [From `LLM_MODEL` to named provider sections](../reference/migration#from-llm_model-to-named-provider-sections).
-
----
-
-## Build dependency changes
-
-| Version | Change |
-|---|---|
-| 0.1.11 | Ollama provider added — no new dependency required (pure HTTP) |
-| 0.2.0 | Cats `Validated` used internally — already a transitive dependency |
-| 0.2.6 | PostgreSQL integration tests require a running Postgres with `pgvector` |
-
----
-
-## Agent event stream replaced (#1329)
-
-The `AgentEvent` hierarchy and `runWithEvents` are replaced by `Agent.stream` and the `AgentEvents`
-vocabulary; `TraceEvent.AgentStateUpdated` is replaced by `TraceEvent.AgentRunEnded`.
-
-| Before | After |
-|---|---|
-| `agent.runWithEvents(query)(onEvent)` | `agent.stream(threadId, query)(listener).flatMap(_.await())` |
-| `runCollectingEvents` | collect in the listener, or replay with `GraphRuntime.subscribe(threadId, afterSeq = 0)` |
-| `AgentEvent.TextDelta(delta)` | `AgentEvents.TextDelta(d)` (`d.text`, `d.attempt`) with `withStreaming()` |
-| `ToolCallStarted`/`ToolCallCompleted`/`ToolCallFailed` | `AgentEvents.ToolCallStarted`, `ToolCallResult` (live), `ToolExecuted` (durable, with outcome) |
-| `HandoffStarted`/`HandoffCompleted` | `AgentEvents.HandedOff` |
-| `InputGuardrail*`/`OutputGuardrail*` | `AgentEvents.GuardrailBlocked` (on a block); the outcome on `AgentStatus.Blocked` |
-| `AgentStarted`/`AgentCompleted`/`AgentFailed`, `StepStarted`/`StepCompleted` | kernel events: `RunStarted`, `RunCompleted`, `RunFailed`; `ModelCallStarted`/`ModelCallCompleted` |
-| `TraceEvent.AgentStateUpdated` | `TraceEvent.AgentRunEnded` |
-| `context.progress(payload)` | `context.progress(name, version, payload)`, or an `EventType` |
-| `ModelStep.next(messages, tools)` | `next(messages, tools, call)` |
-
-`await()` returns once the listener has returned from the run's last event, so whatever it collected
-is complete. `AgentRunEnded.usage` is the run's own usage, not the thread's: a dashboard that summed
-the old cumulative figure per run double counted. A slow `AgentIO.stream`/`AgentZ.stream` consumer
-loses live events and gets a `StreamEvent.LiveGap` with their count; it no longer cancels the run.
-
-See the [streaming guide](../guide/agents/streaming.md).
-
----
-
-## Provider and embedding configs gain `timeouts` (#712)
-
-The provider config case classes (`OpenAIConfig`, `AzureConfig`, `AnthropicConfig`, `GeminiConfig`,
-`VertexAIConfig`, `OllamaConfig`, `DeepSeekConfig`, `ZaiConfig`, `MistralConfig`, `CohereConfig`,
-`OpenAICompatibleConfig`, `BedrockConfig`, `WatsonXConfig`) and `EmbeddingProviderConfig` take a trailing
-`timeouts: ProviderTimeouts`, defaulting to `ProviderTimeouts.default` (each client's own defaults). There is
-no overload with the old arity.
-
-| Caller | Change |
-|---|---|
-| Scala source, `new X(...)` or `X(...)` | none - the default fills `timeouts`; recompile |
-| Scala binaries compiled against the old constructor | recompile (the old signature is gone: `NoSuchMethodError`) |
-| Kotlin | pass `ProviderTimeouts.default()` last, e.g. `EmbeddingProviderConfig(baseUrl, model, apiKey, ProviderTimeouts.default())` |
-| Java | pass the default timeouts last; `default` is a Java keyword, so build them with `ProviderTimeouts.apply(scala.Option.empty(), scala.Option.empty())` |
-| Pattern match `case X(a, b, c) =>` | add the field, or match `X(a, b, c, _)` |
-
-To set timeouts from code, use `withTimeouts(ProviderTimeouts(...))`; from config, the section's
-`timeouts { request = 3m, stream = 15m }` block (see
-[Timeouts](../getting-started/configuration#timeouts)).
-
----
-
-## Towards v1.0
-
-> **Note:** v1.0 has not shipped yet. This section will be completed when the 1.0 release is cut.
-
-Expected areas of change before 1.0:
-
-- Decide on cross-module artifact split (`llm4s-core` vs `llm4s-agent` vs `llm4s-rag`)
-- Remove all remaining `0.x`-deprecated symbols
-- Enforce MiMa binary-compatibility checks against the 1.0 baseline (see [issue #924](https://github.com/llm4s/llm4s/issues/924))
-
-Follow the [CHANGELOG](../../CHANGELOG.md) and [GitHub releases](https://github.com/llm4s/llm4s/releases) for announcements.
+- [An error's `provider` is a `ProviderId`](0-7-0-to-1-0#an-errors-provider-is-a-providerid-2936):
+  `RateLimitError(ProviderId("openai"))`, and `error.provider.asString` where a `String` is wanted; a provider
+  module passes its `ProviderId` to `HttpErrorMapper`, `PartEncoding`, `ensureSuccess` and `mapServiceError` too. The
+  one source break; the rule `ErrorProviderIdTyped` rewrites it.
+- [A cut-off answer ends `Truncated`, Anthropic's `max_tokens` default, and reported penalties](0-7-0-to-1-0#a-cut-off-answer-ends-truncated-anthropics-max_tokens-default-and-reported-penalties-2933):
+  behaviour, not signatures. An agent with `withOutput` whose answer is cut off ends `AgentStatus.Truncated` where
+  0.7.0 returned a `Left`, and `llm4s-anthropic` no longer sends `max_tokens = 2048` when `maxTokens` is unset;
+  the OpenRouter client no longer fits a Claude model's thinking budget under 2048.

@@ -6,7 +6,6 @@ import org.llm4s.error.RateLimitError
 import org.llm4s.error.ServiceError
 import org.llm4s.javaapi.ConversationBuilder
 import org.llm4s.javaapi.JCompletion
-import org.llm4s.javaapi.JLlmClient
 import org.llm4s.javaapi.LlmErrorKind
 import org.llm4s.javaapi.LlmException
 import org.llm4s.llmconnect.LLMClient
@@ -27,6 +26,7 @@ import scala.util.Left
 import scala.util.Right
 import java.math.BigDecimal
 import java.time.Duration
+import java.time.Instant
 import java.util.Optional
 import java.util.OptionalInt
 import java.util.concurrent.TimeUnit
@@ -50,18 +50,25 @@ internal class RecordingClient(private val reply: Either<LLMError, Completion>) 
         onChunk: Function1<StreamedChunk, BoxedUnit>,
     ): Either<LLMError, Completion> = complete(conversation, options)
 
-    override fun getContextWindow(): Int = 4096
-    override fun getReserveCompletion(): Int = 512
+    override fun contextWindow(): Int = 4096
+    override fun reserveCompletion(): Int = 512
 }
 
 /** A reply with text, a model, usage, a cost and a tool call; Scala types appear only in building it. */
-internal fun reply(text: String = "Let me check.", cost: Option<Any> = Option.apply(0.0015)): Completion =
+internal fun reply(
+    text: String = "Let me check.",
+    cost: Option<scala.math.BigDecimal> = Option.apply(scala.math.BigDecimal(BigDecimal("0.0015"))),
+): Completion =
     Completion.apply(
-        "reply-1", 0L, text, "gpt-4o-2024-08-06", AssistantMessage.apply(text),
-        scala.jdk.javaapi.CollectionConverters.asScala(listOf(ToolCall("c1", "weather", ujson.Str("Paris")))).toList(),
-        Option.apply(TokenUsage.apply(12, 5, 17, Option.empty(), Option.apply<Any>(8), Option.apply<Any>(3))),
+        "reply-1", Instant.EPOCH, "gpt-4o-2024-08-06",
+        AssistantMessage.apply(
+            text,
+            scala.jdk.javaapi.CollectionConverters.asScala(listOf(ToolCall("c1", "weather", ujson.Str("Paris")))).toList(),
+        ),
+        Option.apply(TokenUsage.apply(12, 5, 17, Option.empty(), Option.apply<Any>(8), Option.apply<Any>(3), Option.empty())),
         cost,
         scala.jdk.javaapi.CollectionConverters.asScala(listOf<Citation>()).toList(),
+        Completion.`apply$default$8`(), Completion.`apply$default$9`(), Completion.`apply$default$10`(),
     )
 
 /**
@@ -73,7 +80,7 @@ class CompletionTest {
     @Test
     fun `completion returns the model, usage, cost and tool calls of the reply`() {
         val model = RecordingClient(Right(reply()))
-        val answer: JCompletion = JLlmClient(model).completion("Weather in Paris?").get()
+        val answer: JCompletion = org.llm4s.javaapi.Llm4s.wrapClient(model).completion("Weather in Paris?").get()
 
         assertEquals("Let me check.", answer.content())
         assertEquals("gpt-4o-2024-08-06", answer.model())
@@ -87,7 +94,7 @@ class CompletionTest {
 
     @Test
     fun `an unknown cost is an empty Optional`() {
-        val answer = JLlmClient(RecordingClient(Right(reply(cost = Option.empty())))).completion("q").get()
+        val answer = org.llm4s.javaapi.Llm4s.wrapClient(RecordingClient(Right(reply(cost = Option.empty())))).completion("q").get()
         assertEquals(Optional.empty(), answer.estimatedCost())
     }
 
@@ -97,7 +104,7 @@ class CompletionTest {
         val conversation = ConversationBuilder.create().user("hi").build()
         val options = org.llm4s.javaapi.JCompletionOptions.builder().maxTokens(64).build()
 
-        assertEquals("Let me check.", JLlmClient(model).completion(conversation, options).get().content())
+        assertEquals("Let me check.", org.llm4s.javaapi.Llm4s.wrapClient(model).completion(conversation, options).get().content())
         assertEquals(Option.apply<Any>(64), model.sent.single().second.maxTokens())
     }
 
@@ -108,13 +115,16 @@ class CompletionTest {
         LlmErrorKind.NETWORK -> "network"
         LlmErrorKind.SERVICE -> "service"
         LlmErrorKind.VALIDATION -> "validation"
+        LlmErrorKind.CONTENT_FILTER -> "content-filter"
+        LlmErrorKind.CONTEXT_LENGTH -> "context-length"
+        LlmErrorKind.MODEL_NOT_FOUND -> "model-not-found"
         LlmErrorKind.CONFIGURATION -> "configuration"
         LlmErrorKind.CANCELLED -> "cancelled"
         LlmErrorKind.OTHER -> "other"
     }
 
     private fun failureOf(error: LLMError): LlmException =
-        JLlmClient(RecordingClient(Left(error))).completion("q").error
+        org.llm4s.javaapi.Llm4s.wrapClient(RecordingClient(Left(error))).completion("q").error
 
     @Test
     fun `a when over the error kind covers every one`() {
@@ -125,7 +135,7 @@ class CompletionTest {
     fun `a failed completion reads its kind, recoverability, retry delay and status as properties`() {
         val limited = failureOf(RateLimitError.apply("openai", FiniteDuration.apply(3L, TimeUnit.SECONDS)))
         assertEquals("rate-limit", kindName(limited.kind))
-        assertTrue(limited.isRecoverable)
+        assertTrue(limited.isRetryable)
         assertEquals(Optional.of(Duration.ofSeconds(3)), limited.retryAfter)
         assertEquals(OptionalInt.empty(), limited.statusCode)
 
@@ -135,6 +145,6 @@ class CompletionTest {
 
         val badKey = failureOf(AuthenticationError.apply("openai", "bad key"))
         assertEquals(LlmErrorKind.AUTHENTICATION, badKey.kind)
-        assertFalse(badKey.isRecoverable)
+        assertFalse(badKey.isRetryable)
     }
 }

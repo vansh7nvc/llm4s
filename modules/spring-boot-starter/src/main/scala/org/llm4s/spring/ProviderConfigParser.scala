@@ -1,8 +1,13 @@
 package org.llm4s.spring
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.error.ConfigurationError
-import org.llm4s.javaapi.LlmResult
+import org.llm4s.javaapi.{ LlmResult, ProviderModules }
+import org.llm4s.security.Secret
+import org.llm4s.types.Result
 import org.llm4s.llmconnect.config._
+import org.llm4s.llmconnect.spi.ProviderRegistry
 
 object ProviderConfigParser {
 
@@ -13,7 +18,7 @@ object ProviderConfigParser {
     LlmResult.failure(ConfigurationError(message, List(key)))
 
   def parse(properties: Llm4sProperties): LlmResult[ProviderConfig] = {
-    val provider = text(properties.provider).toLowerCase
+    val provider = text(properties.provider).toLowerCase(java.util.Locale.ROOT)
     val model    = text(properties.model)
 
     if (provider.isEmpty) {
@@ -30,11 +35,25 @@ object ProviderConfigParser {
       )
     } else {
       provider match {
-        case "openai"    => parseOpenAI(properties, model)
-        case "anthropic" => parseAnthropic(properties, model)
-        case "ollama"    => parseOllama(properties, model)
+        // The provider modules are optional dependencies of the starter (#1496): the application declares the one
+        // it uses, and a provider whose module is absent fails here with the artifact to add.
+        case "openai" =>
+          ProviderModules.guard(ProviderModules.OpenAI, "llm4s.provider=openai")(parseOpenAI(properties, model))
+        case "anthropic" =>
+          ProviderModules.guard(ProviderModules.Anthropic, "llm4s.provider=anthropic")(
+            parseAnthropic(properties, model)
+          )
+        case "ollama" =>
+          ProviderModules.guard(ProviderModules.Ollama, "llm4s.provider=ollama")(parseOllama(properties, model))
         case unknown =>
-          invalid(s"Unknown provider: '$unknown'. Supported: openai, anthropic, ollama", "llm4s.provider")
+          val registered = ProviderRegistry.default.descriptors.map(_.id.asString).mkString("[", ", ", "]")
+          invalid(
+            s"Unknown provider: '$unknown'. The flat llm4s.provider key supports openai, anthropic and ollama; " +
+              s"configure any other provider under llm4s.providers.<name> " +
+              s"(llm4s.default-provider=<name>, llm4s.providers.<name>.provider=<id>). " +
+              s"Providers on the classpath: $registered",
+            "llm4s.provider"
+          )
       }
     }
   }
@@ -44,20 +63,31 @@ object ProviderConfigParser {
     if (apiKey.isEmpty) {
       invalid("llm4s.api-key is required for OpenAI", "llm4s.api-key")
     } else {
-      val baseUrl = Some(text(p.baseUrl)).filter(_.nonEmpty).getOrElse("https://api.openai.com/v1")
+      val baseUrl = Some(text(p.baseUrl)).filter(_.nonEmpty).map(BaseUrl(_)).getOrElse(OpenAIConfig.DEFAULT_BASE_URL)
       val org     = Some(text(p.organization)).filter(_.nonEmpty)
-      LlmResult.success(
-        OpenAIConfig(
-          apiKey = apiKey,
-          model = model,
-          organization = org,
-          baseUrl = baseUrl,
-          contextWindow = p.contextWindow,
-          reserveCompletion = p.reserveCompletion
-        )
-      )
+      val api     = optional(p.api, OpenAIApi.parse(_))
+      val summary = optional(p.reasoningSummary, OpenAIReasoningSummary.parse(_))
+      (api, summary) match {
+        case (Left(e), _) => invalid(s"llm4s.api is invalid: ${e.message}", "llm4s.api")
+        case (_, Left(e)) => invalid(s"llm4s.reasoning-summary is invalid: ${e.message}", "llm4s.reasoning-summary")
+        case (Right(a), Right(r)) =>
+          LlmResult.success(
+            OpenAIConfig(
+              apiKey = Secret(apiKey),
+              model = ModelName(model),
+              organization = org,
+              baseUrl = baseUrl,
+              contextWindow = p.contextWindow,
+              reserveCompletion = p.reserveCompletion
+            ).withApi(a).withReasoningSummary(r).withKeepReasoning(p.keepReasoning)
+          )
+      }
     }
   }
+
+  /** `value` read by `parse` when it says something; blank is `None`. */
+  private def optional[A](value: String, parse: String => Result[A]): Result[Option[A]] =
+    Some(text(value)).filter(_.nonEmpty).fold[Result[Option[A]]](Right(None))(v => parse(v).map(Some(_)))
 
   private def parseAnthropic(p: Llm4sProperties, model: String): LlmResult[ProviderConfig] = {
     val apiKey = text(p.apiKey)
@@ -67,9 +97,9 @@ object ProviderConfigParser {
       val baseUrl = Some(text(p.baseUrl)).filter(_.nonEmpty).getOrElse("https://api.anthropic.com")
       LlmResult.success(
         AnthropicConfig(
-          apiKey = apiKey,
-          model = model,
-          baseUrl = baseUrl,
+          apiKey = Secret(apiKey),
+          model = ModelName(model),
+          baseUrl = BaseUrl(baseUrl),
           contextWindow = p.contextWindow,
           reserveCompletion = p.reserveCompletion
         )
@@ -81,8 +111,8 @@ object ProviderConfigParser {
     val baseUrl = Some(text(p.baseUrl)).filter(_.nonEmpty).getOrElse("http://localhost:11434")
     LlmResult.success(
       OllamaConfig(
-        model = model,
-        baseUrl = baseUrl,
+        model = ModelName(model),
+        baseUrl = BaseUrl(baseUrl),
         contextWindow = p.contextWindow,
         reserveCompletion = p.reserveCompletion
       )

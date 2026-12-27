@@ -1,5 +1,6 @@
 package org.llm4s.rag.permissions.pg
 
+import org.llm4s.security.Secret
 import org.llm4s.it.Tier
 import org.llm4s.it.tags.Docker
 import org.llm4s.llmconnect.EmbeddingClient
@@ -28,8 +29,9 @@ import scala.util.{ Try, Using }
  * whether the other could open it: `RAG.build` after `PgSearchIndex.initializeSchema()` failed with
  * `column "created_at" does not exist`.
  *
- * These tests use their own vectors and keyword tables and leave the shared permission tables
- * (`llm4s_collections`, `llm4s_principals`) in place, so they do not disturb other suites.
+ * These tests use their own vectors and keyword tables, and a collection under a root of their own, and remove exactly
+ * those afterwards ([[PgSuiteCleanup]]); the shared permission tables (`llm4s_collections`, `llm4s_principals`) stay in
+ * place, so they do not disturb other suites.
  *
  * Needs PostgreSQL with pgvector; set `PGVECTOR_TEST_URL` (CI's Docker tier provides it).
  */
@@ -40,7 +42,7 @@ class PgSharedVectorTableSpec extends AnyFlatSpec with Matchers with BeforeAndAf
 
   private val pgUrl      = sys.env.get("PGVECTOR_TEST_URL")
   private val pgUser     = sys.env.getOrElse("PGVECTOR_USER", "postgres")
-  private val pgPassword = sys.env.getOrElse("PGVECTOR_PASSWORD", "postgres")
+  private val pgPassword = Secret(sys.env.getOrElse("PGVECTOR_PASSWORD", "postgres"))
 
   private val suffix        = System.currentTimeMillis().toString
   private val createdTables = mutable.ListBuffer.empty[String]
@@ -59,7 +61,7 @@ class PgSharedVectorTableSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     name
   }
 
-  private def connect(url: String): Connection = DriverManager.getConnection(url, pgUser, pgPassword)
+  private def connect(url: String): Connection = DriverManager.getConnection(url, pgUser, pgPassword.reveal)
 
   private def newIndex(url: String, vectorTable: String): PgSearchIndex = {
     val keywordTable = tableName("kw")
@@ -100,17 +102,20 @@ class PgSharedVectorTableSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       Right(EmbeddingResponse(embeddings = request.input.map(_ => Seq(0.1, 0.2, 0.3))))
   }
 
+  // The suite's collection: under a root of its own, so cleanup removes exactly it (PgSuiteCleanup).
+  private val root                             = PgSuiteCleanup.runRoot("shared-vec")
+  private var rootIndex: Option[PgSearchIndex] = None
+
   override def afterAll(): Unit = {
-    openIndexes.foreach(i => Try(i.close()))
     pgUrl.foreach { url =>
-      Try {
-        Using.resource(connect(url)) { conn =>
-          Using.resource(conn.createStatement()) { stmt =>
-            createdTables.foreach(t => stmt.execute(s"DROP TABLE IF EXISTS $t"))
-          }
-        }
+      // Each base name is a vectors table, or the base of the keyword table its index creates as <base>_keyword.
+      val tables = createdTables.toSeq.flatMap(t => Seq(t, s"${t}_keyword"))
+      rootIndex match {
+        case Some(index) => PgSuiteCleanup.removeOwn(index, root, url, pgUser, pgPassword, tables)
+        case None        => PgSuiteCleanup.dropOwnTables(url, pgUser, pgPassword, tables)
       }
     }
+    openIndexes.foreach(i => Try(i.close()))
     super.afterAll()
   }
 
@@ -122,7 +127,7 @@ class PgSharedVectorTableSpec extends AnyFlatSpec with Matchers with BeforeAndAf
 
     // Before the fix: Left(... column "created_at" does not exist ...)
     val rag = RAG
-      .buildWithClient(RAGConfig.default.withSearchIndex(index), new EmbeddingClient(new FixedEmbeddingProvider()))
+      .buildWithClient(RAGConfig.default.withSearchIndex(index), EmbeddingClient(new FixedEmbeddingProvider()))
       .fold(e => fail(s"RAG.build failed: ${e.formatted}"), identity)
     rag.close()
     columnNames(url, table) should contain("created_at")
@@ -220,7 +225,8 @@ class PgSharedVectorTableSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     val store = PgVectorStore(url, pgUser, pgPassword, table).fold(e => fail(e.formatted), identity)
     try {
       val index = newIndex(url, table)
-      val path  = CollectionPath.unsafe(s"shared-vec-$suffix")
+      rootIndex = Some(index)
+      val path = root
       val result = for {
         _ <- index.initializeSchema()
         _ <- index.collections.ensureExists(CollectionConfig.publicLeaf(path))
@@ -230,7 +236,7 @@ class PgSharedVectorTableSpec extends AnyFlatSpec with Matchers with BeforeAndAf
           chunks = Seq(ChunkWithEmbedding("permissioned chunk", Array(0.1f, 0.2f, 0.3f), 0))
         )
         listed <- store.list(10, 0, None)
-      } yield (n, listed.flatMap(_.content))
+      } yield (n.size, listed.flatMap(_.content))
 
       result shouldBe Right((1, Seq("permissioned chunk")))
     } finally store.close()

@@ -14,7 +14,7 @@ class ConfigReaderPrecedenceSpec extends AnyWordSpec with Matchers {
         .defaultProvider()
         .fold(err => fail(err.toString), identity)
 
-      cfg.model shouldBe "fixture-model"
+      cfg.model.asString shouldBe "fixture-model"
     }
 
     "allow -D system property to override application.conf" in {
@@ -33,7 +33,11 @@ class ConfigReaderPrecedenceSpec extends AnyWordSpec with Matchers {
           case other =>
             fail(s"Expected FixtureChatConfig, got $other")
         }
-      } finally if (original == null) System.clearProperty(key) else System.setProperty(key, original)
+      } finally {
+        if (original == null) System.clearProperty(key) else System.setProperty(key, original)
+        // Drop the cached overridden property so later specs do not see it.
+        ConfigFactory.invalidateCaches()
+      }
     }
   }
 }

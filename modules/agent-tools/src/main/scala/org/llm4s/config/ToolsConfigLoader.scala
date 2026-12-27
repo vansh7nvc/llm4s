@@ -1,8 +1,10 @@
 // scalafix:off DisableSyntax.NoPureConfigDefault
 package org.llm4s.config
 
+import org.llm4s.security.Secret
 import org.llm4s.types.Result
 import org.llm4s.error.ConfigurationError
+import com.typesafe.config.Config
 import pureconfig.{ ConfigReader => PureConfigReader, ConfigSource }
 
 /**
@@ -17,7 +19,7 @@ import pureconfig.{ ConfigReader => PureConfigReader, ConfigSource }
  * @param safeSearch The safe search level (off, moderate, or strict)
  */
 final case class BraveSearchToolConfig(
-  apiKey: String,
+  apiKey: Secret,
   apiUrl: String,
   count: Int,
   safeSearch: String
@@ -45,7 +47,7 @@ final case class DuckDuckGoSearchToolConfig(
  * @param maxCharacters Maximum characters for text content
  */
 final case class ExaSearchToolConfig(
-  apiKey: String,
+  apiKey: Secret,
   apiUrl: String,
   numResults: Int,
   searchType: String,
@@ -59,9 +61,9 @@ object ExaSearchToolConfig {
   /**
    * Validate API key is non-empty.
    */
-  def validateApiKey(key: String): Result[String] = {
-    val trimmed = key.trim
-    if (trimmed.nonEmpty) Right(trimmed)
+  def validateApiKey(key: Secret): Result[Secret] = {
+    val trimmed = key.reveal.trim
+    if (trimmed.nonEmpty) Right(Secret(trimmed))
     else Left(ConfigurationError("apiKey is required", List("apiKey")))
   }
 
@@ -103,7 +105,7 @@ object ExaSearchToolConfig {
    * Validate search type is one of Exa's allowed values.
    */
   def validateSearchType(s: String): Result[String] = {
-    val normalized = s.trim.toLowerCase
+    val normalized = s.trim.toLowerCase(java.util.Locale.ROOT)
     if (ValidSearchTypes.contains(normalized))
       Right(normalized)
     else
@@ -143,6 +145,9 @@ object ExaSearchToolConfig {
  * configuration.
  *
  * {{{
+ * import org.llm4s.config.ToolsConfigLoader
+ * import org.llm4s.toolapi.builtin.search.BraveSearchTool
+ *
  * for
  *   config <- ToolsConfigLoader.loadBraveSearchTool()
  *   tool   <- BraveSearchTool.create(config)
@@ -155,6 +160,9 @@ object ExaSearchToolConfig {
  * `llm4s-agent-tools`' `reference.conf`.
  */
 object ToolsConfigLoader {
+
+  implicit private val secretReader: PureConfigReader[Secret] =
+    PureConfigReader[String].map(Secret(_))
 
   implicit private val braveSectionReader: PureConfigReader[BraveSearchToolConfig] =
     PureConfigReader.forProduct4("apiKey", "apiUrl", "count", "safeSearch")(BraveSearchToolConfig.apply)
@@ -212,6 +220,18 @@ object ToolsConfigLoader {
         ConfigurationError(s"Failed to load Exa Search tool config: $msg")
       }
       .flatMap(ExaSearchToolConfig.validated)
+
+  /** `loadBraveSearchTool(source)` from a `Config` the application already holds (#3065). */
+  def loadBraveSearchTool(config: Config): Result[BraveSearchToolConfig] =
+    loadBraveSearchTool(ConfigSource.fromConfig(config))
+
+  /** `loadDuckDuckGoSearchTool(source)` from a `Config` the application already holds (#3065). */
+  def loadDuckDuckGoSearchTool(config: Config): Result[DuckDuckGoSearchToolConfig] =
+    loadDuckDuckGoSearchTool(ConfigSource.fromConfig(config))
+
+  /** `loadExaSearchTool(source)` from a `Config` the application already holds (#3065). */
+  def loadExaSearchTool(config: Config): Result[ExaSearchToolConfig] =
+    loadExaSearchTool(ConfigSource.fromConfig(config))
 
   /** `loadBraveSearchTool(source)` against the current environment: system properties, `application.conf` and every `reference.conf`. */
   def loadBraveSearchTool(): Result[BraveSearchToolConfig] =

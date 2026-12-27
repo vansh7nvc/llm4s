@@ -1,12 +1,19 @@
 package org.llm4s.llmconnect.provider
 
 import org.llm4s.config.BedrockConfigKeys.*
-import org.llm4s.config.ProvidersConfigModel.NamedProviderConfig
+import org.llm4s.config.NamedProviderConfig
 import org.llm4s.error.ConfigurationError
 import org.llm4s.llmconnect.config.{ BedrockConfig, BedrockCredentials, ContextWindowResolver, ProviderConfig }
-import org.llm4s.llmconnect.spi.{ ProviderConfigKey, ProviderConfigSpec, ProviderDescriptor }
-import org.llm4s.llmconnect.{ LLMClient, LlmClientOptions }
+import org.llm4s.llmconnect.spi.{
+  ProviderBuildContext,
+  ProviderConfigContext,
+  ProviderConfigKey,
+  ProviderConfigSpec,
+  ProviderDescriptor
+}
+import org.llm4s.llmconnect.LLMClient
 import org.llm4s.model.ModelRegistryService
+import org.llm4s.security.Secret
 import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.llm4s.types.Result
 
@@ -42,27 +49,26 @@ object BedrockProvider extends ProviderDescriptor:
       ),
       ProviderConfigKey
         .optional(PROFILE_KEY, "the AWS shared-config profile to authenticate with")
-        .copy(env = Some(AWS_PROFILE)),
+        .withEnv(AWS_PROFILE),
       ProviderConfigKey
         .optional(ACCESS_KEY_ID_KEY, "an explicit AWS access key id (needs secretAccessKey)")
-        .copy(env = Some(AWS_ACCESS_KEY_ID)),
+        .withEnv(AWS_ACCESS_KEY_ID),
       ProviderConfigKey
         .optional(SECRET_ACCESS_KEY_KEY, "the AWS secret access key that goes with accessKeyId")
-        .copy(env = Some(AWS_SECRET_ACCESS_KEY)),
+        .withEnv(AWS_SECRET_ACCESS_KEY),
       ProviderConfigKey
         .optional(SESSION_TOKEN_KEY, "the session token for temporary AWS credentials")
-        .copy(env = Some(AWS_SESSION_TOKEN))
+        .withEnv(AWS_SESSION_TOKEN)
     )
   )
 
-  def buildConfig(providerName: String, section: NamedProviderConfig)(using
-    ContextWindowResolver
-  ): Result[ProviderConfig] =
+  def buildConfig(section: NamedProviderConfig, context: ProviderConfigContext): Result[ProviderConfig] =
+    given ContextWindowResolver = context.contextWindows
     for
-      region      <- ProviderDescriptor.requireExtra(providerName, section, REGION_KEY)
-      credentials <- credentialsOf(providerName, section)
+      region      <- ProviderDescriptor.requireExtra(context.providerName, section, REGION_KEY)
+      credentials <- credentialsOf(context.providerName, section)
       config <- BedrockConfig.fromValues(
-        modelName = section.model.asString,
+        modelName = section.model,
         region = region,
         credentials = credentials,
         profile = section.extra(PROFILE_KEY),
@@ -73,8 +79,9 @@ object BedrockProvider extends ProviderDescriptor:
   /** Both halves of a static credential pair, or neither; a lone half is a mistake worth naming. */
   private def credentialsOf(providerName: String, section: NamedProviderConfig): Result[Option[BedrockCredentials]] =
     (section.extra(ACCESS_KEY_ID_KEY), section.extra(SECRET_ACCESS_KEY_KEY), section.extra(SESSION_TOKEN_KEY)) match
-      case (Some(keyId), Some(secret), token) => Right(Some(BedrockCredentials(keyId, secret, token)))
-      case (None, None, None)                 => Right(None)
+      case (Some(keyId), Some(secret), token) =>
+        Right(Some(BedrockCredentials(Secret(keyId), Secret(secret), token.map(Secret(_)))))
+      case (None, None, None) => Right(None)
       case (None, None, Some(_)) =>
         Left(
           ConfigurationError(
@@ -88,9 +95,8 @@ object BedrockProvider extends ProviderDescriptor:
           )
         )
 
-  def buildClient(config: ProviderConfig, options: LlmClientOptions)(using
-    ModelRegistryService
-  ): Result[LLMClient] =
+  def build(config: ProviderConfig, context: ProviderBuildContext): Result[LLMClient] =
+    given ModelRegistryService = context.modelRegistry
     ProviderDescriptor
       .expectConfig[BedrockConfig](id, config)
-      .flatMap(BedrockClient(_, options.metrics, options.exchangeLogging))
+      .flatMap(BedrockClient(_, context.options))

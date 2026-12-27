@@ -1,8 +1,16 @@
 ---
 layout: page
 title: Master code review guidelines
-nav_order: 9
-parent: Reference
+description: "The LLM4S code review policy for the CI review bot and human reviewers: severity rubric, comment format, repository map and low-noise rules."
+nav_order: 2
+redirect_from:
+  - /reference/review-guidelines
+  - /reference/review-guidelines.html
+  - /reference/review-guidelines.main.backup
+  - /reference/review-guidelines.main.backup.html
+parent: Contribute
+permalink: /contribute/review-guidelines
+type: project
 ---
 
 # llm4s Master review guidelines
@@ -27,7 +35,7 @@ This document captures coding best practices derived from PR review feedback, pa
 5. [Code review checklist](#5-code-review-checklist-llm4s-specific)
 6. [API and design review](#6-api-and-design-review-checklist)
 7. [Architecture review](#7-architecture-review-checklist)
-8. [Functional programming patterns](#8-fp-patterns-in-llm4s)
+8. [Functional programming patterns](#8-functional-programming-patterns-in-llm4s)
 9. [Design patterns](#9-design-patterns-in-llm4s)
 10. [SOLID principles](#10-solid-in-llm4s)
 11. [Testing strategy](#11-testing-strategy-review)
@@ -178,7 +186,7 @@ llm4s/
 | `NoConfigFactory`  | `ConfigFactory.load()` | `org.llm4s.config`                   | CRITICAL |
 | `NoSysEnv`         | `sys.env(...)`         | `config/`, `samples/`, `workspace/`  | CRITICAL |
 | `NoSystemGetenv`   | `System.getenv(...)`   | Same as above                        | CRITICAL |
-| `NoKeywordTry`     | `try { ... }`          | `core.safety`                        | HIGH     |
+| `NoKeywordTry`     | `try { ... }`          | A region marked `// scalafix:off`    | HIGH     |
 | `NoInfixOperators` | `list map f`           | Use `list.map(f)`                    | MEDIUM   |
 
 ---
@@ -229,8 +237,11 @@ Sealed traits force exhaustiveness. `Result[A]` for runtime errors.
 **P5. Simple over clever**
 Prefer straightforward ADT over advanced type-level programming unless justified.
 
-**P6. API stability over rapid iteration**
-Breaking changes require deprecation cycle. Semver strictly enforced.
+**P6. API stability, on the policy's schedule**
+A breaking change to a Frozen module needs a deprecation cycle and a major release: in a 1.x release the old API
+stays, `@deprecated`, beside the new one. A Beta or Experimental API may change in a minor release, with a CHANGELOG
+*Breaking changes* line and a migration note. See the
+[Compatibility and Deprecation Policy](../reference/compatibility-policy).
 
 **P7. Soft functional style - pragmatism over purity**
 Immutable data and pure functions by default, without being religious about pure FP. If the simple solution works, use
@@ -1011,20 +1022,19 @@ Iterator.continually(rs).takeWhile(_.next()).map(extractRow).toSeq
 
 **Check**:
 
-- [ ] Breaking change? Add to changelog, bump version (major for breaking)
-- [ ] Deprecation cycle? Mark `@deprecated`, keep old method for 1 minor version
+- [ ] Breaking change to a Beta or Experimental API? A line under the CHANGELOG's `### Breaking changes` and a note in the [Migration Guide](../reference/migration)
+- [ ] Change to a `@Stable` API of a frozen module? No break in a 1.x release: deprecate the old API (`@deprecated`, a CHANGELOG *Deprecated* line) and keep it until the next major release; no MiMa filter excuses it
 - [ ] ScalaDoc on all `trait`, `case class`, public `def` with params
 - [ ] Binary compatibility check via MiMa (if applicable)
 
 **Template for API change comment**:
 
 ```markdown
-[HIGH] Breaking API change requires deprecation cycle
+[HIGH] Breaking change to a Stable API
 
-**Problem**: Renaming `Agent.execute` to `Agent.run` breaks existing code
-**Fix**: Keep `execute` as deprecated wrapper for 1 version:
-@deprecated("Use run() instead", "0.x.0")
-def execute(q: String): Result[AgentResult] = run(q)
+**Problem**: Renaming `Agent.execute` to `Agent.run` breaks existing code, and `Agent` is `@Stable`
+**Fix**: Add `run`, keep `execute` as a `@deprecated` forwarder until the next major release, and add a line under
+the CHANGELOG's `### Deprecated`
 **Reference**: Section 6.1
 ```
 
@@ -1182,9 +1192,11 @@ object ApiKey {
 
 ```scala
 for {
-  config <- Llm4sConfig.provider()
-  client <- LLMConnect.getClient(config)
-  result <- client.complete(conversation)
+  config   <- Llm4sConfig.defaultProvider()
+  registry <- Llm4sConfig.modelRegistryService()
+  given ModelRegistryService = registry
+  client   <- LLMConnect.getClient(config)
+  result   <- client.complete(conversation)
 } yield result
 ```
 
@@ -1234,9 +1246,9 @@ object LLMConnect {
 // GOOD - returns trait
 object LLMConnect {
   def getClient(config: ProviderConfig): Result[LLMClient] = config match {
-    case cfg: OpenAIConfig => Right(new OpenAIClient(cfg))
-    case cfg: AnthropicConfig => Right(new AnthropicClient(cfg))
-    case cfg: GeminiConfig => Right(new GeminiClient(cfg))
+    case cfg: OpenAIConfig => OpenAIClient(cfg)
+    case cfg: AnthropicConfig => AnthropicClient(cfg)
+    case cfg: GeminiConfig => GeminiClient(cfg)
   }
 }
 ```
@@ -1259,7 +1271,7 @@ class ToolBuilder {
     this
   }
 
-  def build(): ToolFunction[_, _] = new ToolFunction(name, description)
+  def build(): ToolFunction[_] = new ToolFunction(name, description)
 }
 
 // GOOD - immutable builder
@@ -1271,7 +1283,7 @@ case class ToolBuilder private(
 
   def withDescription(d: String): ToolBuilder = copy(description = Some(d))
 
-  def build(): Result[ToolFunction[_, _]] =
+  def build(): Result[ToolFunction[_]] =
     (name, description) match {
       case (Some(n), Some(d)) => Right(new ToolFunction(n, d))
       case _ => Left(LLMError.ValidationError("Missing name or description"))
@@ -2446,8 +2458,8 @@ Before submitting a PR, verify:
 
 
 - [Testing Guide](testing-guide) - Detailed testing practices
-- [Configuration Boundary](configuration-boundary) - Config architecture
-- [Scalafix Rules](scalafix) - Automated enforcement
+- [Configuration Boundary](../reference/configuration-boundary) - Config architecture
+- [Scalafix Rules](../reference/scalafix) - Automated enforcement
 
 ---
 
@@ -2461,7 +2473,7 @@ Quick reference for finding code examples in llm4s codebase.
 | **Factory pattern**     | `llmconnect/LLMConnect.scala`            | `LLMConnect.getClient`                |
 | **Builder pattern**     | `toolapi/ToolBuilder.scala`              | `class ToolBuilder`                   |
 | **for-comprehension**   | `agent/Agent.scala`                      | `Agent.run` method                    |
-| **Config boundary**     | `config/Llm4sConfig.scala`               | `Llm4sConfig.provider()`              |
+| **Config boundary**     | `config/Llm4sConfig.scala`               | `Llm4sConfig.defaultProvider()`       |
 | **Error ADT**           | `error/LLMError.scala`                   | `sealed trait LLMError`               |
 | **Newtype**             | `types/ModelName.scala`                  | `case class ModelName(value: String)` |
 | **Resource management** | `effect/cats/LLMClientIO.scala`          | `Resource[F, A]` usage                |

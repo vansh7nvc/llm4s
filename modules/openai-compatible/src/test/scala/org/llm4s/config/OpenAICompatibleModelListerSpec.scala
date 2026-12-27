@@ -1,6 +1,6 @@
 package org.llm4s.config
 
-import org.llm4s.config.ProvidersConfigModel.*
+import org.llm4s.types.ProviderModelTypes.*
 import org.llm4s.http.{ HttpResponse, MockHttpClient }
 import org.llm4s.types.ProviderModelTypes.ModelName
 import org.scalatest.funsuite.AnyFunSuite
@@ -148,10 +148,20 @@ class OpenAICompatibleModelListerSpec extends AnyFunSuite with Matchers:
         "http://localhost:8000/v1/",
         "http://localhost:8000/v1/models"
       ),
-      (MistralModelLister, ProviderId("mistral"), "https://api.mistral.ai/v1", "https://api.mistral.ai/v1/models")
+      (MistralModelLister, ProviderId("mistral"), "https://api.mistral.ai/v1", "https://api.mistral.ai/v1/models"),
+      (XaiModelLister, ProviderId("xai"), "https://api.x.ai/v1", "https://api.x.ai/v1/models"),
+      // A trailing slash on the configured base URL must not double the slash before `models` (#3646)
+      (XaiModelLister, ProviderId("xai"), "https://api.x.ai/v1/", "https://api.x.ai/v1/models"),
+      (DeepSeekModelLister, ProviderId("deepseek"), "https://api.deepseek.com/", "https://api.deepseek.com/models"),
+      (
+        OpenRouterModelLister,
+        ProviderId("openrouter"),
+        "https://or.example.test/api/v1/",
+        "https://or.example.test/api/v1/models"
+      )
     )
     cases.foreach { (lister, id, baseUrl, expected) =>
-      withClue(id.asString) {
+      withClue(s"${id.asString} $baseUrl") {
         val mockHttp = MockHttpClient(HttpResponse(200, modelsBody, Map.empty))
         lister
           .listModels(namedConfig(id, "m", baseUrl = Some(baseUrl), apiKey = Some("k")), mockHttp)
@@ -229,7 +239,7 @@ class OpenAICompatibleModelListerSpec extends AnyFunSuite with Matchers:
   test("openAICompatible layers the key, section-derived, provider and section headers in that order") {
     val lister = ProviderModelListers.openAICompatible(
       ProviderId("layered"),
-      "https://layered.invalid/v1",
+      BaseUrl("https://layered.invalid/v1"),
       extraHeaders = Map("X-Provider" -> "provider", "X-Shared" -> "provider"),
       sectionHeaders = section =>
         Map("X-From-Section" -> section.model.asString, "X-Shared" -> "section-derived", "Authorization" -> "derived")
@@ -260,7 +270,7 @@ class OpenAICompatibleModelListerSpec extends AnyFunSuite with Matchers:
         |  "not-an-object",
         |  { "id": "b" }
         |] }""".stripMargin
-    val lister   = ProviderModelListers.openAICompatible(ProviderId("meta"), "https://meta.invalid")
+    val lister   = ProviderModelListers.openAICompatible(ProviderId("meta"), BaseUrl("https://meta.invalid"))
     val mockHttp = MockHttpClient(HttpResponse(200, body, Map.empty))
 
     lister.listModels(namedConfig(ProviderId("meta"), "m", apiKey = Some("k")), mockHttp) shouldBe Right(
@@ -276,7 +286,7 @@ class OpenAICompatibleModelListerSpec extends AnyFunSuite with Matchers:
   }
 
   test("openAICompatible fails clearly on a payload with no data array") {
-    val lister   = ProviderModelListers.openAICompatible(ProviderId("meta"), "https://meta.invalid")
+    val lister   = ProviderModelListers.openAICompatible(ProviderId("meta"), BaseUrl("https://meta.invalid"))
     val mockHttp = MockHttpClient(HttpResponse(200, """{ "models": [] }""", Map.empty))
 
     lister.listModels(namedConfig(ProviderId("meta"), "m", apiKey = Some("k")), mockHttp).left.map(_.message) match
@@ -285,7 +295,7 @@ class OpenAICompatibleModelListerSpec extends AnyFunSuite with Matchers:
   }
 
   test("openAICompatible requires an API key unless told otherwise") {
-    val lister   = ProviderModelListers.openAICompatible(ProviderId("meta"), "https://meta.invalid")
+    val lister   = ProviderModelListers.openAICompatible(ProviderId("meta"), BaseUrl("https://meta.invalid"))
     val mockHttp = MockHttpClient(HttpResponse(200, modelsBody, Map.empty))
 
     lister.listModels(namedConfig(ProviderId("meta"), "m", apiKey = None), mockHttp).isLeft shouldBe true
@@ -293,8 +303,25 @@ class OpenAICompatibleModelListerSpec extends AnyFunSuite with Matchers:
   }
 
   test("openAICompatible reports a non-2xx listing response as an error") {
-    val lister   = ProviderModelListers.openAICompatible(ProviderId("meta"), "https://meta.invalid")
+    val lister   = ProviderModelListers.openAICompatible(ProviderId("meta"), BaseUrl("https://meta.invalid"))
     val mockHttp = MockHttpClient(HttpResponse(401, """{"error":"nope"}""", Map.empty))
 
     lister.listModels(namedConfig(ProviderId("meta"), "m", apiKey = Some("k")), mockHttp).isLeft shouldBe true
+  }
+
+  test("openAICompatible lister keeps a failed listing's request id and Retry-After on its ServiceError (#2266)") {
+    val config = namedConfig(ProviderId("meta"), "m", apiKey = Some("k"))
+    val response = HttpResponse(
+      503,
+      """{"error":"overloaded"}""",
+      Map("x-request-id" -> Seq("req-2266"), "retry-after" -> Seq("12"))
+    )
+    ProviderModelListers
+      .openAICompatible(ProviderId("meta"), BaseUrl("https://meta.invalid"))
+      .listModels(config, MockHttpClient(response)) match
+      case Left(err: org.llm4s.error.ServiceError) =>
+        err.status shouldBe 503
+        err.requestId shouldBe Some("req-2266")
+        err.retryAfter shouldBe Some(scala.concurrent.duration.DurationInt(12).seconds)
+      case other => fail(s"Expected a ServiceError, got $other")
   }

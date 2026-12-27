@@ -1,11 +1,14 @@
 package org.llm4s.llmconnect
 
+import org.llm4s.types.ProviderModelTypes.ModelName
 import org.llm4s.llmconnect.model._
 import org.llm4s.testutil.SmallStack
 import org.llm4s.toolapi.{ ObjectSchema, Schema }
+import org.llm4s.types.ProviderModelTypes.ProviderId
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import upickle.default.{ macroRW, ReadWriter }
+import java.time.Instant
 
 class StructuredOutputSpec extends AnyFlatSpec with Matchers {
 
@@ -22,9 +25,8 @@ class StructuredOutputSpec extends AnyFlatSpec with Matchers {
   def makeCompletion(content: String): Completion =
     Completion(
       id = "test-id",
-      created = 0L,
-      content = content,
-      model = "test-model",
+      created = Instant.EPOCH,
+      model = ModelName("test-model"),
       message = AssistantMessage(Some(content))
     )
 
@@ -35,14 +37,12 @@ class StructuredOutputSpec extends AnyFlatSpec with Matchers {
       lastOptions = options
       stubResponse
     }
-    def streamComplete(
-      conversation: Conversation,
-      options: CompletionOptions,
+    def streamComplete(conversation: Conversation, options: CompletionOptions)(
       onChunk: StreamedChunk => Unit
     ): org.llm4s.types.Result[Completion] =
       stubResponse
-    def getContextWindow(): Int     = 4096
-    def getReserveCompletion(): Int = 512
+    def contextWindow: Int     = 4096
+    def reserveCompletion: Int = 512
   }
 
   "completeStructured" should "parse valid JSON into the target type" in {
@@ -71,6 +71,18 @@ class StructuredOutputSpec extends AnyFlatSpec with Matchers {
     val stub   = new StubClient(Right(makeCompletion(raw)))
     val result = stub.completeStructured[Invoice](conversation, invoiceSchema)
     result shouldBe Right(Invoice("Acme", 3.0))
+  }
+
+  it should "parse the object in a reply that cites a source before it" in {
+    val raw  = "According to source [1], the invoice is: {\"vendor\":\"Acme\",\"amount\":3.5}"
+    val stub = new StubClient(Right(makeCompletion(raw)))
+    stub.completeStructured[Invoice](conversation, invoiceSchema) shouldBe Right(Invoice("Acme", 3.5))
+  }
+
+  it should "not take the first object of a list for the answer" in {
+    val raw  = "Two invoices: [{\"vendor\":\"Acme\",\"amount\":1.0},{\"vendor\":\"Bolt\",\"amount\":2.0}]"
+    val stub = new StubClient(Right(makeCompletion(raw)))
+    stub.completeStructured[Invoice](conversation, invoiceSchema).isLeft shouldBe true
   }
 
   it should "extract a balanced object when strings contain braces and escaped quotes" in {
@@ -103,10 +115,10 @@ class StructuredOutputSpec extends AnyFlatSpec with Matchers {
 
   it should "forward caller-supplied temperature alongside the response format" in {
     val json = """{"vendor":"X","amount":0.0}"""
-    val opts = CompletionOptions(temperature = 0.2)
+    val opts = CompletionOptions(temperature = Some(0.2))
     val stub = new StubClient(Right(makeCompletion(json)))
     stub.completeStructured[Invoice](conversation, invoiceSchema, opts)
-    stub.lastOptions.temperature shouldBe 0.2
+    stub.lastOptions.temperature shouldBe Some(0.2)
   }
 
   it should "return ValidationError when the response is not valid JSON" in {
@@ -125,9 +137,9 @@ class StructuredOutputSpec extends AnyFlatSpec with Matchers {
 
   it should "propagate provider failures unchanged" in {
     import org.llm4s.error.AuthenticationError
-    val stub   = new StubClient(Left(AuthenticationError("test", "bad key")))
+    val stub   = new StubClient(Left(AuthenticationError(ProviderId("test"), "bad key")))
     val result = stub.completeStructured[Invoice](conversation, invoiceSchema)
-    result shouldBe Left(AuthenticationError("test", "bad key"))
+    result shouldBe Left(AuthenticationError(ProviderId("test"), "bad key"))
   }
 
   it should "tolerate extra JSON fields not in the schema" in {

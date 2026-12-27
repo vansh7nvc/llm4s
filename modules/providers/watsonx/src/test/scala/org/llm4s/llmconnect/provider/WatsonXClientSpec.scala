@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.{ KnownSecrets, Secret }
 import org.llm4s.error.{ AuthenticationError, ConfigurationError, NetworkError, RateLimitError, ValidationError }
 import org.llm4s.http.{ FailingHttpClient, HttpResponse, MockHttpClient }
 import org.llm4s.llmconnect.config.WatsonXConfig
@@ -14,12 +17,12 @@ class WatsonXClientSpec extends AnyFunSuite with Matchers:
   private given ModelRegistryService = org.llm4s.model.ModelRegistryTestSupport.defaultService()
 
   private val config = WatsonXConfig(
-    apiKey = "secret key&=",
+    apiKey = Secret("secret key&="),
     projectId = "project-1",
     spaceId = None,
-    model = "ibm/granite-13b-instruct-v2",
-    baseUrl = "https://wx.example.com",
-    apiVersion = "2024-05-31",
+    model = ModelName("ibm/granite-13b-instruct-v2"),
+    baseUrl = BaseUrl("https://wx.example.com"),
+    apiVersion = "2026-09-25",
     iamUrl = "https://iam.example.com/identity/token",
     contextWindow = 8192,
     reserveCompletion = 1024
@@ -28,7 +31,7 @@ class WatsonXClientSpec extends AnyFunSuite with Matchers:
   private val iam = HttpResponse(200, """{"access_token":"tok-1","expires_in":3600}""")
   private val generation = HttpResponse(
     200,
-    """{"id":"g-1","results":[{"generated_text":"Hello","generated_token_count":2,"input_token_count":7}]}"""
+    """{"id":"g-1","choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}"""
   )
   private val hi = Conversation(Seq(SystemMessage("be brief"), UserMessage("Hi")))
 
@@ -38,7 +41,7 @@ class WatsonXClientSpec extends AnyFunSuite with Matchers:
     now: () => Long = () => 1000L
   ) = new WatsonXClient(cfg, httpClient = http, nowSeconds = now)
 
-  test("complete exchanges the key at the IAM endpoint, then calls text/generation with the bearer token") {
+  test("complete exchanges the key at the IAM endpoint, then calls text/chat with the bearer token") {
     val http   = new MockHttpClient(Seq(iam, generation))
     val result = client(http).complete(hi, CompletionOptions(maxTokens = Some(64)))
 
@@ -47,7 +50,7 @@ class WatsonXClientSpec extends AnyFunSuite with Matchers:
     completion.id shouldBe "g-1"
     completion.usage.map(u => (u.promptTokens, u.completionTokens, u.totalTokens)) shouldBe Some((7, 2, 9))
 
-    http.lastUrl shouldBe Some("https://wx.example.com/ml/v1/text/generation?version=2024-05-31")
+    http.lastUrl shouldBe Some("https://wx.example.com/ml/v1/text/chat?version=2026-09-25")
     http.lastHeaders.flatMap(_.get("Authorization")) shouldBe Some("Bearer tok-1")
     http.postCallCount shouldBe 2
   }
@@ -71,7 +74,7 @@ class WatsonXClientSpec extends AnyFunSuite with Matchers:
     c.complete(hi, CompletionOptions()).isRight shouldBe true
     now = 1000L + 3600L - 301L // 301s left: still outside the 300s buffer
     c.complete(hi, CompletionOptions()).isRight shouldBe true
-    http.postCallCount shouldBe 3 // one IAM exchange, two generations
+    http.postCallCount shouldBe 3 // one IAM exchange, two chat calls
 
     now = 1000L + 3600L - 299L // inside the buffer: refresh
     c.complete(hi, CompletionOptions()).isRight shouldBe true
@@ -105,68 +108,96 @@ class WatsonXClientSpec extends AnyFunSuite with Matchers:
     denied.complete(hi, CompletionOptions()).left.toOption.exists(_.isInstanceOf[AuthenticationError]) shouldBe true
   }
 
-  test("a response without results is a ValidationError") {
+  test("an error body echoing the IAM token it was sent with does not carry it into the error (#1932)") {
+    KnownSecrets.isolated {
+      // A shape no pattern heuristic recognises, echoed without its scheme: only registration can mask it.
+      val token = "opaqueIamToken0001abcd"
+      val http = new MockHttpClient(
+        Seq(
+          HttpResponse(200, s"""{"access_token":"$token","expires_in":3600}"""),
+          HttpResponse(500, s"""{"errors":[{"message":"request with $token failed"}]}""")
+        )
+      )
+      val message = client(http).complete(hi, CompletionOptions()).left.toOption.map(_.message).getOrElse(fail("Left"))
+      http.lastHeaders.flatMap(_.get("Authorization")) shouldBe Some(s"Bearer $token")
+      message should include("failed")
+      (message should not).include(token)
+    }
+  }
+
+  test("a response without choices is a ValidationError") {
     val result =
       client(new MockHttpClient(Seq(iam, HttpResponse(200, """{"id":"x"}""")))).complete(hi, CompletionOptions())
     result.left.toOption.exists(_.isInstanceOf[ValidationError]) shouldBe true
   }
 
-  test("the request body names the project, the model and flattens the conversation") {
+  test("the request body names the project, the model and sends the conversation as role messages") {
     val conversation = Conversation(
       Seq(
         SystemMessage("be brief"),
         UserMessage("Hi"),
         AssistantMessage("Hello"),
-        ToolMessage("42", "call-7"),
+        ToolMessage("42", ToolCallId("call-7")),
         UserMessage("Thanks")
       )
     )
-    val body = client(new MockHttpClient(iam)).createRequestBody(conversation, CompletionOptions(maxTokens = Some(32)))
+    val body = client(new MockHttpClient(iam))
+      .createRequestBody(conversation, CompletionOptions(maxTokens = Some(32)))
+      .toOption
+      .get
 
     body("model_id").str shouldBe "ibm/granite-13b-instruct-v2"
     body("project_id").str shouldBe "project-1"
     body.obj.contains("space_id") shouldBe false
-    body("parameters")("max_new_tokens").num shouldBe 32
-    body("input").str shouldBe
-      "[SYSTEM]: be brief\n[USER]: Hi\n[ASSISTANT]: Hello\n[TOOL_RESULT:call-7]: 42\n[USER]: Thanks\n[ASSISTANT]: "
+    body("max_tokens").num shouldBe 32
+    body("messages").arr.map(m => (m("role").str, m("content").str)) shouldBe Seq(
+      ("system", "be brief"),
+      ("user", "Hi"),
+      ("assistant", "Hello"),
+      ("tool", "42"),
+      ("user", "Thanks")
+    )
   }
 
   test("a space id replaces the project id, and top_p is sent only when it is not the default") {
     val spaced = config.copy(spaceId = Some("space-9"))
-    val body   = client(new MockHttpClient(iam), spaced).createRequestBody(hi, CompletionOptions(topP = 0.5))
+    val body =
+      client(new MockHttpClient(iam), spaced).createRequestBody(hi, CompletionOptions(topP = Some(0.5))).toOption.get
     body("space_id").str shouldBe "space-9"
     body.obj.contains("project_id") shouldBe false
-    body("parameters")("top_p").num shouldBe 0.5
+    body("top_p").num shouldBe 0.5
 
     client(new MockHttpClient(iam))
-      .createRequestBody(hi, CompletionOptions())("parameters")
+      .createRequestBody(hi, CompletionOptions())
+      .toOption
+      .get
       .obj
       .contains("top_p") shouldBe false
   }
 
-  test("streamComplete posts to generation_stream and accumulates text, finish and usage") {
+  test("streamComplete posts to chat_stream and accumulates text, finish and usage") {
     val events = Seq(
-      """{"results":[{"generated_text":"Hel","generated_token_count":1,"input_token_count":7,"stop_reason":"not_finished"}]}""",
-      """{"results":[{"generated_text":"lo","generated_token_count":2,"input_token_count":7,"stop_reason":"eos_token"}]}"""
+      """{"choices":[{"delta":{"content":"Hel"},"finish_reason":null}],"usage":{"prompt_tokens":7,"completion_tokens":1,"total_tokens":8}}""",
+      """{"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}"""
     ).map(data => s"id: 1\nevent: message\ndata: $data\n").mkString("\n")
     val http   = new MockHttpClient(Seq(iam, HttpResponse(200, events)))
     val chunks = ListBuffer.empty[StreamedChunk]
 
     val completion = client(http)
-      .streamComplete(hi, CompletionOptions(), chunks += _)
+      .streamComplete(hi, CompletionOptions())(chunks += _)
       .getOrElse(fail("expected a completion"))
 
-    http.lastUrl shouldBe Some("https://wx.example.com/ml/v1/text/generation_stream?version=2024-05-31")
-    chunks.flatMap(_.content).mkString shouldBe "Hello"
-    chunks.map(_.finishReason) shouldBe Seq(None, Some("eos_token"))
+    http.lastUrl shouldBe Some("https://wx.example.com/ml/v1/text/chat_stream?version=2026-09-25")
+    chunks.flatMap(_.contentDelta).mkString shouldBe "Hello"
+    chunks.map(_.finishReason) shouldBe Seq(None, None, Some(FinishReason.Stop))
     completion.content shouldBe "Hello"
-    completion.model shouldBe "ibm/granite-13b-instruct-v2"
+    completion.model shouldBe ModelName("ibm/granite-13b-instruct-v2")
     completion.usage.map(u => (u.promptTokens, u.completionTokens)) shouldBe Some((7, 2))
   }
 
   test("a streaming error status is mapped, not parsed as events") {
     val http   = new MockHttpClient(Seq(iam, HttpResponse(429, """{"errors":[{"message":"slow down"}]}""")))
-    val result = client(http).streamComplete(hi, CompletionOptions(), _ => ())
+    val result = client(http).streamComplete(hi, CompletionOptions())(_ => ())
     result.left.toOption.exists(_.isInstanceOf[RateLimitError]) shouldBe true
   }
 
@@ -178,6 +209,33 @@ class WatsonXClientSpec extends AnyFunSuite with Matchers:
 
   test("context window and completion reserve come from the config") {
     val c = client(new MockHttpClient(iam))
-    c.getContextWindow() shouldBe 8192
-    c.getReserveCompletion() shouldBe 1024
+    c.contextWindow shouldBe 8192
+    c.reserveCompletion shouldBe 1024
+  }
+
+  test("the version query parameter is IBM's current SDK date by default, and a configured apiVersion overrides it") {
+    WatsonXConfig.DEFAULT_API_VERSION shouldBe "2026-09-25"
+    val defaulted = WatsonXConfig
+      .fromValues(config.model, config.apiKey, Some(config.projectId), None, config.baseUrl)(using
+        org.llm4s.llmconnect.config.ContextWindowResolver(summon[ModelRegistryService])
+      )
+      .getOrElse(fail("expected a config"))
+    Seq(defaulted -> "2026-09-25", config.copy(apiVersion = "2025-01-01") -> "2025-01-01").foreach {
+      case (cfg, version) =>
+        val http = new MockHttpClient(Seq(iam, generation))
+        client(http, cfg).complete(hi, CompletionOptions()).isRight shouldBe true
+        http.lastUrl shouldBe Some(s"https://wx.example.com/ml/v1/text/chat?version=$version")
+    }
+  }
+
+  test("apply leaves a supplied HTTP client open when closed, and closes one it built (#2341)") {
+    val http = new MockHttpClient(Seq(iam, generation))
+    val supplied = WatsonXClient(config, org.llm4s.llmconnect.LlmClientOptions().withHttpClient(http))
+      .fold(e => fail(e.message), identity)
+    supplied.close()
+    http.closed shouldBe false
+
+    val owned = WatsonXClient(config).fold(e => fail(e.message), identity)
+    owned.close()
+    owned.complete(hi, CompletionOptions()).left.toOption.exists(_.isInstanceOf[ConfigurationError]) shouldBe true
   }

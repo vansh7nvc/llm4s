@@ -1,8 +1,9 @@
 package org.llm4s.context
 
-import org.llm4s.annotation.Stable
+import org.llm4s.annotation.Experimental
 import org.llm4s.llmconnect.model._
-import org.llm4s.types.Result
+import org.llm4s.types.{ Result, SemanticBlockId }
+import org.llm4s.util.CodePointBoundary
 import org.slf4j.LoggerFactory
 import scala.util.matching.Regex
 
@@ -51,9 +52,8 @@ import scala.util.matching.Regex
  * }}}
  *
  * @see [[SemanticBlocks]] for the block grouping algorithm
- * @see [[StructuredInfo]] for the extracted information types
  */
-@Stable
+@Experimental
 object HistoryCompressor {
   private val logger = LoggerFactory.getLogger(getClass)
 
@@ -93,7 +93,7 @@ object HistoryCompressor {
     logger.debug(s"Starting history compression: cap=$capTokens, keepLastK=$keepLastK")
 
     // Skip compression if messages already contain [HISTORY_SUMMARY] for idempotence
-    val existingSummaries = messages.filter(_.content.startsWith("[HISTORY_SUMMARY]"))
+    val existingSummaries = messages.filter(HistorySummaryMarker.isDigest)
     if (existingSummaries.nonEmpty) {
       logger.debug(s"Found ${existingSummaries.length} existing history summaries, skipping compression")
       Right(messages)
@@ -116,24 +116,53 @@ object HistoryCompressor {
       if (keepLastK <= 0) (blocks, Seq.empty)
       else blocks.splitAt(math.max(0, blocks.length - keepLastK))
 
-    val olderDigests = older.map(createBlockDigest)
+    // A block with an image or document is never digested: a digest is text, built from the messages' text
+    // view, and would lose the media without a trace (#1913). Nor is a block that shares a tool call with a block
+    // kept - one with media, or a recent one - so no call loses its result or result its call. The older blocks
+    // from the earliest of those on are kept as they are, so the history keeps its order; only the prefix before
+    // it is digested.
+    val kept                  = keptBlocks(older, recent)
+    val firstKept             = older.indexWhere(b => kept(b.id))
+    val (digested, keptOlder) = if (firstKept < 0) (older, Seq.empty) else older.splitAt(firstKept)
+    val olderDigests          = digested.map(createBlockDigest)
 
     val digestMessages: Seq[Message] =
-      olderDigests.map(d => SystemMessage(s"[HISTORY_SUMMARY]\n${d.content}"))
+      olderDigests.map(d => SystemMessage(HistorySummaryMarker.wrap(d.content)))
 
     val recentMessages: Seq[Message] =
-      recent.flatMap(_.messages)
+      (keptOlder ++ recent).flatMap(_.messages)
 
-    // If multiple digest messages exceed cap, consolidate them into one within cap.
-    val digestTotalTokens = digestMessages.map(tokenCounter.countMessage).sum
+    // If the digests exceed the cap, consolidate them into one within it. The cap is measured on the digests'
+    // own text, as consolidateDigests measures it, not on the marker, notice and tags every digest is wrapped in.
+    val digestTotalTokens = olderDigests.map(d => tokenCounter.countMessage(SystemMessage(d.content))).sum
     val finalDigestMsgs: Seq[Message] =
       if (digestTotalTokens <= capTokens) digestMessages
       else {
         val consolidated = consolidateDigests(olderDigests, capTokens)
-        Seq(SystemMessage(s"[HISTORY_SUMMARY]\n${consolidated.content}"))
+        Seq(SystemMessage(HistorySummaryMarker.wrap(consolidated.content)))
       }
 
     Right(finalDigestMsgs ++ recentMessages)
+  }
+
+  /**
+   * The ids of the `older` blocks that must not be digested: those with media, and every one linked by a shared
+   * tool call id, transitively, to one of them or to a `recent` block.
+   */
+  private def keptBlocks(older: Seq[SemanticBlock], recent: Seq[SemanticBlock]): Set[SemanticBlockId] = {
+    def callIds(block: SemanticBlock): Set[ToolCallId] =
+      block.messages.flatMap {
+        case a: AssistantMessage => a.toolCalls.map(_.id)
+        case t: ToolMessage      => Seq(t.toolCallId)
+        case _                   => Nil
+      }.toSet
+    @scala.annotation.tailrec
+    def grow(kept: Seq[SemanticBlock]): Seq[SemanticBlock] = {
+      val ids  = kept.flatMap(callIds).toSet
+      val more = older.filter(b => !kept.contains(b) && callIds(b).exists(ids))
+      if (more.isEmpty) kept else grow(kept ++ more)
+    }
+    grow(older.filter(b => Message.hasMedia(b.messages)) ++ recent).map(_.id).toSet -- recent.map(_.id)
   }
 
   private def createBlockDigest(block: SemanticBlock): HistoryDigest = {
@@ -153,8 +182,6 @@ object HistoryCompressor {
     val digestContent = formatDigest(block, extractedInfo)
 
     HistoryDigest(
-      blockId = block.id.toString,
-      blockType = block.blockType.toString,
       content = digestContent,
       originalTokens = allContent.length / 4 // Rough token estimate
     )
@@ -175,15 +202,15 @@ object HistoryCompressor {
 
     // Add constraints and decisions
     if (info.constraints.nonEmpty) {
-      builder.append(s"Rules[${info.constraints.head.take(50)}...] ")
+      builder.append(s"Rules[${CodePointBoundary.take(info.constraints.head, 50)}...] ")
     }
     if (info.decisions.nonEmpty) {
-      builder.append(s"Decision[${info.decisions.head.take(50)}...] ")
+      builder.append(s"Decision[${CodePointBoundary.take(info.decisions.head, 50)}...] ")
     }
 
     // Add errors and status codes
     if (info.errors.nonEmpty) {
-      builder.append(s"Error[${info.errors.head.take(40)}...] ")
+      builder.append(s"Error[${CodePointBoundary.take(info.errors.head, 40)}...] ")
     }
     if (info.statusCodes.nonEmpty) {
       builder.append(s"Status[${info.statusCodes.mkString(",")}] ")
@@ -194,7 +221,7 @@ object HistoryCompressor {
       builder.append(s"Tools[${info.toolUsage.length} used] ")
     }
     if (info.outcomes.nonEmpty) {
-      builder.append(s"Result[${info.outcomes.head.take(40)}...] ")
+      builder.append(s"Result[${CodePointBoundary.take(info.outcomes.head, 40)}...] ")
     }
 
     // Add URLs if present
@@ -216,36 +243,28 @@ object HistoryCompressor {
 
     val truncated =
       if (consolidatedContent.length > targetTokens * 4) // ~4 chars per token
-        consolidatedContent.take(targetTokens * 4) + "..."
+        CodePointBoundary.take(consolidatedContent, targetTokens * 4) + "..."
       else
         consolidatedContent
 
     HistoryDigest(
-      blockId = s"consolidated-${digests.length}",
-      blockType = "ConsolidatedHistory",
       content = truncated,
       originalTokens = digests.map(_.originalTokens).sum
     )
   }
+
+  /**
+   * The first `max` characters of `text` for a human-readable preview, cut with `CodePointBoundary.take` so an
+   * emoji is never split, and followed by `...` only when something was cut (#4078).
+   */
+  private[context] def preview(text: String, max: Int = 50): String = {
+    val kept = CodePointBoundary.take(text, max)
+    if (kept.length < text.length) kept + "..." else kept
+  }
 }
 
-/**
- * Structured information extracted from a message block.
- *
- * Each field contains strings matched by the corresponding regex pattern
- * in [[HistoryCompressor]]. Matches are limited to prevent digest bloat.
- *
- * @param identifiers IDs, UUIDs, keys found in the content
- * @param urls HTTP/HTTPS URLs
- * @param constraints Requirement statements (must, should, cannot)
- * @param statusCodes HTTP status codes, error codes
- * @param errors Error messages and exception info
- * @param decisions Decision statements
- * @param toolUsage Tool/function/API call mentions
- * @param outcomes Result and conclusion statements
- */
-@Stable
-case class StructuredInfo(
+/** What the patterns of [[HistoryCompressor]] extracted from a block; each list is capped to keep the digest small. */
+final private case class StructuredInfo(
   identifiers: Seq[String],
   urls: Seq[String],
   constraints: Seq[String],
@@ -256,20 +275,5 @@ case class StructuredInfo(
   outcomes: Seq[String]
 )
 
-/**
- * Compressed digest representation of a history block.
- *
- * Contains the formatted summary text and metadata about the original block.
- *
- * @param blockId Original semantic block ID
- * @param blockType Type of the block (UserAssistantPair, StandaloneTool, etc.)
- * @param content Formatted digest text for inclusion in conversation
- * @param originalTokens Estimated token count of original content
- */
-@Stable
-case class HistoryDigest(
-  blockId: String,
-  blockType: String,
-  content: String,
-  originalTokens: Int
-)
+/** The digest text of a history block, with a rough token estimate of the content it replaces. */
+final private case class HistoryDigest(content: String, originalTokens: Int)

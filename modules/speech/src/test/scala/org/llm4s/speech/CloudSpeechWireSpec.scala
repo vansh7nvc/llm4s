@@ -1,5 +1,6 @@
 package org.llm4s.speech.stt.provider
 
+import org.llm4s.security.Secret
 import org.llm4s.error._
 import org.llm4s.speech._
 import org.llm4s.speech.config.{ STTConfig, TTSConfig }
@@ -36,9 +37,9 @@ class CloudSpeechWireSpec extends AnyFlatSpec with Matchers {
   private val nasty = "héllo 日本語 \"quoted\" back\\slash\nnew\r\nline\ttab 😀 </speak> & 'x'"
 
   private def tts(provider: String, base: String, voice: String = "alloy", model: String = "tts-1") =
-    TTSConfig(provider, model, voice, secretKey, base, Some("eastus"))
+    TTSConfig(provider, model, voice, Secret(secretKey), base, Some("eastus"))
   private def stt(provider: String, base: String, model: String = "whisper-1") =
-    STTConfig(provider, model, secretKey, base, Some("eastus"))
+    STTConfig(provider, model, Secret(secretKey), base, Some("eastus"))
 
   private def wavAt(rate: Int, pcm: Array[Byte]): Array[Byte] =
     WavFileGenerator.createWavHeader(pcm.length, AudioMeta(rate, 1, 16)).toOption.get ++ pcm
@@ -378,17 +379,18 @@ class CloudSpeechWireSpec extends AnyFlatSpec with Matchers {
   "AzureSTTClient on the wire" should "post the exact WAV bytes with key, content type and encoded language" in {
     using(json(200, """{"RecognitionStatus":"Success","DisplayText":"Hi."}""")) { s =>
       val wav = wavAt(8000, randomAudio)
-      val res = new AzureSTTClient(stt("azure", s.baseUrl, "en-US"), new RecordingHttpClient())
-        .transcribe(AudioInput.BytesAudio(wav, 16000), STTOptions(language = Some("zh-CN&format=detailed #x")))
+      // The configured default language is not validated as STTOptions.language is, so it is the one to encode.
+      val res = new AzureSTTClient(stt("azure", s.baseUrl, "zh-CN&format=detailed #x"), new RecordingHttpClient())
+        .transcribe(AudioInput.BytesAudio(wav, 16000), STTOptions())
       res.toOption.get.text shouldBe "Hi."
 
       val r = s.only
       r.target shouldBe
         "/speech/recognition/conversation/cognitiveservices/v1?language=zh-CN%26format%3Ddetailed+%23x&format=simple"
       r.header("Ocp-Apim-Subscription-Key") shouldBe Some(secretKey)
-      r.header("Content-Type") shouldBe Some("audio/wav; codecs=audio/pcm; samplerate=8000")
+      r.header("Content-Type") shouldBe Some("audio/wav; codecs=audio/pcm; samplerate=16000")
       r.header("Accept") shouldBe Some("application/json")
-      r.body shouldBe wav
+      org.llm4s.speech.io.AudioDecoding.parseWav(r.body).get.toOption.get.meta shouldBe AudioMeta(16000, 1, 16)
     }
   }
 

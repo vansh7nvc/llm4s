@@ -1,6 +1,7 @@
 package org.llm4s.samples.mcp
 
 import org.llm4s.mcp.{ MCPServer, MCPServerOptions }
+import org.llm4s.security.Secret
 import org.llm4s.toolapi.{ Schema, SafeParameterExtractor, ToolBuilder }
 import org.slf4j.LoggerFactory
 
@@ -53,6 +54,16 @@ import org.slf4j.LoggerFactory
  *   }
  * }
  * }}}
+ *
+ * === llm4s client configuration ===
+ * {{{
+ * import org.llm4s.llmconnect.auth.ApiKeyProvider
+ * import org.llm4s.types.ProviderModelTypes.ApiKey
+ *
+ * val http   = MCPHttpOptions().withApiKey(ApiKeyProvider.static(ApiKey("my-secret-key-change-me")))
+ * val config = MCPServerConfig.streamableHTTP("llm4s-demo", "http://127.0.0.1:8080/mcp", http = http)
+ * val tools  = new MCPToolRegistry(Seq(config))
+ * }}}
  */
 object AuthenticatedMCPServerSample {
   private val logger = LoggerFactory.getLogger(getClass)
@@ -70,27 +81,27 @@ object AuthenticatedMCPServerSample {
 
     // ── Define tools ────────────────────────────────────────────────────────
 
-    val echoTool = ToolBuilder[Map[String, Any], String](
+    val echoTool = ToolBuilder[String](
       name = "echo",
       description = "Echo a message back to the caller",
       schema = Schema
         .`object`[Map[String, Any]]("Echo parameters")
         .withProperty(Schema.property("message", Schema.string("The text to echo")))
     ).withHandler((params: SafeParameterExtractor) => params.getString("message").map(msg => s"Echo: $msg"))
-      .buildSafe()
+      .build()
       .fold(
         err => throw new RuntimeException(s"Failed to build echo tool: ${err.formatted}"),
         identity
       )
 
-    val reverseTool = ToolBuilder[Map[String, Any], String](
+    val reverseTool = ToolBuilder[String](
       name = "reverse",
       description = "Reverse a string",
       schema = Schema
         .`object`[Map[String, Any]]("Reverse parameters")
         .withProperty(Schema.property("text", Schema.string("The text to reverse")))
     ).withHandler((params: SafeParameterExtractor) => params.getString("text").map(_.reverse))
-      .buildSafe()
+      .build()
       .fold(
         err => throw new RuntimeException(s"Failed to build reverse tool: ${err.formatted}"),
         identity
@@ -103,7 +114,7 @@ object AuthenticatedMCPServerSample {
       path = "/mcp",
       name = "llm4s-demo",
       version = "1.0.0",
-      apiKey = Some(apiKey),
+      apiKey = Some(Secret(apiKey)),
       // 0.0.0.0 (LAN-accessible) only when a real key is set via MCP_API_KEY; otherwise loopback.
       host = host
     )

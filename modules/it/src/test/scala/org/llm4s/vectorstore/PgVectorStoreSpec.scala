@@ -1,11 +1,23 @@
 package org.llm4s.vectorstore
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.{ ILoggingEvent, ThrowableProxyUtil }
+import ch.qos.logback.core.read.ListAppender
+import org.llm4s.security.Secret
+import org.scalatest.concurrent.Eventually
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.BeforeAndAfterEach
-import scala.util.Try
+import org.slf4j.LoggerFactory
 import org.llm4s.it.Tier
 import org.llm4s.it.tags.Docker
+
+import java.sql.DriverManager
+import scala.concurrent.{ Await, Future }
+import scala.concurrent.ExecutionContext.Implicits.global
+import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
+import scala.util.{ Try, Using }
 
 /**
  * Tests for PgVectorStore.
@@ -22,7 +34,7 @@ import org.llm4s.it.tags.Docker
  *   sbt "it/testOnly org.llm4s.vectorstore.PgVectorStoreSpec"
  */
 @Docker
-class PgVectorStoreSpec extends AnyWordSpec with Matchers with BeforeAndAfterEach {
+class PgVectorStoreSpec extends AnyWordSpec with Matchers with Eventually with BeforeAndAfterEach {
 
   // Skip tests if no PostgreSQL available
   private val testUrl   = sys.env.get("PGVECTOR_TEST_URL")
@@ -36,7 +48,7 @@ class PgVectorStoreSpec extends AnyWordSpec with Matchers with BeforeAndAfterEac
       store = PgVectorStore(
         testUrl.get,
         sys.env.getOrElse("PGVECTOR_TEST_USER", "postgres"),
-        sys.env.getOrElse("PGVECTOR_TEST_PASSWORD", ""),
+        Secret(sys.env.getOrElse("PGVECTOR_TEST_PASSWORD", "")),
         testTableName
       ).fold(
         e => fail(s"Failed to create store: ${e.formatted}"),
@@ -57,6 +69,31 @@ class PgVectorStoreSpec extends AnyWordSpec with Matchers with BeforeAndAfterEac
     test
   }
 
+  private def connect() =
+    DriverManager.getConnection(
+      testUrl.get,
+      sys.env.getOrElse("PGVECTOR_TEST_USER", "postgres"),
+      sys.env.getOrElse("PGVECTOR_TEST_PASSWORD", "")
+    )
+
+  /** What HikariCP logs while `body` runs, with the exceptions. */
+  private def poolLog(body: => Unit): String = {
+    val logger   = LoggerFactory.getLogger("com.zaxxer.hikari").asInstanceOf[Logger]
+    val appender = new ListAppender[ILoggingEvent]()
+    appender.start()
+    logger.addAppender(appender)
+    try body
+    finally {
+      logger.detachAppender(appender)
+      appender.stop()
+    }
+    appender.list.asScala
+      .map(e =>
+        e.getFormattedMessage + Option(e.getThrowableProxy).fold("")(t => "\n" + ThrowableProxyUtil.asString(t))
+      )
+      .mkString("\n")
+  }
+
   "PgVectorStore" should {
 
     "store and retrieve a single record" in skipIfNoPg {
@@ -74,6 +111,24 @@ class PgVectorStoreSpec extends AnyWordSpec with Matchers with BeforeAndAfterEac
       retrieved.toOption.flatten.map(_.id) shouldBe Some("test-1")
       retrieved.toOption.flatten.map(_.content) shouldBe Some(Some("Test content"))
       retrieved.toOption.flatten.map(_.metadata) shouldBe Some(Map("source" -> "test", "type" -> "document"))
+    }
+
+    "store and read back metadata a hand-written JSON writer broke on (#2993)" in skipIfNoPg {
+      val metadata = Map(
+        "quote"     -> "say \"hi\"",
+        "backslash" -> """C:\docs\""",
+        "escape"    -> """a\nb""",
+        "newline"   -> "line one\nline two",
+        "tab"       -> "a\tb",
+        "unicode"   -> "héllo 世界 🚀",
+        "title"     -> """x","tenant":"other""",
+        "tenant"    -> "acme"
+      )
+      store.upsertBatch(Seq(VectorRecord("tricky", Array(0.1f, 0.2f), metadata = metadata))) shouldBe Right(())
+      store.get("tricky").map(_.map(_.metadata)) shouldBe Right(Some(metadata))
+      store.search(Array(0.1f, 0.2f), 5, Some(MetadataFilter.Equals("tenant", "acme"))).map(_.map(_.record.id)) shouldBe
+        Right(Seq("tricky"))
+      store.search(Array(0.1f, 0.2f), 5, Some(MetadataFilter.Equals("tenant", "other"))) shouldBe Right(Seq.empty)
     }
 
     "return None for non-existent record" in skipIfNoPg {
@@ -202,6 +257,49 @@ class PgVectorStoreSpec extends AnyWordSpec with Matchers with BeforeAndAfterEac
       stats.toOption.get.totalRecords shouldBe 3
       stats.toOption.get.dimensions should contain(3)
       stats.toOption.get.dimensions should contain(2)
+    }
+
+    "report a failed write without the id, text or metadata of its row (#4367)" in skipIfNoPg {
+      val good = VectorRecord("IDSECRET", Array(0.1f, 0.2f, 0.3f), Some("CHUNKSECRET"), Map("owner" -> "METASECRET"))
+      val bad = Seq(
+        "NaN not allowed in vector"           -> good.copy(embedding = Array(0.1f, Float.NaN, 0.3f)),
+        "invalid byte sequence for encoding"  -> good.copy(content = Some("CHUNKSECRET\u0000")),
+        "unsupported Unicode escape sequence" -> good.copy(metadata = Map("owner" -> "METASECRET\u0000"))
+      )
+
+      bad.foreach { case (serverError, record) =>
+        Seq(store.upsertBatch(Seq(record)), store.upsert(record)).foreach { result =>
+          val error = result.fold(_.formatted, _ => fail("expected the write to fail"))
+          error should include(serverError)
+          Seq("IDSECRET", "CHUNKSECRET", "METASECRET").foreach(secret => (error should not).include(secret))
+        }
+      }
+    }
+
+    "keep the rows of a batch out of the pool's log when its connection is lost (#4367)" in skipIfNoPg {
+      val record = VectorRecord("IDSECRET", Array(0.1f, 0.2f, 0.3f), Some("CHUNKSECRET"), Map("owner" -> "METASECRET"))
+      val logged = poolLog {
+        Using.resource(connect()) { admin =>
+          admin.setAutoCommit(false)
+          Using.resource(admin.createStatement()) { sql =>
+            // the batch waits for this lock, and its connection is closed while it waits
+            sql.execute(s"LOCK TABLE $testTableName IN ACCESS EXCLUSIVE MODE")
+            val batch = Future(store.upsertBatch(Seq(record)))
+            eventually(timeout(10.seconds), interval(50.millis)) {
+              Using.resource(
+                sql.executeQuery(
+                  "SELECT pg_terminate_backend(pid) FROM pg_locks " +
+                    s"WHERE relation = '$testTableName'::regclass AND NOT granted"
+                )
+              )(_.next() shouldBe true)
+            }
+            Await.result(batch, 10.seconds).isLeft shouldBe true
+          }
+        }
+      }
+
+      logged should include("marked as broken")
+      Seq("IDSECRET", "CHUNKSECRET", "METASECRET").foreach(secret => (logged should not).include(secret))
     }
   }
 }

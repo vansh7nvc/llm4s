@@ -1,5 +1,8 @@
 package org.llm4s.llmconnect.provider
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
 import com.anthropic.core.ObjectMappers
 import com.anthropic.models.messages.MessageCreateParams
 import org.llm4s.llmconnect.config.AnthropicConfig
@@ -18,9 +21,9 @@ class AnthropicStructuredRequestSpec extends AnyFlatSpec with Matchers {
 
   private lazy val client = new AnthropicClient(
     AnthropicConfig(
-      apiKey = "sk-ant-dummy",
-      model = "claude-3-5-sonnet-20241022",
-      baseUrl = "https://api.anthropic.com",
+      apiKey = Secret("sk-ant-dummy"),
+      model = ModelName("claude-3-5-sonnet-20241022"),
+      baseUrl = BaseUrl("https://api.anthropic.com"),
       contextWindow = 200000,
       reserveCompletion = 4096
     )
@@ -28,7 +31,6 @@ class AnthropicStructuredRequestSpec extends AnyFlatSpec with Matchers {
 
   private val JsonOnly =
     "You MUST respond with valid JSON only. No prose, no markdown, no explanation — only the raw JSON object."
-  private val Default = "You are Claude, a helpful AI assistant."
 
   private def body(conversation: Conversation, opts: CompletionOptions): ujson.Value = {
     val builder = MessageCreateParams.builder().model("claude-3-5-sonnet-20241022").maxTokens(1024)
@@ -70,9 +72,9 @@ class AnthropicStructuredRequestSpec extends AnyFlatSpec with Matchers {
   private val jsonOpts        = CompletionOptions().withResponseFormat(ResponseFormat.Json)
   private lazy val schemaOpts = CompletionOptions().withResponseFormat(schemaFmt)
 
-  "Anthropic JSON injection" should "produce the exact system text for Json on a default system prompt" in {
+  "Anthropic JSON injection" should "send the instruction alone when the conversation has no system prompt" in {
     val b = body(Conversation(Seq(UserMessage("hi"))), jsonOpts)
-    systemText(b) shouldBe s"$Default\n\n$JsonOnly"
+    systemText(b) shouldBe JsonOnly
   }
 
   it should "produce the exact system text for JsonSchema on an explicit system prompt" in {
@@ -84,7 +86,7 @@ class AnthropicStructuredRequestSpec extends AnyFlatSpec with Matchers {
   it should "leave the system text byte-for-byte unchanged when no response format is set" in {
     systemText(body(Conversation(Seq(SystemMessage("Be terse."), UserMessage("hi"))), CompletionOptions())) shouldBe
       "Be terse."
-    systemText(body(Conversation(Seq(UserMessage("hi"))), CompletionOptions())) shouldBe Default
+    body(Conversation(Seq(UserMessage("hi"))), CompletionOptions()).obj.contains("system") shouldBe false
   }
 
   it should "never add the JSON instruction to user-visible messages" in {
@@ -100,10 +102,10 @@ class AnthropicStructuredRequestSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "emit a single system field with a single instruction when two system messages are given" in {
-    // Anthropic takes one system field; the builder keeps the last one. Either way the instruction
-    // must not be doubled and must be present on the surviving prompt.
+    // both prompts are sent, each its own block (#3125); the instruction once, on the last
     val b = body(Conversation(Seq(SystemMessage("first"), SystemMessage("second"), UserMessage("hi"))), jsonOpts)
     val s = systemText(b)
+    s should startWith("first")
     s should endWith(JsonOnly)
     s.sliding(JsonOnly.length).count(_ == JsonOnly) shouldBe 1
   }
@@ -114,8 +116,8 @@ class AnthropicStructuredRequestSpec extends AnyFlatSpec with Matchers {
         SystemMessage("S"),
         UserMessage("q1"),
         AssistantMessage(Some("a1"), Seq.empty),
-        AssistantMessage(None, Seq(ToolCall("call_1", "lookup", ujson.Obj("x" -> 1)))),
-        ToolMessage("result-text", "call_1"),
+        AssistantMessage(None, Seq(ToolCall(ToolCallId("call_1"), "lookup", ujson.Obj("x" -> 1)))),
+        ToolMessage("result-text", ToolCallId("call_1")),
         UserMessage("q2")
       )
     )
@@ -156,7 +158,7 @@ class AnthropicStructuredRequestSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "ignore the schema name and strict flag (only the schema body is sent)" in {
-    val named = schemaFmt.copy(name = "my_name", strict = false)
+    val named = schemaFmt.withName("my_name").withStrict(false)
     val s     = systemText(body(Conversation(Seq(UserMessage("hi"))), CompletionOptions().withResponseFormat(named)))
     (s should not).include("my_name")
     s should include(schemaText)

@@ -4,6 +4,10 @@ on:
   pull_request_target:
     types: [opened, synchronize]
 
+# Read-only by default; a job that needs more declares it (#2306, OpenSSF Scorecard Token-Permissions).
+permissions:
+  contents: read
+
 jobs:
   comment-on-external-pr:
     # Only run for external PRs
@@ -15,12 +19,13 @@ jobs:
       github.event.pull_request.author_association != 'OWNER'
     
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: write
     
     steps:
       - name: Comment on External PR
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const comment = `## 🔒 Claude Code Review Status

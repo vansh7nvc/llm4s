@@ -1,7 +1,12 @@
 package org.llm4s.javaapi
 
+import org.llm4s.types.ProviderModelTypes.BaseUrl
+import org.llm4s.types.ProviderModelTypes.ModelName
+import org.llm4s.security.Secret
+import org.llm4s.testutil.TestTimeLimit
+import org.llm4s.types.ProviderModelTypes.ProviderId
+
 import org.llm4s.error.{
-  APIError,
   AuthenticationError,
   CancelledError,
   LLMError,
@@ -26,6 +31,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters._
 import scala.util.Using
+import java.time.Instant
 
 /**
  * `docs/guide/java.md`, compiled and run.
@@ -36,7 +42,8 @@ import scala.util.Using
  * compiling or an assertion fails, the guide is teaching something that no longer works: change the guide and
  * these files together.
  */
-class JavaGuideSpec extends AnyWordSpec with Matchers {
+@org.llm4s.tags.DocsSpec
+class JavaGuideSpec extends AnyWordSpec with TestTimeLimit with Matchers {
 
   // ---- The guide itself: its blocks are read from docs/guide/java.md, so a block cannot drift from the code.
 
@@ -86,23 +93,23 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
     val sent: ArrayBuffer[Conversation] = ArrayBuffer.empty
     override def complete(c: Conversation, o: CompletionOptions): Result[Completion] = {
       sent += c
-      Right(Completion("id", 0L, answer, "m", AssistantMessage(answer)))
+      Right(Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage(answer)))
     }
-    override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit): Result[Completion] =
+    override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit): Result[Completion] =
       complete(c, o)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
   private def failingWith(error: LLMError): LLMClient = new LLMClient {
     override def complete(c: Conversation, o: CompletionOptions): Result[Completion] = Left(error)
-    override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit): Result[Completion] =
+    override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit): Result[Completion] =
       Left(error)
-    override def getContextWindow(): Int     = 4096
-    override def getReserveCompletion(): Int = 512
+    override def contextWindow: Int     = 4096
+    override def reserveCompletion: Int = 512
   }
 
-  private def client(underlying: LLMClient): JLlmClient = new JLlmClient(underlying)
+  private def client(underlying: LLMClient): JLlmClient = Llm4s.wrapClient(underlying)
 
   "The first-call example (HelloLlm4s)" should {
 
@@ -145,7 +152,7 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
 
       captured(GuideSnippets.completionOptions(client(capturing), conversation)) shouldBe Printed("Briefly.\n", "")
       options.toList shouldBe List(
-        CompletionOptions(temperature = 0.2, maxTokens = Some(512), reasoning = Some(ReasoningEffort.Medium))
+        CompletionOptions(temperature = Some(0.2), maxTokens = Some(512), reasoning = Some(ReasoningEffort.Medium))
       )
       capturing.sent.toList shouldBe List(conversation)
     }
@@ -159,11 +166,12 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
           Right(
             Completion(
               id = "r1",
-              created = 0L,
-              content = "Let me look.",
-              model = "gpt-4o-mini-2024-07-18",
-              message = AssistantMessage("Let me look."),
-              toolCalls = List(ToolCall("c1", "weather", ujson.Obj("city" -> "Paris"))),
+              created = Instant.EPOCH,
+              model = ModelName("gpt-4o-mini-2024-07-18"),
+              message = AssistantMessage(
+                "Let me look.",
+                Seq(ToolCall(ToolCallId("c1"), "weather", ujson.Obj("city" -> "Paris")))
+              ),
               usage = Some(TokenUsage(promptTokens = 12, completionTokens = 5, totalTokens = 17)),
               estimatedCost = Some(0.00042)
             )
@@ -198,9 +206,9 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
       Right(EmbeddingResponse(request.input.map(vectors), metadata = Map("model" -> "text-embedding-3-small")))
     }
     def client: JEmbeddingClient =
-      new JEmbeddingClient(
-        new EmbeddingClient(this)(using ModelRegistryService.fromModels(Nil)),
-        EmbeddingModelConfig("text-embedding-3-small", 1536)
+      Llm4s.wrapEmbeddingClient(
+        EmbeddingClient(this)(using ModelRegistryService.fromModels(Nil)),
+        EmbeddingModelConfig(ModelName("text-embedding-3-small"), 1536)
       )
   }
 
@@ -210,7 +218,7 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
       var embedder: JEmbeddingClient = null
       captured { embedder = GuideSnippets.defaultEmbedder() } shouldBe Printed("", "")
       // this module's test application.conf names core's canned fixture model
-      (embedder.model, embedder.dimensions) shouldBe (("fixture-embed-small", 256))
+      (embedder.model, embedder.dimensions) shouldBe (("fixture-embed-small", java.util.OptionalInt.of(256)))
     }
 
     "embed the two sentences as documents in one request and print the model, dimensions and similarity" in {
@@ -280,6 +288,23 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
     }
   }
 
+  "The asynchronous-calls blocks" should {
+
+    "run two calls and a turn together, print their answers, then return the time-limited answer" in {
+      val agent  = Llm4s.createAgent(FakeLlmClient.replying("plan").client())
+      var answer = ""
+      val printed = captured {
+        answer = GuideSnippets.asynchronous(FakeLlmClient.replying("summary", "summary", "long").client(), agent)
+      }
+      printed shouldBe Printed("summary / summary / plan\n", "")
+      answer shouldBe "long"
+    }
+
+    "run the call on the supplied pool" in {
+      GuideSnippets.asynchronousOnAPool(FakeLlmClient.replying("4").client()) shouldBe "4"
+    }
+  }
+
   "The handling-a-failure block" should {
 
     "print the answer and nothing else when the call succeeds" in {
@@ -295,7 +320,7 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
 
     "point at the key and not print the retry hint for an authentication failure" in {
       val printed = captured(
-        GuideSnippets.handlingAFailure(client(failingWith(AuthenticationError("openai", "bad key", "401"))))
+        GuideSnippets.handlingAFailure(client(failingWith(AuthenticationError(ProviderId("openai"), "bad key", "401"))))
       )
 
       printed.err.linesIterator.toList shouldBe List(
@@ -306,22 +331,20 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
 
     "print the delay a rate limit asks for, or 'a while' when it gives none" in {
       captured(
-        GuideSnippets.handlingAFailure(client(failingWith(RateLimitError("openai", 20.seconds))))
+        GuideSnippets.handlingAFailure(client(failingWith(RateLimitError(ProviderId("openai"), 20.seconds))))
       ).err.linesIterator.toList
         .drop(1) shouldBe List("rate limited; wait 20 s", "a retry may succeed")
-      captured(GuideSnippets.handlingAFailure(client(failingWith(RateLimitError("openai"))))).err.linesIterator.toList
+      captured(
+        GuideSnippets.handlingAFailure(client(failingWith(RateLimitError(ProviderId("openai")))))
+      ).err.linesIterator.toList
         .drop(1) shouldBe List("rate limited; wait a while", "a retry may succeed")
     }
 
-    "print the HTTP status of a provider's error response, or '?' when it has none" in {
+    "print the HTTP status of a provider's error response" in {
       captured(
-        GuideSnippets.handlingAFailure(client(failingWith(ServiceError(503, "openai", "overloaded"))))
+        GuideSnippets.handlingAFailure(client(failingWith(ServiceError(503, ProviderId("openai"), "overloaded"))))
       ).err.linesIterator.toList
         .drop(1) shouldBe List("the provider answered HTTP 503", "a retry may succeed")
-      captured(
-        GuideSnippets.handlingAFailure(client(failingWith(APIError("openai", "odd reply"))))
-      ).err.linesIterator.toList
-        .drop(1) shouldBe List("the provider answered HTTP ?", "a retry may succeed")
     }
   }
 
@@ -352,6 +375,9 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
         "ConversationBuilder.create()",
         "JCompletionOptions.builder()",
         "result.toCompletableFuture()",
+        "client.completeAsync(",
+        "agent.runAsync(",
+        "client.withAsyncExecutor(pool)",
         "catch (LlmException e)",
         "e.getKind()",
         "client.completion(conversation)",
@@ -359,8 +385,65 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
         "JEmbeddings.cosineSimilarity(vectors.get(0), vectors.get(1))",
         "JEmbeddingPurpose.QUERY",
         "OllamaConfig.apply(",
+        "args.idempotencyKey()",
+        "call.idempotencyKey()",
         "import org.llm4s.llmconnect.model.Conversation;"
       ).foreach(marker => all should include(marker))
+    }
+
+    "include the agents guide's Java tool block word for word (#1740)" in {
+      val agents = GuideDocs.blocksIn(GuideDocs.read(GuideFile, "docs/guide/agents/agent-tools.md"), "java")
+      val keyed  = agents.filter(_.contains("idempotencyKey()"))
+      keyed should not be empty
+      keyed.foreach(block => javaSources should include(squash(block)))
+    }
+  }
+
+  "The tools' idempotency-key blocks" should {
+
+    "hand an annotated and a lambda tool each call's key when an agent runs them (#1740)" in {
+      val seen = new java.util.concurrent.CopyOnWriteArrayList[String]()
+      val billing = new GuideSnippets.Billing {
+        def charge(cents: Long, idempotencyKey: String): String = { seen.add(s"charge:$cents:$idempotencyKey"); "ch_1" }
+        def refund(charge: String, idempotencyKey: String): String = {
+          seen.add(s"refund:$charge:$idempotencyKey"); "re_1"
+        }
+      }
+      val calls = List(
+        ToolCall(ToolCallId("c1"), "charge", ujson.Obj("cents" -> 5)),
+        ToolCall(ToolCallId("c2"), "refund", ujson.Obj("charge" -> "ch_1"))
+      )
+      val n = new java.util.concurrent.atomic.AtomicInteger(0)
+      val model = new Recording("done") {
+        override def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
+          if (n.getAndIncrement() == 0)
+            Right(
+              Completion(
+                "id",
+                Instant.EPOCH,
+                ModelName("m"),
+                AssistantMessage(text = None, toolCalls = calls)
+              )
+            )
+          else super.complete(c, o)
+      }
+      GuideSnippets.idempotentTools(client(model), billing).answer().orElseThrow() shouldBe "done"
+      val recorded = seen.asScala.toList.sorted
+      recorded.map(_.split(":").take(2).mkString(":")) shouldBe List("charge:5", "refund:ch_1")
+      val keys = recorded.map(_.split(":")(2))
+      keys.foreach(_ should fullyMatch regex "[0-9a-f]{64}")
+      keys.distinct should have size 2
+    }
+
+    "leave the key empty when the tool runs outside an agent" in {
+      val seen = new java.util.concurrent.atomic.AtomicReference[String]("unset")
+      val billing = new GuideSnippets.Billing {
+        def charge(cents: Long, idempotencyKey: String): String    = { seen.set(idempotencyKey); "ch_1" }
+        def refund(charge: String, idempotencyKey: String): String = "re_1"
+      }
+      val charge = JTool.fromAnnotated(new GuideSnippets.Payments(billing)).get().get(0)
+      charge.function.execute(ujson.Obj("cents" -> 5)) shouldBe Right(ujson.Str("ch_1"))
+      seen.get() shouldBe null
     }
   }
 
@@ -421,22 +504,35 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
 
   "Configuring in code" should {
 
+    "build OpenAI, Ollama and OpenAI-compatible clients from the builders, without a request" in {
+      val results = GuideSnippets.builders("sk-test").asScala.toList
+      results.map(_.isSuccess) shouldBe List(true, true, true)
+      results.foreach(_.get() shouldBe a[JLlmClient])
+      // the key a Java caller reads from an unset variable is null: the OpenAI builder names the field it lacks
+      GuideSnippets.builders(null).get(0).getError().getMessage shouldBe "Field 'apiKey' is required"
+    }
+
     "build a client for OpenAI, Anthropic and Ollama from the Java entry points, without a request" in {
       val results = GuideSnippets.inCode("sk-test").asScala.toList
       results.map(_.isSuccess) shouldBe List(true, true, true)
       results.foreach(_.get() shouldBe a[JLlmClient])
     }
 
+    "build a client that reports to a MetricsCollector, without a request" in {
+      GuideSnippets.withMetrics(org.llm4s.metrics.MetricsCollector.noop).isSuccess shouldBe true
+      GuideSnippets.withMetrics(null).isSuccess shouldBe true
+    }
+
     "offer the with methods the guide names" in {
-      val openai = OpenAIConfig.apply("sk-test", "gpt-4o-mini")
+      val openai = OpenAIConfig.apply(Secret("sk-test"), ModelName("gpt-4o-mini"))
       openai.withContextWindow(1000).contextWindow shouldBe 1000
       openai.withReserveCompletion(10).reserveCompletion shouldBe 10
-      openai.withBaseUrl("http://example.test/v1").baseUrl shouldBe "http://example.test/v1"
+      openai.withBaseUrl(BaseUrl("http://example.test/v1")).baseUrl shouldBe BaseUrl("http://example.test/v1")
       openai.withOrganization("org-1").organization shouldBe Some("org-1")
-      AnthropicConfig.apply("sk-test", "m").withContextWindow(1000).contextWindow shouldBe 1000
-      AnthropicConfig.apply("sk-test", "m").withReserveCompletion(10).reserveCompletion shouldBe 10
-      OllamaConfig.apply("m", "http://h").withContextWindow(1000).contextWindow shouldBe 1000
-      OllamaConfig.apply("m", "http://h").withReserveCompletion(10).reserveCompletion shouldBe 10
+      AnthropicConfig.apply(Secret("sk-test"), ModelName("m")).withContextWindow(1000).contextWindow shouldBe 1000
+      AnthropicConfig.apply(Secret("sk-test"), ModelName("m")).withReserveCompletion(10).reserveCompletion shouldBe 10
+      OllamaConfig.apply(ModelName("m"), BaseUrl("http://h")).withContextWindow(1000).contextWindow shouldBe 1000
+      OllamaConfig.apply(ModelName("m"), BaseUrl("http://h")).withReserveCompletion(10).reserveCompletion shouldBe 10
     }
 
     "fail, not throw, for a null config" in {
@@ -464,10 +560,10 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
       val closes = new java.util.concurrent.atomic.AtomicInteger(0)
       val underlying = new LLMClient {
         override def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
-          Right(Completion("id", 0L, "ok", "m", AssistantMessage("ok")))
-        override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit) = complete(c, o)
-        override def getContextWindow(): Int                                                         = 4096
-        override def getReserveCompletion(): Int                                                     = 512
+          Right(Completion("id", Instant.EPOCH, ModelName("m"), AssistantMessage("ok")))
+        override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit) = complete(c, o)
+        override def contextWindow: Int                                                              = 4096
+        override def reserveCompletion: Int                                                          = 512
         override def close(): Unit = { closes.incrementAndGet(); () }
       }
 
@@ -480,9 +576,9 @@ class JavaGuideSpec extends AnyWordSpec with Matchers {
       val interrupted = new LLMClient {
         override def complete(c: Conversation, o: CompletionOptions): Result[Completion] =
           throw new InterruptedException("cancelled")
-        override def streamComplete(c: Conversation, o: CompletionOptions, f: StreamedChunk => Unit) = complete(c, o)
-        override def getContextWindow(): Int                                                         = 4096
-        override def getReserveCompletion(): Int                                                     = 512
+        override def streamComplete(c: Conversation, o: CompletionOptions)(f: StreamedChunk => Unit) = complete(c, o)
+        override def contextWindow: Int                                                              = 4096
+        override def reserveCompletion: Int                                                          = 512
       }
       // on a thread of its own, so the restored flag does not leak into other tests
       val result  = new java.util.concurrent.atomic.AtomicReference[LlmResult[String]]()

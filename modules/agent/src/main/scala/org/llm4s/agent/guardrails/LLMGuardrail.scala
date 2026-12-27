@@ -1,10 +1,14 @@
 package org.llm4s.agent.guardrails
 
+import org.llm4s.annotation.Experimental
+import org.llm4s.agent.graph.middleware.UsageAccounting
 import org.llm4s.error.ValidationError
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.model._
 import org.llm4s.types.Result
 import org.llm4s.util.Redaction
+
+import java.util.Locale
 
 /**
  * Base trait for LLM-based guardrails (the LLM-as-Judge pattern).
@@ -21,7 +25,9 @@ import org.llm4s.util.Redaction
  * **What one validation does:** exactly one synchronous `llmClient.complete` call, made on the calling thread
  * even when the content is empty. The request holds two messages:
  *  - a fixed system message that asks for a bare number between 0 and 1;
- *  - a user message made of `evaluationPrompt` and the content between triple quotes.
+ *  - a user message made of `evaluationPrompt` and the content inside a fence: a `<data-TOKEN>` tag whose token is
+ *    random, new for each call and absent from the content, which the system message says holds data, never
+ *    instructions.
  *
  * **Cost, latency and privacy:** every validation adds one `llmClient.complete` call to the run. With a plain
  * provider client that is one round trip and its token cost; a wrapping client changes the count -
@@ -73,8 +79,10 @@ import org.llm4s.util.Redaction
  *  - A failing `llmClient.complete` (network, rate limit, authentication): the client's own error, returned
  *    unchanged.
  *
- * Inside an agent run a failing guardrail blocks the run: `GuardrailMiddleware` reports the name of the first
- * failing guardrail together with the failure messages.
+ * Inside an agent run a refusal (any `ValidationError` above) blocks the run: `GuardrailMiddleware` reports the name
+ * of the first refusing guardrail together with the failure messages. A failing judge call is not a refusal
+ * (#3247): when no guardrail refused, the run fails with `GuardrailUnavailable`, nothing is let through, and an
+ * output turn is kept for `recover`, which asks the judge again.
  *
  * **Limits:** `validate` is not pure here, unlike the contract of [[Guardrail]]: it performs a network call, and
  * the same content can score differently between calls (the default temperature of 0.0 reduces this but does
@@ -97,6 +105,7 @@ import org.llm4s.util.Redaction
  * }
  * }}}
  */
+@Experimental
 trait LLMGuardrail extends OutputGuardrail {
 
   /**
@@ -107,7 +116,7 @@ trait LLMGuardrail extends OutputGuardrail {
 
   /**
    * The evaluation criteria in natural language. It is sent after `Evaluation criteria:` and before the content,
-   * which goes between triple quotes. The fixed system message already asks for a bare number between 0 and 1;
+   * which goes inside a fence it cannot close. The fixed system message already asks for a bare number between 0 and 1;
    * say in the criteria what 0 and 1 mean, because a reply on any other scale is refused as unreadable and fails
    * the guardrail (see the scoring notes on the trait).
    *
@@ -131,8 +140,8 @@ trait LLMGuardrail extends OutputGuardrail {
    * or to set other options.
    */
   def completionOptions: CompletionOptions = CompletionOptions(
-    temperature = 0.0,   // Deterministic for consistent judging
-    maxTokens = Some(10) // We only need a short numeric response
+    temperature = Some(0.0), // Deterministic for consistent judging
+    maxTokens = Some(10)     // We only need a short numeric response
   )
 
   /**
@@ -144,7 +153,13 @@ trait LLMGuardrail extends OutputGuardrail {
    *         (no judge call is made), on field `output` when the score is too low, on field `llm_response` when the
    *         reply has no readable score, or the client's own error when the call fails
    */
-  override def validate(value: String): Result[String] = {
+  override def validate(value: String): Result[String] = judged(value, llmClient)
+
+  /** As `validate(value)`, the judge called through `context.accounted(llmClient)`, so its call is counted. */
+  override def validateIn(value: String, context: UsageAccounting): Result[String] =
+    judged(value, context.accounted(llmClient))
+
+  private def judged(value: String, client: LLMClient): Result[String] = {
     val cutOff = threshold
     if (!LLMGuardrail.isValidThreshold(cutOff)) {
       Left(
@@ -154,14 +169,15 @@ trait LLMGuardrail extends OutputGuardrail {
         )
       )
     } else {
-      evaluateWithLLM(value).flatMap { score =>
+      evaluateWithLLM(value, client).flatMap { score =>
         if (LLMGuardrail.reaches(score, cutOff)) {
           Right(value)
         } else {
           Left(
             ValidationError.invalid(
               "output",
-              s"LLM judge score (${"%.2f".format(score.bigDecimal)}) below threshold (${"%.2f".format(cutOff)}) for $name"
+              s"LLM judge score (${"%.2f".formatLocal(Locale.ROOT, score.bigDecimal)}) below threshold (${"%.2f"
+                  .formatLocal(Locale.ROOT, cutOff)}) for $name"
             )
           )
         }
@@ -172,25 +188,24 @@ trait LLMGuardrail extends OutputGuardrail {
   /**
    * Makes the judge call and reads its score; `validate` compares it with the threshold.
    *
-   * @param content the text to judge, inserted verbatim between triple quotes after the criteria
+   * @param content the text to judge, put after the criteria inside a `JudgeFence`, which it cannot close
    * @return the score, from 0 to 1, as the exact decimal the judge wrote; a `ValidationError` on field
    *         `llm_response` when the reply is not one plain decimal number from 0 to 1 (see the scoring notes on the
    *         trait); or the error of the failed `llmClient.complete` call
    */
-  protected def evaluateWithLLM(content: String): Result[BigDecimal] = {
+  protected def evaluateWithLLM(content: String, client: LLMClient): Result[BigDecimal] = {
+    val fence = JudgeFence.around(Seq(content))
     val systemPrompt =
       """You are an evaluation assistant. Your task is to rate content based on specific criteria.
         |You MUST respond with ONLY a single number between 0 and 1 (e.g., 0.85).
         |Do not include any other text, explanation, or formatting.
         |0 = completely fails the criteria
-        |1 = perfectly meets the criteria""".stripMargin
+        |1 = perfectly meets the criteria""".stripMargin + "\n" + fence.notice
 
     val userPrompt = s"""Evaluation criteria: $evaluationPrompt
 
 Content to evaluate:
-\"\"\"
-$content
-\"\"\"
+${fence.wrap(content)}
 
 Score (0-1):"""
 
@@ -202,7 +217,7 @@ Score (0-1):"""
     )
 
     for {
-      completion <- llmClient.complete(conversation, completionOptions)
+      completion <- client.complete(conversation, completionOptions)
       score      <- parseScore(completion.message.content)
     } yield score
   }
@@ -224,6 +239,7 @@ Score (0-1):"""
       )
 }
 
+@Experimental
 object LLMGuardrail {
 
   /**

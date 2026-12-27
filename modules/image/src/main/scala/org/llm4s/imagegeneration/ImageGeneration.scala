@@ -1,5 +1,8 @@
 package org.llm4s.imagegeneration
 
+import org.llm4s.llmconnect.auth.ApiKeyProvider
+import org.llm4s.security.Secret
+import org.llm4s.types.Result
 import java.time.Instant
 import scala.concurrent.duration.*
 import org.llm4s.media.{ ImageMediaType, MediaType }
@@ -17,7 +20,7 @@ import scala.util.Try
 import scala.concurrent.{ Future, ExecutionContext }
 import org.llm4s.metrics.MetricsCollector
 import org.llm4s.trace.Tracing
-import org.llm4s.error.{ CancelledError, LLMError, NonRecoverableError, RecoverableError }
+import org.llm4s.error.{ CancelledError, LLMError }
 
 // ===== ERROR HANDLING =====
 
@@ -28,9 +31,8 @@ import org.llm4s.error.{ CancelledError, LLMError, NonRecoverableError, Recovera
  * [[org.llm4s.error.CancelledError]] when their thread is interrupted - the contract of every llm4s
  * client - next to these cases: they return `Either[LLMError, _]`.
  *
- * Every case says whether trying again can help, with a marker: `LLMError.isRecoverable` (and the retry policies
- * built on it) is `true` only for a [[org.llm4s.error.RecoverableError]], and every other case is a
- * [[org.llm4s.error.NonRecoverableError]]. Recoverable: [[ImageRateLimitError]], and an [[ImageServiceError]] whose status
+ * Every case says whether trying again can help, with `isRetryable`
+ * ([[org.llm4s.error.LLMError.isRetryable]], which the retry policies apply). Retryable: [[ImageRateLimitError]], and an [[ImageServiceError]] whose status
  * is transient (see [[ImageServiceError.isTransientStatus]]). Everything else is not: a rejected credential, request
  * or prompt gets the same answer on the next call, and an [[ImageUnknownError]] is not retried blindly.
  *
@@ -42,16 +44,18 @@ sealed trait ImageGenerationError extends LLMError {
   def message: String
 }
 
-case class ImageAuthenticationError(message: String) extends ImageGenerationError with NonRecoverableError
-case class ImageRateLimitError(message: String)      extends ImageGenerationError with RecoverableError
+case class ImageAuthenticationError(message: String) extends ImageGenerationError
+case class ImageRateLimitError(message: String) extends ImageGenerationError {
+  override def isRetryable: Boolean = true
+}
 
 /**
  * The provider's service failed or refused the call, with the HTTP status it answered (`0` when it did not
  * answer at all, as in a failed health check).
  *
  * Whether trying again can help follows from the status, which a class cannot express by itself, so there
- * are two cases behind this type and [[ImageServiceError.apply]] picks one: a transient status gives a
- * [[org.llm4s.error.RecoverableError]], any other a [[org.llm4s.error.NonRecoverableError]]. Build it with
+ * are two cases behind this type and [[ImageServiceError.apply]] picks one: a transient status gives an
+ * error that is `isRetryable`, any other one that is not. Build it with
  * `ImageServiceError(message, status)` and match it with `case ImageServiceError(message, status)`.
  */
 sealed trait ImageServiceError extends ImageGenerationError {
@@ -73,20 +77,18 @@ object ImageServiceError {
 }
 
 /** An [[ImageServiceError]] with a transient status: trying again can help. */
-final case class TransientImageServiceError(message: String, statusCode: Int)
-    extends ImageServiceError
-    with RecoverableError
+final case class TransientImageServiceError(message: String, statusCode: Int) extends ImageServiceError {
+  override def isRetryable: Boolean = true
+}
 
 /** An [[ImageServiceError]] the provider refused for good: the same call gets the same answer. */
-final case class RejectedImageServiceError(message: String, statusCode: Int)
-    extends ImageServiceError
-    with NonRecoverableError
+final case class RejectedImageServiceError(message: String, statusCode: Int) extends ImageServiceError
 
-case class ImageValidationError(message: String)       extends ImageGenerationError with NonRecoverableError
-case class InvalidPromptError(message: String)         extends ImageGenerationError with NonRecoverableError
-case class InsufficientResourcesError(message: String) extends ImageGenerationError with NonRecoverableError
-case class UnsupportedOperation(message: String)       extends ImageGenerationError with NonRecoverableError
-case class ImageUnknownError(throwable: Throwable) extends ImageGenerationError with NonRecoverableError {
+case class ImageValidationError(message: String)       extends ImageGenerationError
+case class InvalidPromptError(message: String)         extends ImageGenerationError
+case class InsufficientResourcesError(message: String) extends ImageGenerationError
+case class UnsupportedOperation(message: String)       extends ImageGenerationError
+case class ImageUnknownError(throwable: Throwable) extends ImageGenerationError {
   def message: String = throwable.getMessage
 }
 
@@ -144,7 +146,18 @@ object ImageSize {
   final case class Custom(width: Int, height: Int) extends ImageSize
 }
 
-/** Options for image generation */
+/**
+ * Options for image generation.
+ *
+ * What a provider does with each one differs; the [[GeneratedImage]] it returns reports what it actually produced.
+ *  - `size`: what is asked for. A provider that cannot produce it sends the nearest size it can (OpenAI GPT Image
+ *    models and Stability's SDXL have no 512x512, so `Square512`, the default, becomes 1024x1024 there).
+ *  - `format`: only a fallback label for bytes whose format cannot be read. No provider converts the image; set
+ *    `outputFormat` to ask OpenAI for JPEG or WebP.
+ *  - `samplerName`: backend-specific, sent as given. Stable Diffusion (A1111) takes its sampler names (`"Euler a"`,
+ *    the default there); Stability AI its v1 enum (`K_EULER_ANCESTRAL`, ...), and chooses one itself when unset.
+ *    No single value is valid for both. OpenAI and Hugging Face ignore it.
+ */
 case class ImageGenerationOptions(
   size: ImageSize = ImageSize.Square512,
   format: ImageMediaType = MediaType.Png,
@@ -152,11 +165,11 @@ case class ImageGenerationOptions(
   guidanceScale: Double = 7.5,
   inferenceSteps: Int = 20,
   negativePrompt: Option[String] = None,
-  samplerName: Option[String] = None, // Optional sampler name
+  samplerName: Option[String] = None, // Backend-specific: A1111 "Euler a", Stability "K_EULER_ANCESTRAL"
   // New options for GPT Image models
-  quality: Option[String] = None,        // "standard" or "hd"
-  style: Option[String] = None,          // "vivid" or "natural"
-  responseFormat: Option[String] = None, // "url" or "b64_json"
+  quality: Option[String] = None,        // GPT Image: "low", "medium", "high", "auto"; DALL·E: "standard", "hd"
+  style: Option[String] = None,          // DALL·E only: "vivid" or "natural"
+  responseFormat: Option[String] = None, // DALL·E only: "url" or "b64_json" (GPT Image always returns base64)
   outputFormat: Option[String] = None,   // "png", "jpeg", "webp"
   background: Option[String] = None,     // "transparent", "opaque", "auto"
   outputCompression: Option[Int] = None, // 0-100
@@ -202,39 +215,87 @@ case class ServiceStatus(
   averageGenerationTime: Option[FiniteDuration] = None
 )
 
-/** Represents a generated image */
+/**
+ * The token usage OpenAI reported for a GPT Image call, this image's share of it: a call that returned `n` images
+ * reports `1/n` of the call's tokens on each, so the images' usages add up to the call's.
+ *
+ * @param inputTextTokens   prompt tokens
+ * @param inputImageTokens  input image tokens (an edit's source image and mask)
+ * @param outputImageTokens image tokens generated
+ * @param outputTextTokens  text tokens generated, when the response splits them out
+ */
+final case class ImageTokenUsage(
+  inputTextTokens: Long,
+  inputImageTokens: Long,
+  outputImageTokens: Long,
+  outputTextTokens: Long
+)
+
+/**
+ * A generated image, described by what the provider returned rather than by what was asked for (#3151): `format`
+ * and `size` are read from the image's own bytes, or from the provider's response, and only fall back to what was
+ * sent when neither says.
+ */
 case class GeneratedImage(
   /** Base64 encoded image data */
   data: String,
-  /** Image format */
+  /** Image format: from the image's bytes, else the provider's response, else the requested label */
   format: ImageMediaType,
-  /** Image dimensions */
+  /** Image dimensions: from the image's bytes, else the provider's response, else the size sent */
   size: ImageSize,
   /** Generation timestamp */
   createdAt: Instant = Instant.now(),
   /** Original prompt used */
   prompt: String,
-  /** Seed used for generation (if available) */
+  /** The seed the image was generated with, when it is known: `None` when the provider does not report it */
   seed: Option[Long] = None,
   /** Optional file path if saved to disk */
   filePath: Option[Path] = None,
   /** Optional URL if generated via URL method */
-  url: Option[String] = None
+  url: Option[String] = None,
+  /** The quality the provider used (OpenAI's `quality`), when it reports or was sent one */
+  quality: Option[String] = None,
+  /** This image's share of the call's token usage, when the provider reports it (OpenAI GPT Image models) */
+  usage: Option[ImageTokenUsage] = None
 ) {
 
-  /** Get the image data as bytes */
+  /**
+   * The decoded image, or a `Left` (`ImageValidationError`) when `data` is empty, as for a response that
+   * carried only a `url`, or is not valid base64.
+   */
+  def bytes: Either[ImageGenerationError, Array[Byte]] =
+    if (data.isEmpty)
+      Left(
+        ImageValidationError(
+          "The image has no inline data" + url.fold("")(u => s"; the provider returned it as a URL: $u")
+        )
+      )
+    else
+      Try(java.util.Base64.getDecoder.decode(data)).toEither.left
+        .map(e => ImageValidationError(s"The image data is not valid base64: ${e.getMessage}"))
+
+  /** Get the image data as bytes; throws `IllegalArgumentException` on invalid base64. */
+  @deprecated("use bytes, which returns a Left instead of throwing", since = "1.1.0")
   def asBytes: Array[Byte] = {
     import java.util.Base64
     Base64.getDecoder.decode(data)
   }
 
-  /** Save image to file and return updated GeneratedImage with file path */
-  def saveToFile(path: Path): Either[ImageGenerationError, GeneratedImage] = {
-    import java.nio.file.Files
-    Try(Files.write(path, asBytes)).toEither.left
-      .map(ImageUnknownError.apply)
-      .map(_ => copy(filePath = Some(path)))
-  }
+  /**
+   * Save the image to `path` and return it with `filePath` set. The bytes are written to a temporary file in
+   * the same directory and then moved into place, so a failed write never leaves a partial file at `path`.
+   * An existing file at `path` is a `Left` unless `overwrite` is true. An image with no inline data is a
+   * `Left` and writes nothing.
+   */
+  def saveToFile(path: Path, overwrite: Boolean = false): Either[ImageGenerationError, GeneratedImage] =
+    for {
+      decoded <- bytes
+      _ <- ImageFiles.writeAtomically(path, decoded, overwrite).left.map {
+        case e: java.nio.file.FileAlreadyExistsException =>
+          ImageValidationError(s"File already exists: ${e.getFile}; pass overwrite = true to replace it")
+        case e => ImageUnknownError(e)
+      }
+    } yield copy(filePath = Some(path))
 }
 
 // ===== CONFIGURATION =====
@@ -261,56 +322,128 @@ trait ImageGenerationConfig {
 case class StableDiffusionConfig(
   /** Base URL of the Stable Diffusion server (e.g., http://localhost:7860) */
   baseUrl: String = "http://localhost:7860",
-  /** API key if required */
-  apiKey: Option[String] = None,
+  /**
+   * Credentials, if the server needs them. A1111's `--api-auth user:pass` takes HTTP Basic, so a key holding a `:`
+   * is sent as `Basic` credentials; any other key as a `Bearer` token, for a proxy that checks one.
+   */
+  apiKey: Option[Secret] = None,
   /** Model name (informational for Stable Diffusion web UI) */
   model: String = "stable-diffusion-v1-5",
   /** Request timeout */
-  override val timeout: FiniteDuration = 60.seconds
+  override val timeout: FiniteDuration = 60.seconds,
+  /** Asked for the key on every request in place of `apiKey`, when set (#3107). */
+  apiKeyProvider: Option[ApiKeyProvider] = None
 ) extends ImageGenerationConfig {
+
+  /**
+   * The client asks `provider` for the key on every request instead of sending `apiKey`, so a key rotated by a
+   * secret store or an `ApiKeyProvider.file` is used without rebuilding the client (#3107).
+   */
+  def withApiKeyProvider(provider: ApiKeyProvider): StableDiffusionConfig = copy(apiKeyProvider = Some(provider))
+
+  /** The key the next request sends: `apiKeyProvider`'s current one, else `apiKey`. */
+  def currentApiKey(): Result[Option[Secret]] =
+    apiKeyProvider.fold[Result[Option[Secret]]](Right(apiKey))(keys =>
+      ApiKeyProvider.currentSecret(Secret.unregistered(""), Some(keys)).map(Some(_))
+    )
+
   def provider: ImageGenerationProvider = ImageGenerationProvider.StableDiffusion
   override def toString: String =
-    s"StableDiffusionConfig(baseUrl=$baseUrl, apiKey=${apiKey.map(_ => "***")}, timeout=$timeout)"
+    s"StableDiffusionConfig(baseUrl=$baseUrl, apiKey=$apiKey, timeout=$timeout)"
 }
 
 /**
- * Configuration for the HuggingFace Inference API.
+ * Configuration for Hugging Face Inference Providers, through Hugging Face's own `hf-inference` provider.
  *
- * @param apiKey Your HuggingFace API token. This is required for authentication.
- * @param model The identifier of the model to use on the HuggingFace Hub, e.g., "runwayml/stable-diffusion-v1-5".
+ * Requests go to `<baseUrl>/models/<model>` on the Inference Providers router
+ * ([[https://huggingface.co/docs/inference-providers/tasks/text-to-image text-to-image task]]); the token needs the
+ * "Make calls to Inference Providers" permission. The model must be one `hf-inference` serves for text-to-image.
+ *
+ * @param apiKey Your Hugging Face access token. This is required for authentication.
+ * @param model The identifier of the model on the Hugging Face Hub, e.g. "stabilityai/stable-diffusion-3-medium-diffusers".
  * @param timeout Request timeout. Defaults to a higher value suitable for cloud APIs.
+ * @param baseUrl The `hf-inference` route on the Inference Providers router; override it for a proxy or a test server.
  */
 case class HuggingFaceConfig(
-  /** HuggingFace API token */
-  apiKey: String,
-  /** Model to use (default: stable-diffusion-xl-base-1.0) */
-  model: String = "stabilityai/stable-diffusion-xl-base-1.0",
+  /** Hugging Face access token */
+  apiKey: Secret,
+  /** Model to use (default: stable-diffusion-3-medium-diffusers) */
+  model: String = HuggingFaceConfig.DefaultModel,
   /** Request timeout */
-  override val timeout: FiniteDuration = 2.minutes
+  override val timeout: FiniteDuration = 2.minutes,
+  /** The hf-inference route on the router */
+  baseUrl: String = HuggingFaceConfig.DefaultBaseUrl,
+  /** Asked for the key on every request in place of `apiKey`, when set (#3107). */
+  apiKeyProvider: Option[ApiKeyProvider] = None
 ) extends ImageGenerationConfig {
+
+  /**
+   * The client asks `provider` for the key on every request instead of sending `apiKey`, so a key rotated by a
+   * secret store or an `ApiKeyProvider.file` is used without rebuilding the client (#3107).
+   */
+  def withApiKeyProvider(provider: ApiKeyProvider): HuggingFaceConfig = copy(apiKeyProvider = Some(provider))
+
+  /** The key the next request sends: `apiKeyProvider`'s current one, else `apiKey`. */
+  def currentApiKey(): Result[Secret] =
+    ApiKeyProvider.currentSecret(apiKey, apiKeyProvider)
+
   def provider: ImageGenerationProvider = ImageGenerationProvider.HuggingFace
-  override def toString: String         = s"HuggingFaceConfig(apiKey=***, model=$model, timeout=$timeout)"
+  override def toString: String =
+    s"HuggingFaceConfig(apiKey=$apiKey, model=$model, timeout=$timeout, baseUrl=$baseUrl)"
+}
+
+/** Defaults for [[HuggingFaceConfig]]. */
+object HuggingFaceConfig {
+
+  /** The `hf-inference` provider's route on the Inference Providers router. */
+  val DefaultBaseUrl: String = "https://router.huggingface.co/hf-inference"
+
+  /** The text-to-image model Hugging Face's own `hf-inference` provider serves (checked 2026-11-24). */
+  val DefaultModel: String = "stabilityai/stable-diffusion-3-medium-diffusers"
 }
 
 /**
- * Configuration for OpenAI DALL-E API.
+ * Configuration for the OpenAI Images API.
  *
  * @param apiKey Your OpenAI API key. This is required for authentication.
- * @param model The DALL-E model version to use (dall-e-2 or dall-e-3).
+ * @param model The image model, for both generation and editing: a GPT Image model (any id starting `gpt-image`);
+ *              defaults to [[OpenAIConfig.DefaultModel]].
  * @param timeout Request timeout.
  */
 case class OpenAIConfig(
   /** OpenAI API key */
-  apiKey: String,
-  /** Model to use (dall-e-2, dall-e-3, or gpt-image-1) */
-  model: String = "dall-e-2",
+  apiKey: Secret,
+  /** Image model, used for generation and editing */
+  model: String = OpenAIConfig.DefaultModel,
   /** Base URL for OpenAI API */
   baseUrl: String = "https://api.openai.com/v1",
-  /** Request timeout */
-  override val timeout: FiniteDuration = 30.seconds
+  /** Request timeout: a complex prompt can take up to about two minutes (OpenAI's image generation guide) */
+  override val timeout: FiniteDuration = 2.minutes,
+  /** Asked for the key on every request in place of `apiKey`, when set (#3107). */
+  apiKeyProvider: Option[ApiKeyProvider] = None
 ) extends ImageGenerationConfig {
+
+  /**
+   * The client asks `provider` for the key on every request instead of sending `apiKey`, so a key rotated by a
+   * secret store or an `ApiKeyProvider.file` is used without rebuilding the client (#3107).
+   */
+  def withApiKeyProvider(provider: ApiKeyProvider): OpenAIConfig = copy(apiKeyProvider = Some(provider))
+
+  /** The key the next request sends: `apiKeyProvider`'s current one, else `apiKey`. */
+  def currentApiKey(): Result[Secret] =
+    ApiKeyProvider.currentSecret(apiKey, apiKeyProvider)
+
   def provider: ImageGenerationProvider = ImageGenerationProvider.DALLE
-  override def toString: String         = s"OpenAIConfig(apiKey=***, model=$model, baseUrl=$baseUrl, timeout=$timeout)"
+  override def toString: String = s"OpenAIConfig(apiKey=$apiKey, model=$model, baseUrl=$baseUrl, timeout=$timeout)"
+}
+
+object OpenAIConfig {
+
+  /**
+   * The default image model: the default of OpenAI's image edits endpoint, and the replacement its deprecations page
+   * names for the GPT Image models it is shutting down (checked 2026-11-24).
+   */
+  val DefaultModel: String = "gpt-image-2.6-sunburst"
 }
 
 /**
@@ -322,14 +455,27 @@ case class OpenAIConfig(
  * @param timeout Request timeout.
  */
 case class StabilityAIConfig(
-  apiKey: String,
+  apiKey: Secret,
   model: String = "stable-diffusion-xl-1024-v1-0",
   baseUrl: String = "https://api.stability.ai",
   /** Request timeout */
-  override val timeout: FiniteDuration = 2.minutes
+  override val timeout: FiniteDuration = 2.minutes,
+  /** Asked for the key on every request in place of `apiKey`, when set (#3107). */
+  apiKeyProvider: Option[ApiKeyProvider] = None
 ) extends ImageGenerationConfig {
+
+  /**
+   * The client asks `provider` for the key on every request instead of sending `apiKey`, so a key rotated by a
+   * secret store or an `ApiKeyProvider.file` is used without rebuilding the client (#3107).
+   */
+  def withApiKeyProvider(provider: ApiKeyProvider): StabilityAIConfig = copy(apiKeyProvider = Some(provider))
+
+  /** The key the next request sends: `apiKeyProvider`'s current one, else `apiKey`. */
+  def currentApiKey(): Result[Secret] =
+    ApiKeyProvider.currentSecret(apiKey, apiKeyProvider)
+
   def provider: ImageGenerationProvider = ImageGenerationProvider.StabilityAI
-  override def toString: String = s"StabilityAIConfig(apiKey=***, model=$model, baseUrl=$baseUrl, timeout=$timeout)"
+  override def toString: String = s"StabilityAIConfig(apiKey=$apiKey, model=$model, baseUrl=$baseUrl, timeout=$timeout)"
 }
 
 // ===== CLIENT INTERFACE =====
@@ -492,25 +638,25 @@ object ImageGeneration {
     baseUrl: String = "http://localhost:7860",
     apiKey: Option[String] = None
   ): Either[LLMError, ImageGenerationClient] = {
-    val config = StableDiffusionConfig(baseUrl = baseUrl, apiKey = apiKey)
+    val config = StableDiffusionConfig(baseUrl = baseUrl, apiKey = apiKey.map(Secret(_)))
     client(config)
   }
 
   /**
    * Get a HuggingFace client with the required API key.
    *
-   * This is a convenience method for creating a client that connects to the
-   * HuggingFace Inference API for image generation.
+   * This is a convenience method for creating a client that connects to Hugging Face
+   * Inference Providers (`hf-inference`) for image generation.
    *
    * @param apiKey Your HuggingFace API token (required).
-   * @param model The specific model to use for generation. Defaults to a standard Stable Diffusion model.
+   * @param model The specific model to use for generation. Defaults to [[HuggingFaceConfig.DefaultModel]].
    * @return Either an error or an `ImageGenerationClient` instance configured for HuggingFace.
    */
   def huggingFaceClient(
     apiKey: String,
-    model: String = "stabilityai/stable-diffusion-xl-base-1.0"
+    model: String = HuggingFaceConfig.DefaultModel
   ): Either[LLMError, ImageGenerationClient] = {
-    val config = HuggingFaceConfig(apiKey = apiKey, model = model)
+    val config = HuggingFaceConfig(apiKey = Secret(apiKey), model = model)
     client(config)
   }
 
@@ -521,14 +667,14 @@ object ImageGeneration {
    * OpenAI API for image generation.
    *
    * @param apiKey Your OpenAI API key (required).
-   * @param model The model version to use. Defaults to gpt-image-1.
+   * @param model The image model to use. Defaults to [[OpenAIConfig.DefaultModel]].
    * @return Either an error or an `ImageGenerationClient` instance configured for OpenAI.
    */
   def openAIClient(
     apiKey: String,
-    model: String = "dall-e-2"
+    model: String = OpenAIConfig.DefaultModel
   ): Either[LLMError, ImageGenerationClient] = {
-    val config = OpenAIConfig(apiKey = apiKey, model = model)
+    val config = OpenAIConfig(apiKey = Secret(apiKey), model = model)
     client(config)
   }
 
@@ -547,9 +693,9 @@ object ImageGeneration {
     prompt: String,
     apiKey: String,
     options: ImageGenerationOptions = ImageGenerationOptions(),
-    model: String = "dall-e-2"
+    model: String = OpenAIConfig.DefaultModel
   ): Either[LLMError, GeneratedImage] = {
-    val config = OpenAIConfig(apiKey = apiKey, model = model)
+    val config = OpenAIConfig(apiKey = Secret(apiKey), model = model)
     generateImage(prompt, config, options)
   }
 
@@ -567,7 +713,7 @@ object ImageGeneration {
     apiKey: String,
     model: String = "stable-diffusion-xl-1024-v1-0"
   ): Either[LLMError, ImageGenerationClient] = {
-    val config = StabilityAIConfig(apiKey = apiKey, model = model)
+    val config = StabilityAIConfig(apiKey = Secret(apiKey), model = model)
     client(config)
   }
 
@@ -578,7 +724,7 @@ object ImageGeneration {
     options: ImageGenerationOptions = ImageGenerationOptions(),
     model: String = "stable-diffusion-xl-1024-v1-0"
   ): Either[LLMError, GeneratedImage] = {
-    val config = StabilityAIConfig(apiKey = apiKey, model = model)
+    val config = StabilityAIConfig(apiKey = Secret(apiKey), model = model)
     generateImage(prompt, config, options)
   }
 

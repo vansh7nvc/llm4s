@@ -33,6 +33,8 @@ class ShellContainmentSpec extends AnyFlatSpec with Matchers {
       .createSafe(config)
       .fold(e => fail(e.formatted), identity)
       .handler(SafeParameterExtractor(ujson.Obj("command" -> command)))
+      .left
+      .map(_.message)
 
   /** What the parent JVM has, read the way a child process would receive it. */
   private def parentEnvironment: Map[String, String] = new ProcessBuilder().environment().asScala.toMap
@@ -92,7 +94,15 @@ class ShellContainmentSpec extends AnyFlatSpec with Matchers {
 
     val env = childEnvironment(ShellConfig())
 
-    expected.foreach(name => withClue(name)(env.get(name) shouldBe parentEnvironment.get(name)))
+    // PATH keeps only the entries a program is looked up in, without repeats (#3059); the others as they are
+    expected.filterNot(_ == "PATH").foreach(name => withClue(name)(env.get(name) shouldBe parentEnvironment.get(name)))
+    parentEnvironment.get("PATH").foreach { parent =>
+      val kept = env.get("PATH").getOrElse(fail("PATH was not inherited")).split(java.io.File.pathSeparator).toSeq
+      kept.toSet.subsetOf(parent.split(java.io.File.pathSeparator).toSet) shouldBe true
+      kept.forall(e => java.nio.file.Paths.get(e).isAbsolute) shouldBe true
+      kept shouldBe kept.distinct
+      kept should not be empty
+    }
   }
 
   it should "receive the configured environment, which wins over an inherited value" in {

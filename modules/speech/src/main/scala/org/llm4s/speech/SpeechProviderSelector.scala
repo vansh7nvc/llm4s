@@ -34,7 +34,7 @@ object SpeechProviderSelector {
   def stt(source: ConfigSource): Result[SpeechToText] = SpeechConfigLoader.stt(source).flatMap(getSTTClient)
 
   /**
-   * Returns a [[TextToSpeech]] implementation for the given configuration.
+   * Returns a [[org.llm4s.speech.tts.TextToSpeech TextToSpeech]] implementation for the given configuration.
    * Dispatches based on `cfg.provider`:
    *   - "openai"      -> [[org.llm4s.speech.tts.provider.OpenAITTSClient]]
    *   - "elevenlabs"  -> [[org.llm4s.speech.tts.provider.ElevenLabsTTSClient]]
@@ -44,7 +44,7 @@ object SpeechProviderSelector {
    * @return Right(TextToSpeech) on success, Left(ConfigurationError) for unknown provider
    */
   def getTTSClient(cfg: TTSConfig): Result[TextToSpeech] =
-    cfg.provider.toLowerCase match {
+    cfg.provider.toLowerCase(java.util.Locale.ROOT) match {
       case "openai"     => Right(new OpenAITTSClient(cfg))
       case "elevenlabs" => Right(new ElevenLabsTTSClient(cfg))
       case "azure"      => Right(new AzureTTSClient(cfg))
@@ -57,7 +57,7 @@ object SpeechProviderSelector {
     }
 
   /**
-   * Returns a [[SpeechToText]] implementation for the given configuration.
+   * Returns a [[org.llm4s.speech.stt.SpeechToText SpeechToText]] implementation for the given configuration.
    * Dispatches based on `cfg.provider`:
    *   - "openai" -> [[org.llm4s.speech.stt.provider.OpenAISTTClient]]
    *   - "azure"  -> [[org.llm4s.speech.stt.provider.AzureSTTClient]]
@@ -66,7 +66,7 @@ object SpeechProviderSelector {
    * @return Right(SpeechToText) on success, Left(ConfigurationError) for unknown provider
    */
   def getSTTClient(cfg: STTConfig): Result[SpeechToText] =
-    cfg.provider.toLowerCase match {
+    cfg.provider.toLowerCase(java.util.Locale.ROOT) match {
       case "openai" => Right(new OpenAISTTClient(cfg))
       case "azure"  => Right(new AzureSTTClient(cfg))
       case unknown =>
@@ -86,7 +86,7 @@ object SpeechProviderSelector {
   def parseModelSpec(modelSpec: String): Result[(String, String)] =
     modelSpec.split("/", 2).toList match {
       case provider :: model :: Nil if provider.trim.nonEmpty && model.trim.nonEmpty =>
-        Right((provider.trim.toLowerCase, model.trim))
+        Right((provider.trim.toLowerCase(java.util.Locale.ROOT), model.trim))
       case _ =>
         Left(
           ConfigurationError(

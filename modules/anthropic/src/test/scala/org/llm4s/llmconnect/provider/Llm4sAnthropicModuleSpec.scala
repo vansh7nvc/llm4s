@@ -1,12 +1,20 @@
 package org.llm4s.llmconnect.provider
 
 import org.llm4s.config.AnthropicConfigKeys
-import org.llm4s.config.ProvidersConfigModel.NamedProviderConfig
-import org.llm4s.llmconnect.config.AnthropicConfig
-import org.llm4s.llmconnect.spi.ProviderRegistry
+import org.llm4s.config.NamedProviderConfig
+import org.llm4s.llmconnect.auth.ApiKeyProvider
+import org.llm4s.llmconnect.config.{ AnthropicConfig, ContextWindowResolver }
+import org.llm4s.llmconnect.spi.{ ProviderBuildContext, ProviderConfigContext, ProviderRegistry }
 import org.llm4s.llmconnect.LLMClient
-import org.llm4s.testkit.LocalProviderTestServer.{ holdOpen, sendSseResponse, streamThenHold, withServer }
-import org.llm4s.testkit.{ CredentialsRoundTrip, ProviderModuleChecks, ProviderTestConfig }
+import org.llm4s.model.ModelRegistryService
+import org.llm4s.testkit.LocalProviderTestServer.{
+  anthropicMessage,
+  holdOpen,
+  sendJsonResponse,
+  streamThenHold,
+  withServer
+}
+import org.llm4s.testkit.{ CredentialsRoundTrip, ProviderModuleChecks, ProviderTestConfig, ToolMessageFormat }
 import org.llm4s.types.ProviderModelTypes.*
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -47,7 +55,7 @@ class Llm4sAnthropicModuleSpec extends AnyWordSpec with Matchers with ProviderMo
     NamedProviderConfig(
       provider = AnthropicProvider.id,
       model = ModelName("claude-sonnet-4-5"),
-      baseUrl = AnthropicProvider.configSpec.defaultBaseUrl.map(BaseUrl(_)),
+      baseUrl = AnthropicProvider.configSpec.defaultBaseUrl,
       apiKey = Some(ApiKey("test-key")),
     )
 
@@ -87,8 +95,27 @@ class Llm4sAnthropicModuleSpec extends AnyWordSpec with Matchers with ProviderMo
         .map(_.getClass.getSimpleName) shouldBe Right("AnthropicConfig")
     }
 
+    "build a client from an anthropic section with auth" in {
+      given ProviderRegistry = ProviderRegistry.default
+      val section = ProviderTestConfig
+        .loadSection(
+          "wi",
+          """llm4s.providers.wi {
+            |  provider = "anthropic"
+            |  model    = "claude-test"
+            |  auth { identityTokenFile = "/var/run/svid", federationRuleId = "fdrl_1", organizationId = "org_1" }
+            |}""".stripMargin
+        )
+        .fold(error => fail(error.message), identity)
+      assertBuildsClient(AnthropicProvider, section).getClass.getSimpleName shouldBe "AnthropicClient"
+    }
+
     "refuse a config belonging to another provider" in {
       assertRefusesForeignConfig(AnthropicProvider)
+    }
+
+    "declare that its SDK ignores a supplied HTTP client (#2341)" in {
+      AnthropicProvider.features.customHttpClient shouldBe false
     }
 
     "declare a model lister" in {
@@ -96,16 +123,90 @@ class Llm4sAnthropicModuleSpec extends AnyWordSpec with Matchers with ProviderMo
     }
   }
 
+  /** A client whose config asks `keys` for the key, as a section's `apiKeyFile` makes it (#2313). */
+  private def rotatingClientAt(baseUrl: String, keys: ApiKeyProvider): LLMClient =
+    given ModelRegistryService  = ProviderModuleChecks.defaultModelRegistry
+    given ContextWindowResolver = ContextWindowResolver(summon[ModelRegistryService])
+    AnthropicProvider
+      .buildConfig(section.withBaseUrl(Some(BaseUrl(baseUrl))), ProviderConfigContext.of("rotation"))
+      .flatMap(_.withApiKeyProvider(keys))
+      .flatMap(AnthropicProvider.build(_, ProviderBuildContext.of()))
+      .fold(error => fail(error.message), identity)
+
   "a client built by the anthropic descriptor" should {
 
-    "actually stream, not silently fall back to complete()" in {
-      withServer("/v1/messages")(exchange => sendSseResponse(exchange, streamingBody)) { baseUrl =>
-        assertStreams(clientAt(baseUrl))
-      }
+    "send the key its ApiKeyProvider holds at each request (#2313)" in {
+      assertHonoursApiKeyProvider(sendJsonResponse(_, 200, anthropicMessage("done")), "/v1/messages")(
+        rotatingClientAt
+      )
+    }
+
+    "report how each reply ended, on complete and on a stream alike, and really stream (RFC 0009)" in {
+      assertModelCallContract(AnthropicContractFixtures.replies, "/v1/messages")(clientAt)
     }
 
     "return CancelledError when a call is interrupted" in {
       withServer("/v1/messages")(holdOpen)(baseUrl => assertCancelsWhenInterrupted(clientAt(baseUrl)))
+    }
+
+    "send exactly one tool_result per tool_use, keeping every call and result (design 5.3)" in {
+      assertOneToolResultPerCall(ToolMessageFormat.AnthropicMessages, anthropicMessage("done"), "/v1/messages")(
+        clientAt
+      )
+    }
+
+    "validate by looking its model up with the key, through the Models API (#2830)" in {
+      def anthropicError(exchange: com.sun.net.httpserver.HttpExchange, status: Int, message: String): Unit =
+        sendJsonResponse(
+          exchange,
+          status,
+          ujson.Obj("type" -> "error", "error" -> ujson.Obj("type" -> "api_error", "message" -> message)).render()
+        )
+      val model = section.model.asString
+      val found =
+        s"""{"type":"model","id":"$model","display_name":"Test","created_at":"2025-02-19T00:00:00Z"}"""
+      assertValidates(sendJsonResponse(_, 200, found), anthropicError)(clientAt)
+
+      val seen = new java.util.concurrent.ConcurrentLinkedQueue[(String, String)]()
+      withServer("/") { exchange =>
+        seen.add(
+          s"${exchange.getRequestMethod} ${exchange.getRequestURI.getPath}" ->
+            Option(exchange.getRequestHeaders.getFirst("x-api-key")).getOrElse("")
+        )
+        anthropicError(exchange, 404, s"model: $model")
+      } { baseUrl =>
+        val client = clientAt(baseUrl)
+        client.validate() should matchPattern {
+          case Left(error: org.llm4s.error.ServiceError) if error.status == 404 =>
+        }
+        client.close()
+      }
+      seen.toArray.toSeq.distinct shouldBe Seq(s"GET /v1/models/$model" -> section.apiKey.map(_.asKey).getOrElse(""))
+    }
+
+    "send the content parts Anthropic takes and refuse the rest before sending" in {
+      import org.llm4s.testkit.ContentPartCase.*
+      // a provider's 400 or 413 - a vendor limit llm4s leaves to it - is a typed error with its message
+      assertProviderRejectionIsTyped(
+        (exchange, status, message) =>
+          sendJsonResponse(
+            exchange,
+            status,
+            ujson
+              .Obj("type" -> "error", "error" -> ujson.Obj("type" -> "invalid_request_error", "message" -> message))
+              .render()
+          ),
+        "/v1/messages"
+      )(clientAt)
+      assertContentParts("anthropic", sendJsonResponse(_, 200, anthropicMessage("done")), "/v1/messages")(
+        UserImageUrl,
+        UserImageInline,
+        UserPdfUrl,
+        UserPdfInline,
+        UserTextDocumentInline,
+        ToolImageInline,
+        ToolPdfInline
+      )(clientAt)
     }
 
     "return CancelledError when a stream is interrupted after its first event" in {
